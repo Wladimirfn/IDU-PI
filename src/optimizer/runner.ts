@@ -1,4 +1,5 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { buildHarnessInvocation, collectGitChangedFiles, prepareTaskSandbox, resolveNanApiKey, snapshotUserIduFiles, spawnIsolatedWorker } from "../../bench/isolation.js";
 import { BENCHMARK_TASKS } from "../../bench/tasks/registry.js";
@@ -222,12 +223,166 @@ function scoreMeasuredCell(outcome: Omit<MiniBenchCellOutcome, "compositeBenchSc
 	return Number(Math.max(0, Math.min(100, score)).toFixed(2));
 }
 
+function stripJsonCommentsForIsolation(input: string): string {
+	let out = "";
+	let inString = false;
+	let escaped = false;
+	let i = 0;
+	while (i < input.length) {
+		const ch = input[i];
+		const next = input[i + 1];
+		if (inString) {
+			out += ch;
+			if (escaped) escaped = false;
+			else if (ch === "\\") escaped = true;
+			else if (ch === '"') inString = false;
+			i++;
+			continue;
+		}
+		if (ch === '"') {
+			inString = true;
+			out += ch;
+			i++;
+			continue;
+		}
+		if (ch === "/" && next === "/") {
+			while (i < input.length && input[i] !== "\n") i++;
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			i += 2;
+			while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) i++;
+			i += 2;
+			continue;
+		}
+		out += ch;
+		i++;
+	}
+	return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+function insertFlagsBeforePromptArg(args: string[], flags: string[]): string[] {
+	const missing = flags.filter((f) => !args.includes(f));
+	if (missing.length === 0) return [...args];
+	const promptFlagIdx = args.lastIndexOf("-p");
+	if (promptFlagIdx !== -1) {
+		return [...args.slice(0, promptFlagIdx), ...missing, ...args.slice(promptFlagIdx)];
+	}
+	if (args.length > 0) {
+		return [...args.slice(0, -1), ...missing, args[args.length - 1]];
+	}
+	return missing;
+}
+
+/**
+ * Isolates host-authenticated benchmark cells from user plugins (`pi-lens`,
+ * `gentle-pi`, OpenCode `skill-registry.ts`, global MCP servers) so read-only
+ * sandboxes stay free of plugin side-effect files.
+ */
+export function prepareHostBenchmarkInvocation(params: {
+	harness: string;
+	command: string;
+	args: string[];
+	isolationRoot: string;
+	runId: string;
+	realHome?: string;
+	baseEnv?: NodeJS.ProcessEnv;
+}): { command: string; args: string[]; env: NodeJS.ProcessEnv } {
+	const harness = canonicalHarnessName(params.harness.trim().toLowerCase());
+	const realHome = params.realHome ?? homedir();
+	let args = [...params.args];
+	const extraEnv: Record<string, string> = {
+		IDU_WORKER: "true",
+		IDU_ALLOW_DELEGATION: "false",
+		IDU_RUN_ID: params.runId,
+		CI: "1",
+		NO_COLOR: "1",
+	};
+
+	if (harness === "pi" || harness === "gentle-shell") {
+		args = insertFlagsBeforePromptArg(args, [
+			"--no-extensions",
+			"--no-skills",
+			"--no-mcp",
+			"--no-context-files",
+			"--no-session",
+		]);
+		extraEnv.GENTLE_PI_AGENTS_CHILD = "1";
+		extraEnv.GENTLE_PI_AUTONOMOUS_MODE = "1";
+		extraEnv.GENTLE_PI_NO_SKILL_REGISTRY = "1";
+	} else if (harness === "commandcode") {
+		args = insertFlagsBeforePromptArg(args, ["--no-skills", "--no-session"]);
+	} else if (harness === "opencode") {
+		const ocHome = join(params.isolationRoot, "oc-host");
+		const ocCfgDir = join(ocHome, ".config", "opencode");
+		const ocDataDir = join(ocHome, ".local", "share", "opencode");
+		const ocStateDir = join(ocHome, ".local", "state", "opencode");
+		const ocCacheDir = join(ocHome, ".cache", "opencode");
+		mkdirSync(ocCfgDir, { recursive: true });
+		mkdirSync(ocDataDir, { recursive: true });
+		mkdirSync(ocStateDir, { recursive: true });
+		mkdirSync(ocCacheDir, { recursive: true });
+
+		const realOcCfgDir = join(realHome, ".config", "opencode");
+		const srcCfgPath = existsSync(join(realOcCfgDir, "opencode.jsonc"))
+			? join(realOcCfgDir, "opencode.jsonc")
+			: existsSync(join(realOcCfgDir, "opencode.json"))
+				? join(realOcCfgDir, "opencode.json")
+				: null;
+		let sanitizedConfigObj: Record<string, unknown> = {};
+		if (srcCfgPath) {
+			try {
+				const parsed = JSON.parse(stripJsonCommentsForIsolation(readFileSync(srcCfgPath, "utf8")));
+				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+					sanitizedConfigObj = { ...(parsed as Record<string, unknown>) };
+					delete sanitizedConfigObj.plugin;
+					delete sanitizedConfigObj.plugins;
+					delete sanitizedConfigObj.mcp;
+				}
+			} catch {
+				// Leave empty object rather than copying unstripped global plugins.
+			}
+		}
+		const isolatedCfgPath = join(ocCfgDir, "opencode.json");
+		writeFileSync(isolatedCfgPath, JSON.stringify(sanitizedConfigObj, null, 2), "utf8");
+
+		const realAuthPath = join(realHome, ".local", "share", "opencode", "auth.json");
+		if (existsSync(realAuthPath)) {
+			copyFileSync(realAuthPath, join(ocDataDir, "auth.json"));
+		}
+		const realModelsCache = join(realHome, ".cache", "opencode", "models.json");
+		if (existsSync(realModelsCache)) {
+			copyFileSync(realModelsCache, join(ocCacheDir, "models.json"));
+		}
+
+		extraEnv.HOME = ocHome;
+		extraEnv.USERPROFILE = ocHome;
+		extraEnv.XDG_CONFIG_HOME = join(ocHome, ".config");
+		extraEnv.XDG_DATA_HOME = join(ocHome, ".local", "share");
+		extraEnv.XDG_STATE_HOME = join(ocHome, ".local", "state");
+		extraEnv.XDG_CACHE_HOME = join(ocHome, ".cache");
+		extraEnv.OPENCODE_CONFIG = isolatedCfgPath;
+	}
+
+	const env = buildWorkerSpawnEnv(
+		{
+			harness: params.harness,
+			args,
+			env: extraEnv,
+		},
+		params.baseEnv ?? process.env,
+		realHome,
+	);
+	return { command: params.command, args, env };
+}
+
 async function runSingleShortlistCell(
 	cell: MiniBenchCellPlan,
 	task: BenchmarkTaskDef,
 	iduConfig: IduConfig,
 	nanKey: string | null,
 	aaCatalog: AaModelMetrics[],
+	realHome = homedir(),
 ): Promise<MiniBenchCellOutcome> {
 	const runId = `opt_${cell.harness}_${cell.modelId}_${task.id}`;
 	const sentinel = `IDU_OPT_SENTINEL_${runId}_${Math.random().toString(36).slice(2, 7)}`;
@@ -290,22 +445,19 @@ async function runSingleShortlistCell(
 				...(cell.effort ? { effort: cell.effort } : {}),
 				permissions: task.permissionMode ?? "workspace",
 			};
-			const built = buildWorkerArgs(hostProfile, task.prompt, [], iduConfig);
-			const unwrapped = unwrapCmdExecutable(built.command, built.args);
+			const built = buildWorkerArgs(hostProfile, task.prompt, [], iduConfig, { homeDir: realHome });
+			const isolated = prepareHostBenchmarkInvocation({
+				harness: cell.harness,
+				command: built.command,
+				args: built.args,
+				isolationRoot: sb.isolationRoot,
+				runId,
+				realHome,
+			});
+			const unwrapped = unwrapCmdExecutable(isolated.command, isolated.args);
 			command = unwrapped.command;
 			args = unwrapped.args;
-			env = buildWorkerSpawnEnv(
-				{
-					harness: cell.harness,
-					args,
-					env: {
-						IDU_WORKER: "true",
-						IDU_ALLOW_DELEGATION: "false",
-						IDU_RUN_ID: runId,
-					},
-				},
-				process.env,
-			);
+			env = isolated.env;
 		}
 
 		const outcome = await spawnIsolatedWorker({
@@ -762,6 +914,7 @@ export interface TestModelAcrossTerminalsOptions {
 	harnesses?: string[];
 	includeHeavyBench?: boolean;
 	concurrency?: number;
+	homeDir?: string;
 	aaApiKey?: string;
 	aaFetcher?: () => Promise<AaCatalogResult>;
 	installedClisOverride?: Array<{ name: string; available: boolean }>;
@@ -806,7 +959,8 @@ export async function testModelAcrossTerminals(
 		? new Set(options.harnesses.map((h) => canonicalHarnessName(h.trim().toLowerCase())))
 		: null;
 
-	const compatibility = listCompatibleHarnessesForModel(parsedModel, installedClis).filter(
+	const hostHome = options.homeDir ?? homedir();
+	const compatibility = listCompatibleHarnessesForModel(parsedModel, installedClis, { homeDir: hostHome }).filter(
 		(c) => !requestedHarnessSet || requestedHarnessSet.has(c.harness),
 	);
 
@@ -814,7 +968,7 @@ export async function testModelAcrossTerminals(
 	const skippedCells: ModelTerminalTestCell[] = compatibility
 		.filter((c) => !c.compatible || !c.available)
 		.map((c) => {
-			const formatted = formatProfileFieldsForHarness(c.harness, parsedModel);
+			const formatted = formatProfileFieldsForHarness(c.harness, parsedModel, { homeDir: hostHome });
 			return {
 				harness: c.harness,
 				compatible: c.compatible,
@@ -859,8 +1013,12 @@ export async function testModelAcrossTerminals(
 	let finished = 0;
 
 	await runPool(runnable, concurrency, async (item) => {
-		const formatted = formatProfileFieldsForHarness(item.harness, parsedModel);
-		const effortInfo = resolveHarnessEffortArg(item.harness, requestedEffort);
+		const formatted = formatProfileFieldsForHarness(item.harness, parsedModel, { homeDir: hostHome });
+		const effortInfo = resolveHarnessEffortArg(item.harness, requestedEffort, {
+			model: formatted.model,
+			homeDir: hostHome,
+		});
+		const effectiveCellEffort = effortInfo.supported ? requestedEffort : undefined;
 		const planCell: MiniBenchCellPlan = {
 			role: canonicalRole,
 			harness: item.harness,
@@ -868,7 +1026,7 @@ export async function testModelAcrossTerminals(
 			modelId: parsedModel.modelId,
 			profileModel: formatted.model,
 			profileProvider: formatted.provider,
-			...(requestedEffort ? { effort: requestedEffort } : {}),
+			...(effectiveCellEffort ? { effort: effectiveCellEffort } : {}),
 			billingModel,
 			taskId: task.id,
 			permissionMode: permissions,
@@ -881,7 +1039,7 @@ export async function testModelAcrossTerminals(
 
 		const outcome = options.cellRunner
 			? await options.cellRunner(planCell, task)
-			: await runSingleShortlistCell(planCell, task, iduConfig, nanKey, aa.models);
+			: await runSingleShortlistCell(planCell, task, iduConfig, nanKey, aa.models, hostHome);
 
 		executedCells.push({
 			harness: item.harness,

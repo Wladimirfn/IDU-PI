@@ -28,8 +28,8 @@ import { NAN_BASE_URL, resolveNanApiKey } from "./nan-auth.js";
 
 /**
  * Builds the in-memory subprocess environment right before `spawn()` so host
- * Nan keys (`qwen`) and child-mode flags (`gentle-shell`) never get written
- * to disk inside `~/.idu/runtime/*.spec.json` or log headers.
+ * Nan keys (`qwen`/`codex`) and child-mode flags (`pi`/`gentle-shell`) never
+ * get written to disk inside `~/.idu/runtime/*.spec.json` or log headers.
  */
 export function buildWorkerSpawnEnv(
 	spec: Pick<RunnerSpec, "harness" | "args" | "env">,
@@ -53,7 +53,7 @@ export function buildWorkerSpawnEnv(
 			merged.NAN_API_KEY = nanKey;
 		}
 	}
-	if (harness === "gentle-shell") {
+	if (harness === "gentle-shell" || harness === "pi") {
 		if (!merged.GENTLE_PI_AGENTS_CHILD) merged.GENTLE_PI_AGENTS_CHILD = "1";
 		if (!merged.GENTLE_PI_AUTONOMOUS_MODE) merged.GENTLE_PI_AUTONOMOUS_MODE = "1";
 	}

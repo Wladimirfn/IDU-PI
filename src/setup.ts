@@ -15,6 +15,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { DEFAULT_PROFILES, getIduProfilesPath } from "./config-defaults.js";
+import type { ProfilesConfig } from "./types.js";
 
 export interface PiMcpServerEntry {
 	command: string;
@@ -125,5 +127,75 @@ export function installPiMcpConfig(options: McpInitOptions): McpInitResult {
 		backupPath,
 		config: next,
 		summary: `${hadEntry ? "Reemplacé" : "Agregué"} idu-pi en ${mcpConfigPath}${backupPath ? ` (backup: ${backupPath})` : ""}.`,
+	};
+}
+
+export interface ProfilesInitOptions {
+	profilesPath?: string;
+	force?: boolean;
+	dryRun?: boolean;
+	now?: () => Date;
+}
+
+export interface ProfilesInitResult {
+	status: McpInitStatus;
+	profilesPath: string;
+	backupPath?: string;
+	config: ProfilesConfig;
+	summary: string;
+}
+
+/** Seeds `profiles.json` with the calibrated 25-agent default fleet when absent (or `--force`). */
+export function installProfilesConfig(options: ProfilesInitOptions = {}): ProfilesInitResult {
+	const profilesPath = resolve(options.profilesPath ?? getIduProfilesPath());
+	const hadFile = existsSync(profilesPath);
+
+	if (hadFile && !options.force) {
+		let existing: ProfilesConfig = { profiles: {} };
+		try {
+			const parsed: unknown = JSON.parse(readFileSync(profilesPath, "utf8"));
+			if (isRecord(parsed) && isRecord(parsed.profiles)) {
+				existing = parsed as unknown as ProfilesConfig;
+			}
+		} catch {
+			// keep fallback summary; do not overwrite user file without --force
+		}
+		return {
+			status: "exists",
+			profilesPath,
+			config: existing,
+			summary: `profiles.json ya existe en ${profilesPath}; no lo toqué (usa --force para reemplazarlo).`,
+		};
+	}
+
+	const now = options.now ?? (() => new Date());
+	const next: ProfilesConfig = {
+		profiles: structuredClone(DEFAULT_PROFILES.profiles),
+		replaceDefaults: true,
+		updatedAt: now().toISOString(),
+	};
+
+	if (options.dryRun) {
+		return {
+			status: "dry_run",
+			profilesPath,
+			config: next,
+			summary: `Dry-run: escribiría ${Object.keys(next.profiles).length} perfiles por rol en ${profilesPath}. No escribí nada.`,
+		};
+	}
+
+	mkdirSync(dirname(profilesPath), { recursive: true });
+	let backupPath: string | undefined;
+	if (hadFile) {
+		backupPath = join(dirname(profilesPath), `profiles.backup-${timestamp(now())}.json`);
+		writeFileSync(backupPath, readFileSync(profilesPath, "utf8"), "utf8");
+	}
+	writeFileSync(profilesPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+	return {
+		status: hadFile ? "updated" : "installed",
+		profilesPath,
+		backupPath,
+		config: next,
+		summary: `${hadFile ? "Reemplacé" : "Instalé"} ${Object.keys(next.profiles).length} perfiles en ${profilesPath}${backupPath ? ` (backup: ${backupPath})` : ""}.`,
 	};
 }

@@ -376,3 +376,19 @@ test("evaluateAudit refuses an audit whose audio-qa.json changed afterwards", ()
 		assert.match(evaluateAudit(dir).errors.join("\n"), /audio-qa\.json cambió/);
 	});
 });
+
+test("evaluateAudit rejects persisted duplicate scenes and pass entries with failed checks", () => {
+	withProject((dir) => {
+		writeAudit(dir, (audit) => {
+			audit.scenes.push({ id: "e01", verdict: "revise", failed: [4], evidence: "dup", fix: "fix" });
+		});
+		assert.match(evaluateAudit(dir).errors.join("\n"), /más de un veredicto para e01/);
+	});
+
+	withProject((dir) => {
+		writeAudit(dir, (audit) => {
+			audit.scenes[0] = { id: "e01", verdict: "pass", failed: [10], evidence: "", fix: "" };
+		});
+		assert.match(evaluateAudit(dir).errors.join("\n"), /pass con checks fallidos/);
+	});
+});

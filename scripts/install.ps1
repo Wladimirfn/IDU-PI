@@ -1,7 +1,9 @@
-param(
+﻿param(
     [switch]$Yes,
     [switch]$DryRun,
     [switch]$NoMcp,
+    [switch]$NoProfiles,
+    [switch]$NoSkills,
     [switch]$NoShim,
     [switch]$OpenWizard,
     [switch]$AddPath,
@@ -23,6 +25,8 @@ $nodeArgs = @($installMjs)
 if ($Yes) { $nodeArgs += "--yes" }
 if ($DryRun) { $nodeArgs += "--dry-run" }
 if ($NoMcp) { $nodeArgs += "--no-mcp" }
+if ($NoProfiles) { $nodeArgs += "--no-profiles" }
+if ($NoSkills) { $nodeArgs += "--no-skills" }
 if ($NoShim) { $nodeArgs += "--no-shim" }
 if ($OpenWizard) { $nodeArgs += "--open-wizard" }
 if ($AddPath) { $nodeArgs += "--add-path" }

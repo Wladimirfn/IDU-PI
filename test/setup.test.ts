@@ -5,7 +5,8 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildPiMcpEntry, installPiMcpConfig, resolvePiAgentDir } from "../src/setup.js";
+import { buildPiMcpEntry, installPiMcpConfig, installProfilesConfig, resolvePiAgentDir } from "../src/setup.js";
+import { DEFAULT_PROFILES } from "../src/config-defaults.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const CLI = join(here, "..", "src", "cli.js");
@@ -122,4 +123,43 @@ test("cli: `-- setup mcp-init`, exactly as scripts/install.mjs calls it, configu
 test("cli: setup without a known subcommand exits 1", () => {
 	const r = runCli(["setup", "wizard"]);
 	assert.equal(r.status, 1);
+});
+
+test("profiles-init writes all 25 calibrated profiles when absent and respects existing unless --force", () => {
+	withAgentDir((dir) => {
+		const profilesPath = join(dir, "profiles.json");
+		const first = installProfilesConfig({ profilesPath, now: FIXED_NOW });
+		assert.equal(first.status, "installed");
+		assert.equal(first.config.replaceDefaults, true);
+		assert.equal(Object.keys(readJson(profilesPath).profiles).length, Object.keys(DEFAULT_PROFILES.profiles).length);
+		assert.equal(readJson(profilesPath).replaceDefaults, true);
+
+		const custom = { replaceDefaults: true, profiles: { mine: { harness: "pi", model: "deepseek-v4-flash", permissions: "read-only" } } };
+		writeFileSync(profilesPath, JSON.stringify(custom));
+
+		const kept = installProfilesConfig({ profilesPath, now: FIXED_NOW });
+		assert.equal(kept.status, "exists");
+		assert.deepEqual(readJson(profilesPath), custom);
+
+		const forced = installProfilesConfig({ profilesPath, force: true, now: FIXED_NOW });
+		assert.equal(forced.status, "updated");
+		assert.equal(forced.backupPath, join(dir, "profiles.backup-20261104-123000.json"));
+		assert.deepEqual(readJson(forced.backupPath!), custom);
+		assert.equal(Object.keys(readJson(profilesPath).profiles).length, 25);
+	});
+});
+
+test("profiles-init --dry-run writes nothing and CLI `-- setup profiles-init` honors IDU_HOME", () => {
+	withAgentDir((dir) => {
+		const dryPath = join(dir, "nested", "profiles.json");
+		const dry = installProfilesConfig({ profilesPath: dryPath, dryRun: true, now: FIXED_NOW });
+		assert.equal(dry.status, "dry_run");
+		assert.equal(existsSync(dryPath), false);
+
+		const cliRes = runCli(["--", "setup", "profiles-init"], { IDU_HOME: dir });
+		assert.equal(cliRes.status, 0, cliRes.stderr);
+		const written = readJson(join(dir, "profiles.json"));
+		assert.equal(written.replaceDefaults, true);
+		assert.equal(Object.keys(written.profiles).length, 25);
+	});
 });

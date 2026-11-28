@@ -163,6 +163,33 @@ class ValidarVideoAudio(unittest.TestCase):
         _, warnings = p.run()
         self.assertTrue(any("partitura.json" in w for w in warnings), warnings)
 
+    def test_rejects_media_selectors_outside_project_root(self):
+        with tempfile.TemporaryDirectory() as outer:
+            outer_path = Path(outer)
+            outside_wav = outer_path / "secret.wav"
+            write_wav(outside_wav, speech())
+            proj_dir = outer_path / "proj"
+            proj_dir.mkdir()
+            (proj_dir / "index.html").write_text(
+                '<audio id="bgm" src="../secret.wav" data-start="0" data-duration="1"></audio>\n'
+                '<audio id="vo1" src="../secret.wav" data-start="0" data-duration="1"></audio>\n',
+                encoding="utf-8",
+            )
+            errors, warnings = [], []
+            seen_stt = []
+            with contextlib.redirect_stdout(io.StringIO()):
+                validar.check_voices(
+                    proj_dir,
+                    errors,
+                    warnings,
+                    require_stt=True,
+                    transcribe_fn=lambda path: seen_stt.append(path) or "",
+                )
+                validar.check_music(proj_dir, errors, warnings)
+            self.assertEqual(seen_stt, [])
+            self.assertTrue(any("unsafe voice path" in e for e in errors), errors)
+            self.assertTrue(any("unsafe music path" in e for e in errors), errors)
+
         q = self.project()
         q.voice(1, speech(), 0, 1.9)
         q.music(3, 0, 3, {"titulo": "Sin tempo"})

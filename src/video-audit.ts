@@ -297,7 +297,10 @@ function validateVerdict(raw: unknown, sceneIds: string[]): ParseResult {
    bloques cercados del último al primero y, si ninguno sirve, cada objeto que
    empiece en una llave del texto. Vale el primero que parsea y valida: un
    ejemplo suelto o una llave en la prosa no tapan el veredicto. */
-export function parseAuditReply(text: string, sceneIds: string[]): ParseResult {
+export function parseJsonVerdictWith<T>(
+	text: string,
+	validate: (raw: unknown) => { ok: true; reply: T } | { ok: false; error: string },
+): { ok: true; reply: T } | { ok: false; error: string } {
 	const candidates = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map((m) => m[1].trim()).reverse();
 	const lastBrace = text.lastIndexOf("}");
 	for (let start = text.indexOf("{"); start !== -1 && start < lastBrace; start = text.indexOf("{", start + 1)) {
@@ -311,11 +314,15 @@ export function parseAuditReply(text: string, sceneIds: string[]): ParseResult {
 		} catch {
 			continue;
 		}
-		const result = validateVerdict(raw, sceneIds);
+		const result = validate(raw);
 		if (result.ok) return result;
 		firstError ??= result.error;
 	}
 	return { ok: false, error: firstError ?? "la respuesta no trae un bloque JSON con el veredicto" };
+}
+
+export function parseAuditReply(text: string, sceneIds: string[]): ParseResult {
+	return parseJsonVerdictWith(text, (raw) => validateVerdict(raw, sceneIds));
 }
 
 /* Veredicto del gate sobre el archivo de auditoría. Errores bloquean el render
@@ -400,9 +407,12 @@ export function evaluateAudit(project: string): { errors: string[]; warnings: st
 	for (const scene of audit.scenes) {
 		if (!scene || typeof scene !== "object") continue;
 		const id = asText(scene.id).toLowerCase();
-		const previous = byId.get(id);
-		/* Ante dos entradas para una escena gana la más severa. */
-		if (!previous || asText(scene.verdict).toLowerCase() === "block") byId.set(id, scene);
+		if (!id) continue;
+		if (byId.has(id)) {
+			errors.push(`auditoría inválida: más de un veredicto para ${id}. ${rerun}`);
+			continue;
+		}
+		byId.set(id, scene);
 	}
 	for (const id of sceneIds) {
 		const scene = byId.get(id);
@@ -414,7 +424,9 @@ export function evaluateAudit(project: string): { errors: string[]; warnings: st
 		const failed = Array.isArray(scene.failed) ? scene.failed : [];
 		const checks = failed.length > 0 ? ` (checks ${failed.join(", ")})` : "";
 		const line = `${id}${checks}: ${asText(scene.evidence)}${scene.fix ? ` -> ${scene.fix}` : ""}`;
-		if (verdict === "block") errors.push(`escena bloqueada ${line}`);
+		if (verdict === "pass" && failed.length > 0) {
+			errors.push(`auditoría inválida: pass con checks fallidos en ${id}. ${rerun}`);
+		} else if (verdict === "block") errors.push(`escena bloqueada ${line}`);
 		else if (verdict === "revise" && failed.some((n) => BLOCKING_CHECKS.includes(Number(n)))) {
 			errors.push(`escena a corregir ${line}. Esqueleto repetido o artefacto real sin mostrar: bloquea el render`);
 		} else if (verdict === "revise") warnings.push(`a revisar ${line}`);

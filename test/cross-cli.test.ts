@@ -16,7 +16,7 @@ import {
 } from "../src/session-policy.js";
 import { aliasToUuid, findOwnerSessionEntry, getSessionKey, extractNativeSessionId } from "../src/session-ids.js";
 import { extractCleanSummary } from "../src/summary.js";
-import { getProfile, IDU_SESSIONS_DIR, IDU_LOGS_DIR } from "../src/config.js";
+import { getProfile, IDU_HOME, IDU_SESSIONS_DIR, IDU_LOGS_DIR } from "../src/config.js";
 import type { IduConfig, IduProfile, RunRecord } from "../src/types.js";
 
 const mockConfig: IduConfig = {
@@ -165,7 +165,10 @@ test("CrossCliProcessManager gets capabilities reporting profiles and CLIs", asy
 	// No include_quota: probing costs a model call for two of the sources, so
 	// asking what the harness can do must not quietly spend one.
 	const caps = await manager.getCapabilities();
-	assert.ok(caps.profiles["cheap-explore"]);
+	assert.ok(caps.profiles["work-1"]);
+	assert.ok(caps.profiles["explore-1"]);
+	assert.ok(caps.profiles["audit-1"]);
+	assert.ok(Object.keys(caps.profiles).length >= 25);
 	assert.ok(Array.isArray(caps.installedClis));
 	assert.equal(caps.oneOrchestratorRule.enabled, true);
 	assert.equal(caps.quota, undefined, "quota must be opt-in, never a side effect of discovery");
@@ -940,7 +943,7 @@ test("Session Triad: buildWorkerArgs handles Command Code Turn 1, Turn 2 resume 
 });
 
 test("buildWorkerArgs builds correct argv for minimax Code (mcode) as implementer", () => {
-	// Mirrors the real DEFAULT_PROFILES.mcode shape: full provider/model in
+	// Mirrors an mcode custom provider profile shape: full provider/model in
 	// `model` and NO separate `provider`. Declaring both would make
 	// buildWorkerArgs emit "minimax/minimax/MiniMax-...".
 	const profile: IduProfile = {
@@ -1218,21 +1221,22 @@ test("killProcessTree handles dead/missing process gracefully without unhandled 
 });
 
 test("getProfile returns streaming flags and customized timeouts for profiles", () => {
-	const arch = getProfile("architecture");
-	assert.ok(arch, "architecture profile should exist");
+	const arch = getProfile("arch-1");
+	assert.ok(arch, "arch-1 profile should exist");
 	assert.equal(arch.streams, true);
 	assert.equal(arch.timeoutMs, 3600000);
-	assert.equal(arch.idleTimeoutMs, 300000);
+	assert.equal(arch.idleTimeoutMs, 600000);
 	assert.equal(arch.hardCapMs, 14400000);
 
-	const coding = getProfile("coding");
-	assert.ok(coding, "coding profile should exist");
-	assert.equal(coding.hardCapMs, 14400000);
+	const work = getProfile("work-1");
+	assert.ok(work, "work-1 profile should exist");
+	assert.equal(work.effort, "max");
+	assert.equal(work.hardCapMs, 14400000);
 
-	const fast = getProfile("fast");
-	assert.ok(fast, "fast profile should exist");
-	assert.equal(fast.streams, false);
-	assert.equal(fast.timeoutMs, 180000);
+	const explore = getProfile("explore-1");
+	assert.ok(explore, "explore-1 profile should exist");
+	assert.equal(explore.streams, false);
+	assert.equal(explore.timeoutMs, 1800000);
 });
 
 test("DelegateResult preserves error, marks partial=true and sets resumeHint on timeout", async () => {
@@ -2007,8 +2011,8 @@ test("SDD Implementation Guard blocks delegating SDD Work Unit implementation to
 	await assert.rejects(
 		async () => {
 			await manager.delegate({
-				task: "Delegating WU2 implementation to a subagent with a coding profile while separating code and docs",
-				profile: "coding",
+				task: "Delegating WU2 implementation to a subagent with a workspace profile while separating code and docs",
+				profile: "work-1",
 			});
 		},
 		/SDD WORK UNIT IMPLEMENTATION VIOLATION/,
@@ -2019,7 +2023,7 @@ test("SDD Implementation Guard blocks delegating SDD Work Unit implementation to
 		async () => {
 			await manager.delegate({
 				task: "Run sdd-apply for change predictive-ai-api-key-encryption",
-				profile: "coding",
+				profile: "work-1",
 			});
 		},
 		/SDD WORK UNIT IMPLEMENTATION VIOLATION/,
@@ -2426,6 +2430,55 @@ test("extractCleanSummary preserves prior fenced JSON when qwen plan mode trails
 		}),
 	].join("\n");
 	assert.equal(extractCleanSummary(normalStream, "qwen"), "Implemented all fixes and verified tests pass.");
+});
+
+test("CrossCliProcessManager rejects runId path traversal, mismatched record.runId, and external logPath", async () => {
+	const { readFileSync, writeFileSync, unlinkSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const manager = CrossCliProcessManager.getInstance();
+	const outsideJson = join(IDU_HOME, "outside-secret.json");
+	const outsideLog = join(tmpdir(), `idu-outside-${Date.now()}.log`);
+	const safeRunId = `IDU-SAFE-${Date.now()}`;
+	const safeSessionPath = join(IDU_SESSIONS_DIR, `${safeRunId}.json`);
+	const originalOutsideContent = JSON.stringify({
+		runId: "../outside-secret",
+		status: "running",
+		runnerPid: 99999999,
+		startedAt: "2020-01-01T00:00:00.000Z",
+		logPath: outsideLog,
+	});
+	writeFileSync(outsideJson, originalOutsideContent, "utf8");
+	writeFileSync(outsideLog, "SECRET_LOG_BYTES", "utf8");
+	writeJsonAtomic(safeSessionPath, {
+		runId: safeRunId,
+		sessionId: "s-safe",
+		profile: { harness: "pi", permissions: "read-only" },
+		request: { task: "t", profile: "explore-1" },
+		status: "completed",
+		startedAt: new Date().toISOString(),
+		logPath: outsideLog,
+		command: "pi",
+		args: [],
+	} as unknown as RunRecord);
+
+	try {
+		assert.equal(manager.getStatus("../outside-secret"), null);
+		assert.equal(manager.getResult("../outside-secret"), null);
+		assert.equal(manager.getStatus("..\\outside-secret"), null);
+		assert.equal(manager.getStatus("sub/run"), null);
+		// Outside file must remain untouched (not rewritten by stale recovery)
+		assert.equal(readFileSync(outsideJson, "utf8"), originalOutsideContent);
+
+		// A valid session whose logPath points outside IDU_HOME must not disclose external bytes
+		const safeRes = manager.getResult(safeRunId, true);
+		assert.ok(safeRes);
+		assert.equal(safeRes.stdout, "");
+	} finally {
+		try { unlinkSync(outsideJson); } catch {}
+		try { unlinkSync(outsideLog); } catch {}
+		try { unlinkSync(safeSessionPath); } catch {}
+	}
 });
 
 

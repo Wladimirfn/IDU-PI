@@ -13,6 +13,7 @@ import {
 	evaluateAudioQa,
 	hasDeclaredAudioClips,
 	listDeclaredAudioTags,
+	resolveProjectMediaPath,
 } from "../src/video-audio.js";
 
 function sha(text: string): string {
@@ -166,5 +167,34 @@ test("listDeclaredAudioTags reads audio-manifest.json when index.html is absent"
 		assert.deepEqual(parsed.voices, [{ id: "vo1", src: "voz/e01.wav" }]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("video-audio rejects traversal and absolute media selectors outside project root", () => {
+	const dir = project({
+		"index.html":
+			'<div data-composition-id="t" data-duration="5"></div>\n' +
+			'<audio id="bgm" src="../outside-bgm.wav" data-start="0" data-duration="5"></audio>\n' +
+			'<audio id="vo1" src="../outside-vo.wav" data-start="0" data-duration="2"></audio>\n',
+	});
+	const outsideFile = join(dirname(dir), "outside-vo.wav");
+	writeFileSync(outsideFile, "OUTSIDE_BYTES", "utf8");
+	try {
+		assert.equal(resolveProjectMediaPath(dir, "../outside-vo.wav"), null);
+		assert.equal(resolveProjectMediaPath(dir, "/etc/passwd"), null);
+		assert.equal(resolveProjectMediaPath(dir, "C:\\Windows\\System32\\cmd.exe"), null);
+		assert.ok(resolveProjectMediaPath(dir, "assets/voz/e01.wav"));
+
+		const inputs = collectAudioQaInputs(dir);
+		assert.deepEqual(inputs.voices, {});
+		assert.deepEqual(inputs.music, {});
+
+		const gate = evaluateAudioQa(dir);
+		assert.equal(gate.stale, false);
+		assert.match(gate.errors.join("\n"), /ruta de audio fuera del proyecto/);
+		assert.equal(checkAudioGate(dir, false, () => 0), 1);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+		try { rmSync(outsideFile, { force: true }); } catch {}
 	}
 });

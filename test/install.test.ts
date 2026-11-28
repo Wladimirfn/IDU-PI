@@ -68,6 +68,20 @@ test("installer plan lists the shim files this platform actually writes", () => 
 	);
 });
 
+test("installer plan schedules profiles-init and skills sync, and skips them with flags", () => {
+	const full = runInstaller(["--dry-run"]);
+	assert.equal(full.status, 0);
+	assert.match(full.stdout, /setup profiles-init/u);
+	assert.match(full.stdout, /install-protocol-skill\.mjs/u);
+
+	const skipped = runInstaller(["--dry-run", "--no-profiles", "--no-skills"]);
+	assert.equal(skipped.status, 0);
+	assert.match(skipped.stdout, /--no-profiles/u);
+	assert.match(skipped.stdout, /--no-skills/u);
+	assert.doesNotMatch(skipped.stdout, /^- node .*profiles-init$/mu);
+	assert.doesNotMatch(skipped.stdout, /^- node .*install-protocol-skill\.mjs$/mu);
+});
+
 test("POSIX install writes an executable idu-pi shim", { skip: IS_WINDOWS }, () => {
 	const shimDir = mkdtempSync(join(tmpdir(), "idu-shim-"));
 	try {

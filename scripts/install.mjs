@@ -48,6 +48,8 @@ function parseArgs(argv) {
 		yes: false,
 		dryRun: false,
 		noMcp: false,
+		noProfiles: false,
+		noSkills: false,
 		noShim: false,
 		openWizard: false,
 		addPath: false,
@@ -57,6 +59,8 @@ function parseArgs(argv) {
 		if (arg === "--yes") parsed.yes = true;
 		else if (arg === "--dry-run") parsed.dryRun = true;
 		else if (arg === "--no-mcp") parsed.noMcp = true;
+		else if (arg === "--no-profiles") parsed.noProfiles = true;
+		else if (arg === "--no-skills") parsed.noSkills = true;
 		else if (arg === "--no-shim") parsed.noShim = true;
 		else if (arg === "--open-wizard") parsed.openWizard = true;
 		else if (arg === "--add-path") parsed.addPath = true;
@@ -71,12 +75,14 @@ function formatHelp() {
 		"Idu-pi secure bootstrap installer",
 		"",
 		"Uso:",
-		"  node scripts/install.mjs [--yes] [--dry-run] [--no-mcp] [--no-shim] [--open-wizard] [--add-path]",
+		"  node scripts/install.mjs [--yes] [--dry-run] [--no-mcp] [--no-profiles] [--no-skills] [--no-shim] [--open-wizard] [--add-path]",
 		"",
 		"Flags:",
 		"  --yes          acepta confirmaciones del instalador; para PATH requiere --add-path",
 		"  --dry-run      muestra plan, archivos y comandos sin escribir",
 		"  --no-mcp       omite setup mcp-init",
+		"  --no-profiles  omite setup profiles-init (~/.idu/profiles.json)",
+		"  --no-skills    omite instalación/sincronización de skills en los harnesses locales",
 		"  --no-shim      omite shim local idu-pi",
 		"  --open-wizard  al final muestra el estado (cli.js status): CLIs y perfiles detectados",
 		"  --add-path     configura el PATH de usuario si falta el shim (sólo Windows); en POSIX imprime la línea a agregar",
@@ -88,6 +94,8 @@ function detectInstallState() {
 	const env = process.env;
 	const mockTools = parseMockTools(env.IDU_PI_INSTALL_MOCK_TOOLS);
 	const userHome = env.USERPROFILE || env.HOME || homedir();
+	const iduHome = resolve(env.IDU_HOME?.trim() || join(userHome, ".idu"));
+	const profilesPath = join(iduHome, "profiles.json");
 	const agentDir = resolve(
 		env.PI_CODING_AGENT_DIR?.trim() || join(userHome, ".pi", "agent"),
 	);
@@ -101,6 +109,10 @@ function detectInstallState() {
 	return {
 		version: packageJson.version ?? "unknown",
 		packageRoot,
+		userHome,
+		iduHome,
+		profilesPath,
+		profilesPresent: existsSync(profilesPath),
 		agentDir,
 		mcpConfigPath: join(agentDir, "mcp.json"),
 		shimDir,
@@ -217,6 +229,24 @@ function buildPlan(detection) {
 			skipReason: "MCP Pi: omitido por --no-mcp",
 		},
 		{
+			name: "Inicializar perfiles por rol (25 agentes)",
+			// Seeds ~/.idu/profiles.json with the 25-agent fleet only if absent.
+			command: ["node", [cliPath, "--", "setup", "profiles-init"]],
+			touches: [detection.profilesPath],
+			enabled: !args.noProfiles,
+			skipReason: "Perfiles por rol: omitido por --no-profiles",
+		},
+		{
+			name: "Instalar skills de IDU-PI (incluyendo seguridad)",
+			command: ["node", [join("scripts", "install-protocol-skill.mjs")]],
+			touches: [
+				join(packageRoot, ".agents", "skills"),
+				join(packageRoot, ".pi", "skills"),
+			],
+			enabled: !args.noSkills,
+			skipReason: "Skills IDU-PI: omitido por --no-skills",
+		},
+		{
 			name: "Crear shim idu-pi local",
 			touches: shimPaths(detection.shimDir),
 			enabled: !args.noShim,
@@ -249,6 +279,7 @@ function formatInstaller(detection, plan) {
 		`- pnpm: ${formatTool(detection.pnpm)}`,
 		`- Pi agent dir: ${detection.agentDir}`,
 		`- MCP config: ${detection.mcpPresent ? "present" : "missing"}`,
+		`- Profiles (~/.idu): ${detection.profilesPresent ? "present" : "missing"}`,
 		`- idu-pi global: ${detection.iduGlobal.found ? "present" : "missing"}`,
 		`- shim PATH: ${detection.shimInPath ? "present" : "missing"}`,
 		"",
@@ -267,7 +298,7 @@ function formatInstaller(detection, plan) {
 		"Seguridad:",
 		"- No ejecuta bootstrap remoto opaco ni scripts de dependencias.",
 		"- Usa pnpm-lock.yaml con --frozen-lockfile --ignore-scripts; pnpm puede descargar paquetes fijados desde el registry/cache configurado.",
-		"- No lanza workers ni delega tareas: sólo instala el CLI y sus shims.",
+		"- No lanza workers ni delega tareas: sólo instala el CLI, shims, perfiles por defecto si faltan y skills.",
 		"- No enrola proyectos ni crea Project Core.",
 		args.addPath
 			? "- PATH de usuario: se actualizará sólo porque pasaste --add-path."

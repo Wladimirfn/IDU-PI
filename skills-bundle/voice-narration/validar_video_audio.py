@@ -178,6 +178,24 @@ def _manifest_voice_clips(manifest, errors):
     return sorted(clips, key=lambda c: c["start"])
 
 
+def _resolve_project_media_path(project: Path, selector: str) -> Path | None:
+    if not isinstance(selector, str):
+        return None
+    trimmed = selector.strip()
+    if not trimmed or "\x00" in trimmed:
+        return None
+    if trimmed.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", trimmed):
+        return None
+    raw_path = Path(trimmed)
+    if raw_path.is_absolute():
+        return None
+    real_project = project.resolve()
+    candidate = (real_project / raw_path).resolve()
+    if not candidate.is_relative_to(real_project):
+        return None
+    return candidate
+
+
 def check_voices(
     project,
     errors,
@@ -215,7 +233,7 @@ def check_voices(
     clip_records = []
     existing_paths = []
     for idx, clip in enumerate(parsed_clips):
-        path = project / clip["src"]
+        path = _resolve_project_media_path(project, clip["src"])
         scene_key, ref_text = _resolve_scene_script(clip, idx, guion_scenes, ordered_ids)
         rec = {
             **clip,
@@ -225,7 +243,9 @@ def check_voices(
             "expected": ref_text,
         }
         clip_records.append(rec)
-        if path.exists():
+        if path is None:
+            errors.append(f"unsafe voice path outside project: {clip['src']}")
+        elif path.exists():
             existing_paths.append(path)
 
     has_any_script = any(bool(rec["expected"]) for rec in clip_records)
@@ -260,6 +280,8 @@ def check_voices(
         path = rec["path"]
         name = rec["name"]
 
+        if path is None:
+            continue
         if not path.exists():
             errors.append(f"missing voice file: {src}")
             continue
@@ -386,8 +408,11 @@ def check_music(project, errors, warnings):
         return
 
     src, _start, dur_s = tracks[0]
-    path = project / src
+    path = _resolve_project_media_path(project, src)
     print(f"\n  musica: {src}")
+    if path is None:
+        errors.append(f"unsafe music path outside project: {src}")
+        return
 
     raw_volume = attrs.get("data-volume")
     if raw_volume is not None:
@@ -423,8 +448,9 @@ def check_music(project, errors, warnings):
 
     # A score file next to the WAV is the proof the AI composed it.
     score = path.parent / "partitura.json"
-    if score.exists():
-        data = json.loads(score.read_text(encoding="utf-8"))
+    score_resolved = score.resolve()
+    if score_resolved.is_relative_to(project.resolve()) and score_resolved.exists():
+        data = json.loads(score_resolved.read_text(encoding="utf-8"))
         missing = [k for k in ("titulo", "tempo", "progresion") if not data.get(k)]
         if missing:
             errors.append(f"score is incomplete: missing {', '.join(missing)}")
@@ -501,8 +527,13 @@ def main():
             bgm = (manifest or {}).get("bgm") if isinstance(manifest, dict) else None
             if isinstance(bgm, dict) and bgm.get("src"):
                 bgm_src = str(bgm["src"])
-        bgm_path = (project / bgm_src) if bgm_src else None
-        partitura_path = (bgm_path.parent / "partitura.json") if bgm_path else None
+        bgm_path = _resolve_project_media_path(project, bgm_src) if bgm_src else None
+        raw_partitura = (bgm_path.parent / "partitura.json") if bgm_path else None
+        partitura_path = (
+            raw_partitura.resolve()
+            if raw_partitura and raw_partitura.resolve().is_relative_to(project.resolve())
+            else None
+        )
         qa_report["inputs"]["music"] = (
             {bgm_src: vv.sha256_file(bgm_path)} if (bgm_src and bgm_path and bgm_path.exists()) else {}
         )

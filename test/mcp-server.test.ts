@@ -70,7 +70,7 @@ test("MCP idu_delegate cannot be called from a worker through the MCP path", asy
 	try {
 		const result = (await handleMcpMethod("tools/call", {
 			name: "idu_delegate",
-			arguments: { task: "should never run", profile: "cheap-explore" },
+			arguments: { task: "should never run", profile: "explore-1" },
 		})) as { isError: boolean };
 
 		assert.equal(result.isError, true, "the MCP path must refuse delegation from a worker");
@@ -195,7 +195,7 @@ test("MCP schema validation rejects missing required arguments and invalid enums
 	// Invalid argument type
 	const resType = (await handleMcpMethod("tools/call", {
 		name: "idu_delegate",
-		arguments: { task: 12345, profile: "fast" },
+		arguments: { task: 12345, profile: "explore-1" },
 	})) as { isError?: boolean; content: Array<{ text: string }> };
 	assert.equal(resType.isError, true);
 	assert.ok(resType.content[0].text.includes("must be a string"));
@@ -612,7 +612,8 @@ console.log(JSON.stringify(keys));`,
 		assert.equal(merged.status, 0, merged.stderr);
 		const mergedKeys: string[] = JSON.parse(merged.stdout.trim());
 		assert.ok(mergedKeys.includes("only-mine"), "the user profile must load");
-		assert.ok(mergedKeys.includes("fast"), "without the flag, built-in defaults are merged in");
+		assert.ok(mergedKeys.includes("work-1"), "without the flag, built-in defaults are merged in");
+		assert.ok(mergedKeys.includes("explore-1"), "all canonical role slots from DEFAULT_PROFILES merge in");
 	} finally {
 		try { rmSync(home, { recursive: true, force: true }); } catch {}
 	}

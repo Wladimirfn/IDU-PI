@@ -122,7 +122,7 @@ como `timeout`, preservando la salida parcial (`partial: true`) y el `resumeHint
   Cada CLI lo expresa con flags distintos (`--session-id`/`--resume`/`--fork-session`,
   `--session`/`--fork`, `--conversation`, …); `cmdline.ts` traduce.
 - **Afinidad de harness:** una sesión pertenece al harness que la creó. Reanudar **sin** `--profile`
-  hereda el perfil de la sesión en vez de caer al default global (`fast`/pi), y reanudar con un
+  hereda el perfil de la sesión en vez de caer al default global (`explore-1`/pi), y reanudar con un
   `--profile` explícito de **otro** harness se rechaza antes del spawn
   (`checkSessionHarnessAffinity`). Sin esa guarda, un CLI ajeno no puede leer una transcripción que
   nunca escribió: el `nativeSessionId` se pierde en silencio y el run degrada a conversación nueva
