@@ -407,9 +407,12 @@ export function evaluateAudit(project: string): { errors: string[]; warnings: st
 	for (const scene of audit.scenes) {
 		if (!scene || typeof scene !== "object") continue;
 		const id = asText(scene.id).toLowerCase();
-		const previous = byId.get(id);
-		/* Ante dos entradas para una escena gana la más severa. */
-		if (!previous || asText(scene.verdict).toLowerCase() === "block") byId.set(id, scene);
+		if (!id) continue;
+		if (byId.has(id)) {
+			errors.push(`auditoría inválida: más de un veredicto para ${id}. ${rerun}`);
+			continue;
+		}
+		byId.set(id, scene);
 	}
 	for (const id of sceneIds) {
 		const scene = byId.get(id);
@@ -421,7 +424,9 @@ export function evaluateAudit(project: string): { errors: string[]; warnings: st
 		const failed = Array.isArray(scene.failed) ? scene.failed : [];
 		const checks = failed.length > 0 ? ` (checks ${failed.join(", ")})` : "";
 		const line = `${id}${checks}: ${asText(scene.evidence)}${scene.fix ? ` -> ${scene.fix}` : ""}`;
-		if (verdict === "block") errors.push(`escena bloqueada ${line}`);
+		if (verdict === "pass" && failed.length > 0) {
+			errors.push(`auditoría inválida: pass con checks fallidos en ${id}. ${rerun}`);
+		} else if (verdict === "block") errors.push(`escena bloqueada ${line}`);
 		else if (verdict === "revise" && failed.some((n) => BLOCKING_CHECKS.includes(Number(n)))) {
 			errors.push(`escena a corregir ${line}. Esqueleto repetido o artefacto real sin mostrar: bloquea el render`);
 		} else if (verdict === "revise") warnings.push(`a revisar ${line}`);

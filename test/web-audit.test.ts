@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	formatWebToolchainProbe,
 	probeWebToolchain,
@@ -375,5 +377,76 @@ test("probeWebToolchain detects project-local dependencies hermetically", () => 
 		assert.match(formatWebToolchainProbe(probe), /=== idu-pi web toolchain ===/);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("evaluateWebAudit invalidates when dist/ assets change and rejects persisted duplicate views", () => {
+	withWebProject((dir) => {
+		writeWebAudit(dir, "app-stack");
+		assert.deepEqual(evaluateWebAudit(dir), { errors: [], warnings: [] });
+		writeFileSync(join(dir, "dist", "app.js"), "console.log('mutated');", "utf8");
+		assert.match(evaluateWebAudit(dir).errors.join("\n"), /archivos en dist\/ cambiaron/);
+	}, "app-stack");
+
+	withWebProject((dir) => {
+		writeWebAudit(dir, "single-file", (audit) => {
+			audit.views.push({ id: "desktop-hero", verdict: "revise", failed: [4], evidence: "overflow", fix: "fix" });
+		});
+		assert.match(evaluateWebAudit(dir).errors.join("\n"), /más de un veredicto para desktop-hero/);
+	});
+
+	withWebProject((dir) => {
+		writeWebAudit(dir, "single-file", (audit) => {
+			audit.views[0] = { id: "desktop-hero", verdict: "pass", failed: [4], evidence: "", fix: "" };
+		});
+		assert.match(evaluateWebAudit(dir).errors.join("\n"), /pass con checks fallidos/);
+	});
+});
+
+test("capture_web startStaticServer enforces directory containment and rejects malformed encoding", async () => {
+	const root = mkdtempSync(join(tmpdir(), "idu-web-srv-"));
+	const distDir = join(root, "dist");
+	const siblingDir = join(root, "dist-secret");
+	mkdirSync(distDir, { recursive: true });
+	mkdirSync(siblingDir, { recursive: true });
+	writeFileSync(join(distDir, "index.html"), "<h1>ok</h1>", "utf8");
+	writeFileSync(join(siblingDir, "secret.txt"), "TOP_SECRET", "utf8");
+
+	const here = dirname(fileURLToPath(import.meta.url));
+	const captureMod = (await import(
+		pathToFileURL(join(here, "..", "..", "skills-bundle", "web-craft", "capture_web.mjs")).href
+	)) as { startStaticServer: (dir: string) => Promise<{ server: { close: () => void }; url: string }> };
+
+	const handle = await captureMod.startStaticServer(distDir);
+	try {
+		const okRes = await fetch(handle.url);
+		assert.equal(okRes.status, 200);
+		assert.equal(await okRes.text(), "<h1>ok</h1>");
+
+		const favRes = await fetch(`${handle.url}favicon.ico`);
+		assert.equal(favRes.status, 204);
+
+		const parsedUrl = new URL(handle.url);
+		const sibStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
+			const req = httpRequest(
+				{ hostname: parsedUrl.hostname, port: Number(parsedUrl.port), path: "/../dist-secret/secret.txt", method: "GET" },
+				(res) => {
+					res.resume();
+					resolveStatus(res.statusCode ?? 0);
+				},
+			);
+			req.on("error", rejectStatus);
+			req.end();
+		});
+		assert.equal(sibStatus, 403);
+
+		const encRes = await fetch(`${handle.url}%2e%2e%2fdist-secret%2fsecret.txt`);
+		assert.equal(encRes.status, 403);
+
+		const badEncRes = await fetch(`${handle.url}%E0%A4%A`);
+		assert.equal(badEncRes.status, 400);
+	} finally {
+		handle.server.close();
+		rmSync(root, { recursive: true, force: true });
 	}
 });

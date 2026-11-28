@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveAgentProfile } from "./fleets.js";
 import {
@@ -57,6 +58,7 @@ export interface WebAuditInputs {
 	metrics: string | null;
 	artDirection: string | null;
 	entry: string | null;
+	dist?: string | null;
 }
 
 export interface WebAuditFile extends WebAuditReply {
@@ -164,6 +166,35 @@ export function listCapturedWebViews(project: string): Map<string, string> {
 	return files;
 }
 
+function hashDirectoryTree(dirPath: string): string | null {
+	if (!existsSync(dirPath)) return null;
+	const realRoot = realpathSync(resolve(dirPath));
+	const entries: string[] = [];
+	const walk = (current: string, prefix: string): void => {
+		for (const item of readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+			const full = join(current, item.name);
+			const relPosix = prefix ? `${prefix}/${item.name}` : item.name;
+			let realItem: string;
+			try {
+				realItem = realpathSync(full);
+			} catch {
+				continue;
+			}
+			const relFromRoot = relative(realRoot, realItem);
+			if (relFromRoot.startsWith("..") || isAbsolute(relFromRoot)) continue;
+			if (item.isDirectory()) {
+				walk(realItem, relPosix);
+			} else if (item.isFile()) {
+				entries.push(`${relPosix}\0${hashFile(realItem)}`);
+			}
+		}
+	};
+	walk(realRoot, "");
+	const h = createHash("sha256");
+	for (const row of entries) h.update(`${row}\n`);
+	return h.digest("hex");
+}
+
 export function collectWebAuditInputs(project: string, viewIds: string[]): WebAuditInputs {
 	const dir = webCapturesDir(project);
 	const files = listCapturedWebViews(project);
@@ -185,6 +216,7 @@ export function collectWebAuditInputs(project: string, viewIds: string[]): WebAu
 		metrics: existsSync(metricsPath) ? hashFile(metricsPath) : null,
 		artDirection: existsSync(contractPath) ? hashFile(contractPath) : null,
 		entry: entryCandidate ? hashFile(entryCandidate) : null,
+		dist: hashDirectoryTree(join(project, "dist")),
 	};
 }
 
@@ -374,6 +406,9 @@ export function evaluateWebAudit(project: string): { errors: string[]; warnings:
 	if (audit.inputs.entry !== current.entry) {
 		errors.push(`web audit vencida: archivo de entrada cambió después de auditar. ${rerun}`);
 	}
+	if (audit.inputs.dist !== undefined && audit.inputs.dist !== current.dist) {
+		errors.push(`web audit vencida: archivos en dist/ cambiaron después de auditar. ${rerun}`);
+	}
 
 	const brief = readWebBrief(project);
 	if (brief.intent && brief.intent !== asText(audit.intent).toLowerCase()) {
@@ -434,8 +469,12 @@ export function evaluateWebAudit(project: string): { errors: string[]; warnings:
 	for (const view of audit.views) {
 		if (!view || typeof view !== "object") continue;
 		const id = asText(view.id).toLowerCase();
-		const prev = byId.get(id);
-		if (!prev || asText(view.verdict).toLowerCase() === "block") byId.set(id, view);
+		if (!id) continue;
+		if (byId.has(id)) {
+			errors.push(`web audit inválida: más de un veredicto para ${id}. ${rerun}`);
+			continue;
+		}
+		byId.set(id, view);
 	}
 	for (const id of viewIds) {
 		const view = byId.get(id);
@@ -447,7 +486,9 @@ export function evaluateWebAudit(project: string): { errors: string[]; warnings:
 		const failed = Array.isArray(view.failed) ? view.failed : [];
 		const checks = failed.length > 0 ? ` (checks ${failed.join(", ")})` : "";
 		const line = `${id}${checks}: ${asText(view.evidence)}${view.fix ? ` -> ${view.fix}` : ""}`;
-		if (verdict === "block") errors.push(`vista bloqueada ${line}`);
+		if (verdict === "pass" && failed.length > 0) {
+			errors.push(`web audit inválida: pass con checks fallidos en ${id}. ${rerun}`);
+		} else if (verdict === "block") errors.push(`vista bloqueada ${line}`);
 		else if (verdict === "revise" && failed.some((n) => WEB_BLOCKING_CHECKS.includes(Number(n)))) {
 			errors.push(`vista a corregir ${line} (check bloqueante)`);
 		} else if (verdict === "revise") {

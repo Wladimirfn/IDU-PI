@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AUDIT_DIR } from "./video-audit.js";
 import { buildVideoToolEnv, resolveSystemPython } from "./video-binaries.js";
@@ -143,6 +143,39 @@ export function hasDeclaredAudioClips(project: string): boolean {
 	return voices.length > 0 || hasBgm;
 }
 
+export function resolveProjectMediaPath(project: string, selector: string): string | null {
+	if (typeof selector !== "string") return null;
+	const trimmed = selector.trim();
+	if (!trimmed || trimmed.includes("\0") || isAbsolute(trimmed) || /^[a-zA-Z]:/.test(trimmed) || trimmed.startsWith("/") || trimmed.startsWith("\\")) {
+		return null;
+	}
+	const base = resolve(project);
+	const realBase = existsSync(base) ? realpathSync(base) : base;
+	const target = resolve(base, trimmed);
+	const rel = relative(base, target);
+	if (rel.startsWith("..") || isAbsolute(rel)) return null;
+	if (existsSync(target)) {
+		try {
+			const realTarget = realpathSync(target);
+			const realRel = relative(realBase, realTarget);
+			if (realRel.startsWith("..") || isAbsolute(realRel)) return null;
+		} catch {
+			return null;
+		}
+	}
+	return target;
+}
+
+export function findUnsafeAudioSelectors(project: string): string[] {
+	const { voices, bgmSrc } = listDeclaredAudioTags(project);
+	const unsafe: string[] = [];
+	for (const tag of voices) {
+		if (!resolveProjectMediaPath(project, tag.src)) unsafe.push(tag.src);
+	}
+	if (bgmSrc && !resolveProjectMediaPath(project, bgmSrc)) unsafe.push(bgmSrc);
+	return unsafe;
+}
+
 export function collectAudioQaInputs(project: string): AudioQaInputs {
 	const indexPath = join(project, "index.html");
 	const manifestPath = join(project, "audio-manifest.json");
@@ -150,16 +183,26 @@ export function collectAudioQaInputs(project: string): AudioQaInputs {
 	const { voices: voiceTags, bgmSrc } = listDeclaredAudioTags(project);
 	const voices: Record<string, string> = {};
 	for (const tag of voiceTags) {
-		const wavPath = join(project, tag.src);
-		if (existsSync(wavPath)) voices[tag.src] = hashFile(wavPath);
+		const wavPath = resolveProjectMediaPath(project, tag.src);
+		if (wavPath && existsSync(wavPath)) voices[tag.src] = hashFile(wavPath);
 	}
 	const music: Record<string, string> = {};
 	let partitura: string | null = null;
 	if (bgmSrc) {
-		const bgmPath = join(project, bgmSrc);
-		if (existsSync(bgmPath)) music[bgmSrc] = hashFile(bgmPath);
-		const partPath = join(dirname(bgmPath), "partitura.json");
-		if (existsSync(partPath)) partitura = hashFile(partPath);
+		const bgmPath = resolveProjectMediaPath(project, bgmSrc);
+		if (bgmPath && existsSync(bgmPath)) {
+			music[bgmSrc] = hashFile(bgmPath);
+			const base = resolve(project);
+			const realBase = existsSync(base) ? realpathSync(base) : base;
+			const partPath = join(dirname(bgmPath), "partitura.json");
+			if (existsSync(partPath)) {
+				const realPart = realpathSync(partPath);
+				const relPart = relative(realBase, realPart);
+				if (!relPart.startsWith("..") && !isAbsolute(relPart)) {
+					partitura = hashFile(partPath);
+				}
+			}
+		}
 	}
 	const sourcePath = existsSync(indexPath) ? indexPath : existsSync(manifestPath) ? manifestPath : null;
 	return {
@@ -175,6 +218,13 @@ export function evaluateAudioQa(project: string): { errors: string[]; warnings: 
 	const errors: string[] = [];
 	const warnings: string[] = [];
 	const rerun = `Corré \`idu-pi video validate-audio --project "${project}"\`.`;
+	const unsafe = findUnsafeAudioSelectors(project);
+	if (unsafe.length > 0) {
+		for (const bad of unsafe) {
+			errors.push(`ruta de audio fuera del proyecto: ${bad}`);
+		}
+		return { errors, warnings, stale: false };
+	}
 	const file = audioQaFilePath(project);
 
 	if (!existsSync(file)) {

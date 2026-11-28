@@ -16,7 +16,7 @@ import {
 } from "../src/session-policy.js";
 import { aliasToUuid, findOwnerSessionEntry, getSessionKey, extractNativeSessionId } from "../src/session-ids.js";
 import { extractCleanSummary } from "../src/summary.js";
-import { getProfile, IDU_SESSIONS_DIR, IDU_LOGS_DIR } from "../src/config.js";
+import { getProfile, IDU_HOME, IDU_SESSIONS_DIR, IDU_LOGS_DIR } from "../src/config.js";
 import type { IduConfig, IduProfile, RunRecord } from "../src/types.js";
 
 const mockConfig: IduConfig = {
@@ -2430,6 +2430,55 @@ test("extractCleanSummary preserves prior fenced JSON when qwen plan mode trails
 		}),
 	].join("\n");
 	assert.equal(extractCleanSummary(normalStream, "qwen"), "Implemented all fixes and verified tests pass.");
+});
+
+test("CrossCliProcessManager rejects runId path traversal, mismatched record.runId, and external logPath", async () => {
+	const { readFileSync, writeFileSync, unlinkSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const manager = CrossCliProcessManager.getInstance();
+	const outsideJson = join(IDU_HOME, "outside-secret.json");
+	const outsideLog = join(tmpdir(), `idu-outside-${Date.now()}.log`);
+	const safeRunId = `IDU-SAFE-${Date.now()}`;
+	const safeSessionPath = join(IDU_SESSIONS_DIR, `${safeRunId}.json`);
+	const originalOutsideContent = JSON.stringify({
+		runId: "../outside-secret",
+		status: "running",
+		runnerPid: 99999999,
+		startedAt: "2020-01-01T00:00:00.000Z",
+		logPath: outsideLog,
+	});
+	writeFileSync(outsideJson, originalOutsideContent, "utf8");
+	writeFileSync(outsideLog, "SECRET_LOG_BYTES", "utf8");
+	writeJsonAtomic(safeSessionPath, {
+		runId: safeRunId,
+		sessionId: "s-safe",
+		profile: { harness: "pi", permissions: "read-only" },
+		request: { task: "t", profile: "explore-1" },
+		status: "completed",
+		startedAt: new Date().toISOString(),
+		logPath: outsideLog,
+		command: "pi",
+		args: [],
+	} as unknown as RunRecord);
+
+	try {
+		assert.equal(manager.getStatus("../outside-secret"), null);
+		assert.equal(manager.getResult("../outside-secret"), null);
+		assert.equal(manager.getStatus("..\\outside-secret"), null);
+		assert.equal(manager.getStatus("sub/run"), null);
+		// Outside file must remain untouched (not rewritten by stale recovery)
+		assert.equal(readFileSync(outsideJson, "utf8"), originalOutsideContent);
+
+		// A valid session whose logPath points outside IDU_HOME must not disclose external bytes
+		const safeRes = manager.getResult(safeRunId, true);
+		assert.ok(safeRes);
+		assert.equal(safeRes.stdout, "");
+	} finally {
+		try { unlinkSync(outsideJson); } catch {}
+		try { unlinkSync(outsideLog); } catch {}
+		try { unlinkSync(safeSessionPath); } catch {}
+	}
 });
 
 

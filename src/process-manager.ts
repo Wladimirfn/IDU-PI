@@ -3,11 +3,13 @@ import { randomUUID } from "node:crypto";
 import {
 	existsSync,
 	readFileSync,
+	realpathSync,
 	mkdirSync,
 	createWriteStream,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
+	IDU_HOME,
 	IDU_LOGS_DIR,
 	IDU_RUNTIME_DIR,
 	IDU_SESSIONS_DIR,
@@ -48,6 +50,52 @@ function generateRunId(profile: string): string {
 	const datePart = now.toISOString().replace(/[-:T]/g, "").slice(0, 14);
 	const rand = Math.random().toString(36).slice(2, 6);
 	return `IDU-${datePart}-${profile}-${rand}`;
+}
+
+function isPathInsideDir(dirPath: string, targetPath: string): boolean {
+	const rel = relative(dirPath, targetPath);
+	return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function resolveSafeSessionPath(runId: string): string | null {
+	if (typeof runId !== "string") return null;
+	const trimmed = runId.trim();
+	if (!trimmed || trimmed.startsWith(".") || /[\\/\0]/.test(trimmed) || trimmed.includes("..")) {
+		return null;
+	}
+	const sessionsRoot = resolve(IDU_SESSIONS_DIR);
+	const candidate = resolve(sessionsRoot, `${trimmed}.json`);
+	if (dirname(candidate) !== sessionsRoot || basename(candidate) !== `${trimmed}.json`) {
+		return null;
+	}
+	if (existsSync(candidate)) {
+		try {
+			const realRoot = realpathSync(sessionsRoot);
+			const realTarget = realpathSync(candidate);
+			if (!isPathInsideDir(realRoot, realTarget)) return null;
+		} catch {
+			return null;
+		}
+	}
+	return candidate;
+}
+
+function isSafeLogPath(logPath: string): boolean {
+	if (typeof logPath !== "string" || !logPath.trim() || logPath.includes("\0")) return false;
+	const allowedRoots = [IDU_LOGS_DIR, IDU_SESSIONS_DIR, IDU_HOME].map((dir) => resolve(dir));
+	const target = resolve(logPath);
+	if (!allowedRoots.some((root) => isPathInsideDir(root, target))) {
+		return false;
+	}
+	if (existsSync(target)) {
+		try {
+			const realTarget = realpathSync(target);
+			return allowedRoots.some((root) => existsSync(root) && isPathInsideDir(realpathSync(root), realTarget));
+		} catch {
+			return false;
+		}
+	}
+	return true;
 }
 
 export class CrossCliProcessManager {
@@ -442,13 +490,16 @@ export class CrossCliProcessManager {
 	}
 
 	public getStatus(runId: string): RunRecord | null {
-		const sessionPath = join(IDU_SESSIONS_DIR, `${runId}.json`);
-		if (!existsSync(sessionPath)) return null;
+		const sessionPath = resolveSafeSessionPath(runId);
+		if (!sessionPath || !existsSync(sessionPath)) return null;
 
 		let record: RunRecord | null = null;
 		try {
 			record = JSON.parse(readFileSync(sessionPath, "utf8")) as RunRecord;
 		} catch {
+			return null;
+		}
+		if (record && typeof record.runId === "string" && record.runId.trim() && record.runId !== runId.trim()) {
 			return null;
 		}
 
@@ -490,7 +541,7 @@ export class CrossCliProcessManager {
 			if (unreconcilable) {
 				let recoveredCode: number | null = null;
 				let logText = "";
-				if (existsSync(record.logPath)) {
+				if (isSafeLogPath(record.logPath) && existsSync(record.logPath)) {
 					try {
 						logText = readFileSync(record.logPath, "utf8");
 						const match = logText.match(/=== PROCESS CLOSED WITH CODE (\d+|null) ===/);
@@ -589,7 +640,7 @@ export class CrossCliProcessManager {
 
 		let stdout = "";
 		let stderr = "";
-		if (existsSync(status.logPath)) {
+		if (isSafeLogPath(status.logPath) && existsSync(status.logPath)) {
 			stdout = readFileSync(status.logPath, "utf8");
 		}
 

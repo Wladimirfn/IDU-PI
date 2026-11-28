@@ -6,20 +6,15 @@
  *   node capture_web.mjs --project <dir> [--url <http|file>] [--out-dir <dir>] [--playwright <path>] [--chrome <path>]
  */
 import { createServer } from "node:http";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, extname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 function arg(name, fallback) {
 	const i = process.argv.indexOf(`--${name}`);
 	return i >= 0 ? process.argv[i + 1] : fallback;
 }
-
-const projectRoot = resolve(arg("project", process.cwd()));
-const outDir = resolve(arg("out-dir", join(projectRoot, "audit", "web-captures")));
-const explicitUrl = arg("url", "");
-mkdirSync(outDir, { recursive: true });
 
 const MIME = {
 	".html": "text/html; charset=utf-8",
@@ -77,13 +72,33 @@ function findChrome() {
 	return candidates.find(existsSync);
 }
 
-function startStaticServer(rootDir) {
+function isWithinRoot(rootPath, candidatePath) {
+	const rel = relative(rootPath, candidatePath);
+	return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+export function startStaticServer(rootDir) {
+	const resolvedRoot = resolve(rootDir);
+	const realRoot = realpathSync(resolvedRoot);
 	return new Promise((resolveServer, reject) => {
 		const server = createServer((req, res) => {
 			const cleanUrl = (req.url || "/").split("?")[0].split("#")[0];
-			const rel = decodeURIComponent(cleanUrl).replace(/^\/+/, "");
-			let target = resolve(rootDir, rel || "index.html");
-			if (!target.startsWith(resolve(rootDir))) {
+			let decoded;
+			try {
+				decoded = decodeURIComponent(cleanUrl);
+			} catch {
+				res.writeHead(400);
+				res.end("Bad request");
+				return;
+			}
+			if (decoded.includes("\0")) {
+				res.writeHead(400);
+				res.end("Bad request");
+				return;
+			}
+			const rel = decoded.replace(/^\/+/, "");
+			let target = resolve(resolvedRoot, rel || "index.html");
+			if (!isWithinRoot(resolvedRoot, target)) {
 				res.writeHead(403);
 				res.end("Forbidden");
 				return;
@@ -97,7 +112,7 @@ function startStaticServer(rootDir) {
 					res.end();
 					return;
 				}
-				const fallback = join(rootDir, "index.html");
+				const fallback = join(resolvedRoot, "index.html");
 				if (existsSync(fallback) && !extname(target)) {
 					target = fallback;
 				} else {
@@ -106,9 +121,22 @@ function startStaticServer(rootDir) {
 					return;
 				}
 			}
-			const ext = extname(target).toLowerCase();
+			let realTarget;
+			try {
+				realTarget = realpathSync(target);
+			} catch {
+				res.writeHead(404);
+				res.end("Not found");
+				return;
+			}
+			if (!isWithinRoot(realRoot, realTarget)) {
+				res.writeHead(403);
+				res.end("Forbidden");
+				return;
+			}
+			const ext = extname(realTarget).toLowerCase();
 			res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
-			res.end(readFileSync(target));
+			res.end(readFileSync(realTarget));
 		});
 		server.on("error", reject);
 		server.listen(0, "127.0.0.1", () => {
@@ -117,6 +145,12 @@ function startStaticServer(rootDir) {
 		});
 	});
 }
+
+async function main() {
+const projectRoot = resolve(arg("project", process.cwd()));
+const outDir = resolve(arg("out-dir", join(projectRoot, "audit", "web-captures")));
+const explicitUrl = arg("url", "");
+mkdirSync(outDir, { recursive: true });
 
 let staticHandle = null;
 let targetUrl = explicitUrl;
@@ -232,4 +266,11 @@ try {
 } finally {
 	await browser.close();
 	if (staticHandle) staticHandle.server.close();
+}
+}
+
+const isMainModule =
+	Boolean(process.argv[1]) && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+if (isMainModule) {
+	await main();
 }
