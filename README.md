@@ -28,6 +28,8 @@ guarda —y sus límites— está en [SECURITY.md](SECURITY.md).
 ## Índice
 
 - [Instalación rápida](#instalación-rápida)
+- [Dependencias opcionales por capacidad](#dependencias-opcionales-por-capacidad)
+- [Skills incluidas y skills externas](#skills-incluidas-y-skills-externas)
 - [Por qué existe](#por-qué-existe)
 - [Flota de agentes por rol](#flota-de-agentes-por-rol)
 - [Herramientas MCP](#herramientas-mcp)
@@ -119,6 +121,51 @@ pnpm run verify
 
 Compila, corre la suite y comprueba que no haya deriva entre el protocolo documentado y el
 código. Si pasa, el arnés está sano.
+
+---
+
+## Dependencias opcionales por capacidad
+
+Para **delegación de código y auditoría**, alcanza con los requisitos base (`Node.js >= 24`, `pnpm 12.x` y al menos un CLI de IA). Si vos o tu agente van a usar **memoria compartida, grafo de código, edición/render de video, 3D en Blender, auditoría web o audio**, instalá también las piezas de la capacidad correspondiente:
+
+| Capacidad | Programas / paquetes a instalar | Cómo verificarlo / variable opcional |
+| :--- | :--- | :--- |
+| **Memoria compartida y workflow SDD/CodeGraph** | **Engram** (`engram mcp --tools=agent`) y **Gentle-AI / CodeGraph** (`codegraph`) | Ver sección [Memoria compartida (Engram)](#memoria-compartida-engram) y [Gentle-AI](https://github.com/Gentleman-Programming/gentle-ai) |
+| **Editor de frames (`iduframe` / HyperFrames)** | **`@wladimirfn/iduframe`** (`npm i -g @wladimirfn/iduframe`; incluye `hyperframes` `0.9.25` para `idu-pi video studio`, `status` y `measure`) | `idu-pi video probe --project .` · `IDUFRAME_CLI` |
+| **Video base + browser headless** | **`ffmpeg`** + **`ffprobe`** (WinGet: `Gyan.FFmpeg`; macOS/Linux: `brew`/`apt install ffmpeg`) y **Playwright** + Chromium (`npx playwright install chromium`) o Chrome/Edge | `idu-pi video probe --project .` · `IDU_FFMPEG`, `IDU_FFPROBE`, `PLAYWRIGHT_PATH`, `CHROME_PATH` |
+| **Gate de movimiento (`video validate`)** | **Python 3** con `numpy` y `Pillow` (`pip install numpy pillow`) | `idu-pi video validate --project .` · `IDU_PYTHON` |
+| **Blender 3D (`Engine: blender`)** | **Blender 5.x** (calibrado en `5.3.0`, en ruta estándar o `~/.idu/tools/blender-5.3.0/`), **`uv`/`uvx`**, addon `PYTHONUTF8=1 uvx mcp-for-blender install-addon` y servidor MCP `blender` (`uvx mcp-for-blender`) en el cliente | `idu-pi video probe --project .` · `IDU_BLENDER`, `IDU_UVX` |
+| **Remotion (`Engine: remotion`)** | **`@remotion/cli` 4.x** en el proyecto o en `~/.idu/tools/remotion` | `idu-pi video probe --project .` · `IDU_REMOTION_CLI` |
+| **Manim + Rough (`Engine: manim`)** | **Python 3.12** en venv aislado (`~/.idu/venvs/manim` o `.venv`) con `manim==0.22.1` y `rough==1.6` (no usar Python 3.13; `pdflatex`/`xelatex` opcional) | `idu-pi video probe --project .` · `IDU_MANIM_PYTHON` |
+| **Voz, STT y música** | **Python 3** (`numpy`, caché Whisper `openai/whisper-base` vía `transformers`/`whisper` para `--require-stt`), **voicebox** (`127.0.0.1:17493`, datos en `VOICEBOX_DATA`, helpers en `IDU_VOICE` fuera del repo) y **Lofi Live AI** (`LOFI_ENGINE` en `127.0.0.1:5180`) | `idu-pi video validate-audio --project .` · `IDU_STT_MODEL` |
+| **Web Craft (`idu-pi web`)** | **Playwright** + Chromium/Chrome/Edge; para proyectos `app-stack`, `vite`, `three`, `gsap`, `lenis`, `roughjs`, `button-sounds` (en el proyecto o en `~/.idu/tools/web`) | `idu-pi web probe --project .` |
+| **Seguridad adicional (`security-scan`)** | El escáner `builtin` (secretos + SAST) ya viene integrado; opcionalmente instalá **`gitleaks`**, **`semgrep`** y/o **`ast-grep`** en `PATH` | `idu-pi security-scan --diff` |
+
+Comandos rápidos de diagnóstico tras instalar:
+
+```bash
+idu-pi status
+idu-pi video probe --project .
+idu-pi web probe --project .
+idu-pi security-scan --diff
+```
+
+---
+
+## Skills incluidas y skills externas
+
+`node scripts/install.mjs` (vía [scripts/install-protocol-skill.mjs](scripts/install-protocol-skill.mjs)) sincroniza e instala automáticamente las **22 skills incluidas en el repositorio** (`skills-bundle/`, espejadas byte-a-byte en `.agents/skills/` y `.pi/skills/`) en los 9 harnesses detectados (`opencode`, `claude`, `pi`, `gemini`, `antigravity-cli`, `antigravity`, `codex`, `qwen`, `agents`):
+
+- **Orquestación, calidad y desarrollo (10):** `idu-pi-parent-protocol`, `security-audit-practice`, `codebase-audit-pre-push`, `bug-hunter`, `mcp-work-discipline`, `performance-optimizer`, `project-understanding`, `technical-change-tracker`, `jq`, `skill-check`.
+- **Web, diseño, 3D, video y audio (12):** `web-craft`, `kanagawa-html`, `soul-icons`, `shader-fx`, `video-production`, `blender-cinematic`, `remotion-engine`, `python-manim`, `story-continuity`, `higgsfield-scene`, `voice-narration`, `music-composition`.
+
+### Skills externas (no incluidas en este repositorio)
+
+Tu sistema o cliente puede contar además con skills complementarias que **no** forman parte de `IDU-PI` y se instalan por separado si tu flujo las necesita:
+
+- **Skills SDD / RDD / Git de [Gentle-AI](https://github.com/Gentleman-Programming/gentle-ai):** `sdd-*`, `judgment-day`, `rdd-defect-workflow`, `branch-pr`, `issue-creation`, `work-unit-commits`, etc. Se gestionan con `gentle-ai`, no con `IDU-PI`.
+- **Skills externas de GSAP u otros frameworks de terceros:** si vas a trabajar animaciones GSAP avanzadas junto con `web-craft`, existen skills específicas de GSAP (`gsap-core`, `gsap-timeline`, `gsap-scrolltrigger`, `gsap-react`, etc.) instalables por separado en tu harness.
+- **Skills `planned` en `video-lanes.json`:** `director-craft`, `pixelfx`, `webgpu-claude-skill`, `comfyui-8gb`, `elevenlabs-sfx-voice` y `music-mastering` figuran como hoja de ruta opcional y no se distribuyen todavía con el bundle.
 
 ---
 

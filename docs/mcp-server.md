@@ -112,6 +112,8 @@ claude mcp add idu-pi -- node /ruta/absoluta/al/repo/dist/src/mcp-server.js
 Usá la **ruta absoluta**. Un path relativo resuelve contra el cwd del cliente MCP, que no es el
 del proyecto.
 
+Otros clientes / requisitos opcionales: consultá la sección [Dependencias opcionales por capacidad](../README.md#dependencias-opcionales-por-capacidad) en el `README.md` si vas a conectar además `engram` o `blender` (`uvx mcp-for-blender`) o usar el stack multimedia/web (`@wladimirfn/iduframe`, `ffmpeg`, `Playwright`, `Blender`, `Manim`, `Remotion`).
+
 ## Notas de operación
 
 - `idu_postflight` con `expected_files: []` marca **todo** cambio observado como violación de
