@@ -1188,3 +1188,147 @@ test("testModelAcrossTerminals skips stale commandcode gateways on opencode/pi a
 		rmSync(fakeHome, { recursive: true, force: true });
 	}
 });
+
+test("discoverFleetCapabilities falls back to opencode auth list when auth.json is absent on Windows/v2.4+", async () => {
+	const root = mkdtempSync(join(tmpdir(), "idu-opt-oc-auth-list-"));
+	const prevIduHome = process.env.IDU_HOME;
+	const iduHome = join(root, "idu-home");
+	const fakeHome = join(root, "user-home");
+
+	try {
+		process.env.IDU_HOME = iduHome;
+		mkdirSync(iduHome, { recursive: true });
+		mkdirSync(join(fakeHome, ".local", "share", "opencode"), { recursive: true });
+
+		const discovery = await discoverFleetCapabilities({
+			homeDir: fakeHome,
+			env: { PATH: process.env.PATH ?? "" },
+			skipLiveEndpoints: true,
+			checkCliImpl: (cmd) => cmd === "opencode",
+			execCliImpl: (cmd, args) => {
+				if (cmd === "opencode" && args[0] === "auth" && args[1] === "list" && args.includes("--format") && args.includes("json")) {
+					return JSON.stringify([
+						{
+							id: "opencode",
+							name: "OpenCode",
+							connections: [{ type: "credential", id: "cred_redacted", method: "key" }],
+						},
+						{
+							id: "empty-conn-provider",
+							name: "Empty",
+							connections: [],
+						},
+					]);
+				}
+				if (cmd === "opencode" && args[0] === "models") {
+					return [
+						"opencode-go/gpt-5.6-luna",
+						"opencode-go/deepseek-v4.1-flash",
+						"opencode/beam-free",
+						"empty-conn-provider/ignored-model",
+						"unauthed-vendor/secret-model",
+					].join("\n");
+				}
+				return null;
+			},
+			readQuotaImpl: async () => [],
+		});
+
+		assert.ok(
+			discovery.candidates.some(
+				(c) => c.harness === "opencode" && c.provider === "opencode-go" && c.profileModel === "opencode-go/gpt-5.6-luna" && c.source === "cli-list" && c.billingModel === "plan",
+			),
+			"opencode-go/* models must be discovered when auth list reports id 'opencode'",
+		);
+		assert.ok(
+			discovery.candidates.some(
+				(c) => c.harness === "opencode" && c.provider === "opencode-go" && c.profileModel === "opencode-go/deepseek-v4.1-flash" && c.source === "cli-list",
+			),
+			"incumbent opencode-go/* model must register from cli-list rather than local-config fallback alone",
+		);
+		assert.ok(
+			discovery.candidates.some(
+				(c) => c.harness === "opencode" && c.provider === "opencode" && c.profileModel === "opencode/beam-free" && c.source === "cli-list",
+			),
+			"opencode/* models must also be discovered from auth list",
+		);
+		assert.ok(!discovery.candidates.some((c) => c.provider === "empty-conn-provider"));
+		assert.ok(!discovery.candidates.some((c) => c.provider === "unauthed-vendor"));
+		const ocProvider = discovery.providers.find((p) => p.provider === "opencode");
+		assert.ok(ocProvider && ocProvider.harnessHints.includes("opencode") && ocProvider.source === "opencode auth list");
+		const ocSummary = discovery.clis.find((c) => c.harness === "opencode");
+		assert.ok(ocSummary?.authProviders.includes("opencode-go"));
+		assert.ok(ocSummary?.authProviders.includes("opencode"));
+	} finally {
+		if (prevIduHome === undefined) delete process.env.IDU_HOME;
+		else process.env.IDU_HOME = prevIduHome;
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("discoverFleetCapabilities merges opencode.db CLI auth with auth.json while preserving expired blocks and tolerating non-JSON", async () => {
+	const root = mkdtempSync(join(tmpdir(), "idu-opt-oc-hybrid-"));
+	const prevIduHome = process.env.IDU_HOME;
+	const iduHome = join(root, "idu-home");
+	const fakeHome = join(root, "user-home");
+
+	try {
+		process.env.IDU_HOME = iduHome;
+		mkdirSync(iduHome, { recursive: true });
+		mkdirSync(join(fakeHome, ".local", "share", "opencode"), { recursive: true });
+		writeFileSync(
+			join(fakeHome, ".local", "share", "opencode", "auth.json"),
+			JSON.stringify({
+				openai: { type: "oauth", access: "expired-tok", expires: 1_000_000 },
+				zai: { type: "api", key: "valid-zai-tok" },
+			}),
+			"utf8",
+		);
+		writeFileSync(join(fakeHome, ".local", "share", "opencode", "opencode.db"), "", "utf8");
+
+		const hybrid = await discoverFleetCapabilities({
+			homeDir: fakeHome,
+			env: { PATH: process.env.PATH ?? "" },
+			skipLiveEndpoints: true,
+			checkCliImpl: (cmd) => cmd === "opencode",
+			execCliImpl: (cmd, args) => {
+				if (cmd === "opencode" && args[0] === "auth" && args[1] === "list") {
+					return JSON.stringify([
+						{ id: "openai", connections: [{ type: "credential", method: "oauth" }] },
+						{ id: "opencode", connections: [{ type: "credential", method: "oauth" }] },
+						{ id: "zai", connections: [{ type: "credential", method: "key" }] },
+					]);
+				}
+				if (cmd === "opencode" && args[0] === "models") {
+					return ["openai/gpt-6.1-terra", "zai/glm-5", "opencode-go/gpt-5.6-luna"].join("\n");
+				}
+				return null;
+			},
+			readQuotaImpl: async () => [],
+		});
+
+		assert.ok(!hybrid.candidates.some((c) => c.profileModel === "openai/gpt-6.1-terra"), "expired auth.json token must remain blocked");
+		assert.ok(hybrid.candidates.some((c) => c.profileModel === "zai/glm-5"));
+		assert.ok(hybrid.candidates.some((c) => c.profileModel === "opencode-go/gpt-5.6-luna" && c.source === "cli-list"));
+		assert.equal(hybrid.providers.filter((p) => p.provider === "zai").length, 1);
+
+		const malformed = await discoverFleetCapabilities({
+			homeDir: fakeHome,
+			env: { PATH: process.env.PATH ?? "" },
+			skipLiveEndpoints: true,
+			checkCliImpl: (cmd) => cmd === "opencode",
+			execCliImpl: (cmd, args) => {
+				if (cmd === "opencode" && args[0] === "auth") return "not valid json";
+				if (cmd === "opencode" && args[0] === "models") return "opencode-go/gpt-5.6-luna\nzai/glm-5\n";
+				return null;
+			},
+			readQuotaImpl: async () => [],
+		});
+		assert.ok(!malformed.candidates.some((c) => c.profileModel === "opencode-go/gpt-5.6-luna"));
+		assert.ok(malformed.candidates.some((c) => c.profileModel === "zai/glm-5"));
+	} finally {
+		if (prevIduHome === undefined) delete process.env.IDU_HOME;
+		else process.env.IDU_HOME = prevIduHome;
+		rmSync(root, { recursive: true, force: true });
+	}
+});

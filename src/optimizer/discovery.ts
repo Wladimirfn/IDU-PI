@@ -127,12 +127,31 @@ function safeReadJson<T = Record<string, unknown>>(filePath: string): T | null {
 	}
 }
 
+function parseOpenCodeAuthList(raw: string | null): string[] {
+	if (!raw?.trim()) return [];
+	try {
+		const parsed = JSON.parse(raw) as unknown;
+		if (!Array.isArray(parsed)) return [];
+		const ids: string[] = [];
+		for (const item of parsed) {
+			if (!item || typeof item !== "object") continue;
+			const rec = item as Record<string, unknown>;
+			if (typeof rec.id !== "string" || !rec.id.trim()) continue;
+			if (Array.isArray(rec.connections) && rec.connections.length === 0) continue;
+			ids.push(rec.id.trim());
+		}
+		return ids;
+	} catch {
+		return [];
+	}
+}
+
 function defaultExecCli(command: string, args: string[]): string | null {
 	try {
 		const unwrapped = unwrapCmdExecutable(command, args);
 		return execFileSync(unwrapped.command, unwrapped.args, {
 			encoding: "utf8",
-			timeout: 8_000,
+			timeout: 20_000,
 			windowsHide: true,
 			stdio: ["ignore", "pipe", "ignore"],
 		}).trim();
@@ -525,6 +544,15 @@ export async function discoverFleetCapabilities(options: DiscoveryOptions = {}):
 		safeReadJson<Record<string, unknown>>(join(home, ".config", "opencode", "opencode.json"));
 	const ocAuthedProviders = new Set<string>();
 	const blockedOcProviders = new Set<string>();
+	const grantOpenCodeProvider = (prov: string) => {
+		if (blockedOcProviders.has(prov)) return;
+		ocAuthedProviders.add(prov);
+		// OpenCode CLI exposes `"opencode"` in auth stores while listing
+		// subscription models under both `opencode/*` and `opencode-go/*`.
+		if (prov === "opencode" && !blockedOcProviders.has("opencode-go")) {
+			ocAuthedProviders.add("opencode-go");
+		}
+	};
 	const nowMs = Date.now();
 	if (ocAuth) {
 		for (const [prov, v] of Object.entries(ocAuth)) {
@@ -546,7 +574,7 @@ export async function discoverFleetCapabilities(options: DiscoveryOptions = {}):
 				blockedOcProviders.add(prov);
 				warnings.push(`opencode/${prov}: token OAuth expirado (excluido hasta re-autenticar).`);
 			} else {
-				ocAuthedProviders.add(prov);
+				grantOpenCodeProvider(prov);
 			}
 		}
 	}
@@ -612,10 +640,32 @@ export async function discoverFleetCapabilities(options: DiscoveryOptions = {}):
 			}
 
 			if (ocAuth && prov in ocAuth) {
-				ocAuthedProviders.add(prov);
+				grantOpenCodeProvider(prov);
 			} else if (baseUrl && staticKey) {
-				ocAuthedProviders.add(prov);
+				grantOpenCodeProvider(prov);
 			}
+		}
+	}
+	// OpenCode v2.4+ (especially on Windows) stores credentials in `~/.local/share/opencode/opencode.db`
+	// instead of (or in addition to) `auth.json`. Query `opencode auth list --format json` when
+	// `auth.json` is missing/empty or `opencode.db` exists, respecting blocked/expired providers.
+	if (
+		cliAvail.get("opencode")?.available &&
+		(!ocAuth || Object.keys(ocAuth).length === 0 || existsSync(join(home, ".local", "share", "opencode", "opencode.db")))
+	) {
+		const cliAuthIds = parseOpenCodeAuthList(
+			execCli(cliAvail.get("opencode")!.command, ["auth", "list", "--format", "json"]),
+		);
+		for (const prov of cliAuthIds) {
+			if (blockedOcProviders.has(prov)) continue;
+			registerProvider({
+				provider: prov,
+				harnessHints: ["opencode"],
+				authType: classifyBillingModel(prov),
+				authStatus: "active",
+				source: "opencode auth list",
+			});
+			grantOpenCodeProvider(prov);
 		}
 	}
 	if (nanKey) ocAuthedProviders.add("nan");
