@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync, execSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -122,8 +122,118 @@ function detectInstallState() {
 		corepack: detectTool("corepack", ["--version"], mockTools),
 		pnpm: detectTool("corepack", ["pnpm", "--version"], mockTools, "pnpm"),
 		iduGlobal: detectIduGlobal(mockTools),
+		iduframe: detectIduframe(userHome, env, mockTools),
+		ffmpeg: detectFfmpegPresent(userHome, env, mockTools),
+		blender: detectBlenderPresent(userHome, iduHome, env, mockTools),
+		uvx: detectCommandPresent("uvx", mockTools, [join(userHome, ".local", "bin")]),
+		engram: detectCommandPresent("engram", mockTools),
 		mcpPresent: existsSync(join(agentDir, "mcp.json")),
 	};
+}
+
+function detectFfmpegPresent(userHome, env, mocks) {
+	if (Object.hasOwn(mocks, "ffmpeg")) {
+		const value = mocks.ffmpeg;
+		return value ? { found: true, version: typeof value === "string" ? value : "mocked" } : { found: false };
+	}
+	if (env.IDU_FFMPEG?.trim() && existsSync(env.IDU_FFMPEG.trim())) return { found: true };
+	const extra =
+		process.platform === "win32"
+			? [
+					join(userHome, "scoop", "apps", "ffmpeg", "current", "bin"),
+					"C:\\ffmpeg\\bin",
+					"C:\\ProgramData\\chocolatey\\bin",
+				]
+			: ["/usr/local/bin", "/opt/homebrew/bin"];
+	if (process.platform === "win32") {
+		const pkgsDir = join(env.LOCALAPPDATA || join(userHome, "AppData", "Local"), "Microsoft", "WinGet", "Packages");
+		if (existsSync(pkgsDir)) {
+			try {
+				for (const pkg of readdirSync(pkgsDir).filter((d) => /ffmpeg/i.test(d))) {
+					for (const sub of readdirSync(join(pkgsDir, pkg))) {
+						extra.push(join(pkgsDir, pkg, sub, "bin"));
+					}
+				}
+			} catch {
+				// Ignore unreadable package cache directories.
+			}
+		}
+	}
+	return detectCommandPresent("ffmpeg", mocks, extra);
+}
+
+function detectCommandPresent(command, mocks, extraDirs = []) {
+	if (Object.hasOwn(mocks, command)) {
+		const value = mocks[command];
+		return value ? { found: true, version: typeof value === "string" ? value : "mocked" } : { found: false };
+	}
+	const exe = process.platform === "win32" ? `${command}.exe` : command;
+	for (const dir of extraDirs) {
+		if (existsSync(join(dir, exe))) return { found: true };
+	}
+	const finder = process.platform === "win32" ? "where" : "which";
+	try {
+		const output = execFileSync(finder, [command], {
+			encoding: "utf8",
+			timeout: 3000,
+			stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+		return { found: Boolean(output) };
+	} catch {
+		return { found: false };
+	}
+}
+
+function detectIduframe(userHome, env, mocks) {
+	if (Object.hasOwn(mocks, "iduframe")) {
+		const value = mocks.iduframe;
+		return value ? { found: true, version: typeof value === "string" ? value : "mocked" } : { found: false };
+	}
+	const candidates = [
+		env.IDUFRAME_CLI?.trim(),
+		env.APPDATA ? join(env.APPDATA, "npm", "node_modules", "@wladimirfn", "iduframe", "src", "cli.mjs") : "",
+		"/usr/local/lib/node_modules/@wladimirfn/iduframe/src/cli.mjs",
+		"/usr/lib/node_modules/@wladimirfn/iduframe/src/cli.mjs",
+		join(userHome, ".npm-global", "lib", "node_modules", "@wladimirfn", "iduframe", "src", "cli.mjs"),
+	].filter(Boolean);
+	if (candidates.some((p) => existsSync(p))) return { found: true };
+	return detectCommandPresent("iduframe", mocks);
+}
+
+function detectBlenderPresent(userHome, iduHome, env, mocks) {
+	if (Object.hasOwn(mocks, "blender")) {
+		const value = mocks.blender;
+		return value ? { found: true, version: typeof value === "string" ? value : "mocked" } : { found: false };
+	}
+	if (env.IDU_BLENDER?.trim() && existsSync(env.IDU_BLENDER.trim())) return { found: true };
+	const extra = process.platform === "darwin" ? ["/Applications/Blender.app/Contents/MacOS"] : [];
+	const iduTools = join(iduHome, "tools");
+	if (existsSync(iduTools)) {
+		try {
+			for (const entry of readdirSync(iduTools).filter((d) => /^blender/i.test(d))) {
+				extra.push(join(iduTools, entry));
+			}
+		} catch {
+			// Ignore unreadable tools directory.
+		}
+	}
+	if (process.platform === "win32") {
+		for (const base of [
+			env.ProgramFiles || "C:\\Program Files",
+			join(env.LOCALAPPDATA || join(userHome, "AppData", "Local"), "Programs"),
+		]) {
+			const bf = join(base, "Blender Foundation");
+			if (!existsSync(bf)) continue;
+			try {
+				for (const entry of readdirSync(bf).filter((d) => /^blender/i.test(d))) {
+					extra.push(join(bf, entry));
+				}
+			} catch {
+				// Ignore unreadable Blender folder.
+			}
+		}
+	}
+	return detectCommandPresent("blender", mocks, extra);
 }
 
 function parseMockTools(raw) {
@@ -295,6 +405,15 @@ function formatInstaller(detection, plan) {
 		"Archivos/rutas que tocaría:",
 		...plannedTouches(plan).map((line) => `- ${line}`),
 		"",
+		"Herramientas opcionales (no obligatorias para delegar código; ver README#dependencias-opcionales-por-capacidad):",
+		`- iduframe (HyperFrames Studio): ${detection.iduframe.found ? "present" : "missing"} -> npm i -g @wladimirfn/iduframe`,
+		`- ffmpeg (render/audio/motion gate): ${detection.ffmpeg.found ? "present" : "missing"} (winget install Gyan.FFmpeg | brew/apt install ffmpeg)`,
+		`- blender + uvx (3D Cycles/MCP): blender=${detection.blender.found ? "present" : "missing"}, uvx=${detection.uvx.found ? "present" : "missing"} -> PYTHONUTF8=1 uvx mcp-for-blender install-addon`,
+		`- engram (memoria compartida MCP): ${detection.engram.found ? "present" : "missing"}`,
+		"- Extras según lane/tarea: Playwright + Chromium, Python 3.12 (manim + rough, numpy, Pillow), @remotion/cli, voicebox (127.0.0.1:17493), Lofi Live AI (127.0.0.1:5180)",
+		"- Skills: 22 incluidas en skills-bundle/; SDD/RDD (gentle-ai), GSAP u otras de terceros van aparte (ver README#skills-incluidas-y-skills-externas).",
+		"- Diagnóstico post-install: idu-pi status | idu-pi video probe | idu-pi web probe | idu-pi security-scan",
+		"",
 		"Seguridad:",
 		"- No ejecuta bootstrap remoto opaco ni scripts de dependencias.",
 		"- Usa pnpm-lock.yaml con --frozen-lockfile --ignore-scripts; pnpm puede descargar paquetes fijados desde el registry/cache configurado.",
@@ -384,26 +503,11 @@ async function askAddPath(shimDir) {
 	}
 }
 
-async function runInstaller(plan) {
-	for (const step of plan) {
-		if (!step.enabled) {
-			console.log(step.skipReason);
-			continue;
-		}
-		if (step.name === "Crear shim idu-pi local") {
-			installShim();
-			continue;
-		}
-		if (step.combinedWithPrevious) continue;
-		for (const command of step.preCommands ?? []) runCommand(command);
-		if (!step.command) continue;
-		runCommand(step.command);
-	}
+async function ensureShimPathConfigured(state) {
 	if (args.noShim) {
 		console.log("PATH no modificado porque --no-shim omite el shim local.");
 		return;
 	}
-	const state = detectInstallState();
 	if (state.shimInPath) {
 		console.log(`PATH ya contiene: ${state.shimDir}`);
 		console.log("PATH no modificado porque ya estaba configurado.");
@@ -427,6 +531,40 @@ async function runInstaller(plan) {
 	console.log(
 		`Mientras tanto usá: node ${join(packageRoot, "dist", "src", "cli.js")}`,
 	);
+}
+
+async function runInstaller(plan) {
+	for (const step of plan) {
+		if (!step.enabled) {
+			console.log(step.skipReason);
+			continue;
+		}
+		if (step.name === "Crear shim idu-pi local") {
+			installShim();
+			continue;
+		}
+		if (step.combinedWithPrevious) continue;
+		for (const command of step.preCommands ?? []) runCommand(command);
+		if (!step.command) continue;
+		runCommand(step.command);
+	}
+	const state = detectInstallState();
+	await ensureShimPathConfigured(state);
+	printPostInstallSummary(state);
+}
+
+function printPostInstallSummary(state) {
+	const missingOptional = [];
+	if (!state.iduframe.found) missingOptional.push("@wladimirfn/iduframe (`npm i -g @wladimirfn/iduframe`)");
+	if (!state.ffmpeg.found) missingOptional.push("ffmpeg/ffprobe");
+	if (!state.blender.found) missingOptional.push("Blender 5.x + `uvx mcp-for-blender install-addon`");
+	if (!state.engram.found) missingOptional.push("Engram (`engram mcp --tools=agent`)");
+	if (missingOptional.length > 0) {
+		console.log("");
+		console.log("Dependencias opcionales no detectadas ahora (solo necesarias si usás esas capacidades; detalle en README.md):");
+		for (const item of missingOptional) console.log(`- ${item}`);
+	}
+	console.log("Para comprobar herramientas multimedia/web después de instalar: idu-pi video probe | idu-pi web probe");
 }
 
 function addShimToUserPath(shimDir) {

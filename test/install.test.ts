@@ -144,3 +144,25 @@ test("Windows install writes the .cmd and .ps1 shims", { skip: !IS_WINDOWS }, ()
 		rmSync(shimDir, { recursive: true, force: true });
 	}
 });
+
+test("installer plan documents optional multimedia/web tools and bundled vs external skills", () => {
+	const { status, stdout } = runInstaller(["--dry-run"], {
+		IDU_PI_INSTALL_MOCK_TOOLS: JSON.stringify({
+			node: "v24.0.0",
+			git: "2.50.0",
+			corepack: "0.30.0",
+			pnpm: "12.23.0",
+			iduframe: false,
+			ffmpeg: true,
+			blender: false,
+			uvx: false,
+			engram: false,
+		}),
+	});
+	assert.equal(status, 0);
+	assert.match(stdout, /Herramientas opcionales/u);
+	assert.match(stdout, /iduframe \(HyperFrames Studio\): missing/u);
+	assert.match(stdout, /ffmpeg \(render\/audio\/motion gate\): present/u);
+	assert.match(stdout, /22 incluidas en skills-bundle/u);
+	assert.match(stdout, /idu-pi video probe \| idu-pi web probe/u);
+});
