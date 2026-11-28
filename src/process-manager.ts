@@ -206,7 +206,7 @@ export class CrossCliProcessManager {
 			const sddCheck = checkActiveSddAttempt(workingDir, request.task);
 			if (sddCheck.blocked) {
 				throw new Error(
-					`SDD WORK UNIT IMPLEMENTATION VIOLATION: ${sddCheck.reason} Delegating workspace mutation (profile: "${request.profile}") to an external CLI worker is blocked. Primary implementation must be performed locally by the active orchestrator or local SDD phase subagents (sdd-apply). Use read-only/advisory profiles (e.g. "architecture") for external review.`,
+					`SDD WORK UNIT IMPLEMENTATION VIOLATION: ${sddCheck.reason} Delegating workspace mutation (profile: "${request.profile}") to an external CLI worker is blocked. Primary implementation must be performed locally by the active orchestrator or local SDD phase subagents (sdd-apply). Use read-only/advisory profiles (e.g. "arch-1" or "audit-1") for external review.`,
 				);
 			}
 		}

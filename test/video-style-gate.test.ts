@@ -211,13 +211,17 @@ test("video audit refuses an unknown intent before spending a model call", () =>
 });
 
 test("video audit refuses a profile on the author's own harness", () => {
-	// audit-claude is a built-in profile on the claude harness; the author in
-	// STYLE_OK is claude-code. The refusal happens before any worker starts.
-	const dir = project(STYLE_OK);
+	// audit-1 is a built-in profile on the antigravity harness; match the brief
+	// author to antigravity so independence fails before any worker starts.
+	const dir = project({
+		...STYLE_OK,
+		"style-brief.md":
+			"# Style Brief\n- Intent: presentation\n- Author: antigravity/gemini-4-argon-high\n- Lane: vector-explainer\n- Approved e00: yes\n",
+	});
 	try {
 		const res = spawnSync(
 			process.execPath,
-			[CLI, "video", "audit", "--project", dir, "--profile", "audit-claude"],
+			[CLI, "video", "audit", "--project", dir, "--profile", "audit-1"],
 			{ encoding: "utf8" },
 		);
 		assert.notEqual(res.status, 0);

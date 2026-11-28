@@ -1,6 +1,6 @@
 # Host Skill Index
 
-idu-pi-owned skills are listed first (managed by idu-pi; refresh via `idu-pi idu-skills-deploy --target <host>`). Anything not below comes from you or another tool; idu-pi does not modify those.
+idu-pi-owned skills are listed first (managed by idu-pi; refresh via `node scripts/install-protocol-skill.mjs`). Anything not below comes from you or another tool; idu-pi does not modify those.
 
 | Skill | Path |
 | --- | --- |
@@ -26,4 +26,3 @@ idu-pi-owned skills are listed first (managed by idu-pi; refresh via `idu-pi idu
 | video-production | .pi/skills/video-production/SKILL.md |
 | voice-narration | .pi/skills/voice-narration/SKILL.md |
 | web-craft | .pi/skills/web-craft/SKILL.md |
-| user-pi-skill | .pi/skills/user-pi-skill |

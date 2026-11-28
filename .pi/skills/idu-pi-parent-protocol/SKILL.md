@@ -29,7 +29,7 @@ idu-pi optimize [--fleet <name>] [--roles a,b] [--json]       # zero-spend disco
 idu-pi optimize --run-bench [--fleet <name>] [--json]         # run bounded mini-benchmark only on approved shortlist
 idu-pi optimize --apply [--fleet <name>]                      # backup & apply approved updates to target fleet
 idu-pi security-scan [--diff|--full] [--cwd <dir>] [--format prompt|json]  # local secret/SAST pre-scan for security audits
-idu-pi delegate "<task>" --profile <slot> [--fleet <name>]    # spawn one worker (defaults to "fast" when --profile is omitted)
+idu-pi delegate "<task>" --profile <slot> [--fleet <name>]    # spawn one worker (defaults to "explore-1" when --profile is omitted)
 idu-pi wait <runId> --timeout 540000                          # block until a delegated worker finishes
 ```
 
@@ -82,17 +82,17 @@ Profiles are organized by **role** using model-agnostic slot IDs (`work-1..3`, `
 
 | Role | Canonical Slots (current CLI · model in default fleet) |
 |---|---|
-| Exploración (read-only, parallel) | `explore-1` (pi · DeepSeek V4 Flash nan) · `explore-2` (gentle-shell · GLM 5.3 Flash nan) · `explore-3` (opencode · MiMo 2.6 Flash high nan) |
-| Consultas (read-only) | `consult-1` (opencode · GPT-6.1 Terra) · `consult-2` (cmdc · Xiaomi MiMo 2.6 Pro) · `consult-3` (claude · Opus 5.5) · `consult-4` (agy · Gemini 4 Hydrogen XHigh) |
-| Arquitectura (read-only) | `arch-1` (agy · Gemini 4 Argon high) · `arch-2` (claude · Opus 5.5) · `arch-3` (opencode · GPT-6.1 Sol) · `arch-4` (pi · Kimi K3.1 Pro nan) |
-| Diseño (workspace assets) | `design-1` (opencode · Kimi K3.1 Pro nan) · `design-2` (mcode · Kimi K3.1 Pro nan) |
-| Iconografía (workspace assets, parallel) | `icon-1` (mcode · Kimi K3.1 Pro nan) · `icon-2` (opencode · MiMo 2.6 Flash max nan) |
-| Voz (workspace assets) | `voice-1` (cmdc · DeepSeek V4 Flash nan) — narra guiones con voicebox |
-| Música (workspace assets) | `music-1` (cmdc · DeepSeek V4 Flash nan) — compone con Lofi Live AI |
-| Auditoría (read-only, cross) | `audit-1` (agy · Gemini 4 Argon high) · `audit-2` (claude · Opus 5.5) · `audit-3` (opencode · DeepSeek V4 Flash nan) · `audit-4` (pi · HY4 nan) · `audit-5` (pi · Kimi K3.1 Pro nan) |
-| **Trabajo / implementación** (workspace) | `work-1` (mcode · GLM 5.3 Flash nan) · `work-2` (pi · DeepSeek V4 Flash nan) · `work-3` (kimi · HY4 nan) |
+| Exploración (read-only, parallel) | `explore-1` (pi · deepseek-v4-flash nan) · `explore-2` (gentle-shell · glm5.3-flash nan) · `explore-3` (opencode · mimo-v2.6-flash nan) |
+| Consultas (read-only) | `consult-1` (opencode · openai/gpt-6.1-terra) · `consult-2` (cmdc · xiaomi/mimo-v2.6-pro) · `consult-3` (agy · claude-opus-5-5-high) · `consult-4` (agy · gemini-4-hydrogen-xhigh) |
+| Arquitectura (read-only) | `arch-1` (agy · gemini-4-argon-high) · `arch-2` (agy · claude-opus-5-5-high) · `arch-3` (opencode · openai/gpt-6.1-sol) · `arch-4` (pi · kimi-k3.1-pro nan) |
+| Diseño (workspace assets) | `design-1` (agy · gemini-4-hydrogen-xhigh) · `design-2` (agy · gemini-4-neon-xhigh) |
+| Iconografía (workspace assets, parallel) | `icon-1` (mcode · custom_provider:nan/kimi-k3.1-pro) · `icon-2` (opencode · nan/mimo-v2.6-flash#max) |
+| Voz (workspace assets) | `voice-1` (cmdc · nan/deepseek-v4-flash) — narra guiones con voicebox |
+| Música (workspace assets) | `music-1` (cmdc · nan/deepseek-v4-flash) — compone con Lofi Live AI |
+| Auditoría (read-only, cross) | `audit-1` (agy · gemini-4-argon-high) · `audit-2` (agy · claude-opus-5-5-high) · `audit-3` (cmdc · xiaomi/mimo-v2.6-pro) · `audit-4` (pi · hy4 nan) · `audit-5` (pi · kimi-k3.1-pro nan) |
+| **Trabajo / implementación** (workspace) | `work-1` (opencode · opencode-go/deepseek-v4.1-flash · effort max) · `work-2` (cmdc · command-code/deepseek/deepseek-v4.1-flash · effort high) · `work-3` (opencode · opencode-go/deepseek-v4.1-flash · effort high) |
 
-The work role uses **NaN-hosted models only** across verified top harnesses (`mcode`, `pi`, `kimi`). Effort lives in each CLI's config or slug convention, never in a profile field. All three were verified to actually write files, not just answer.
+`DEFAULT_PROFILES` ships this exact 25-agent fleet (`replaceDefaults: true`), and `idu-pi setup profiles-init` (called by `scripts/install.mjs`) seeds `~/.idu/profiles.json` when absent. `effort` is an optional profile field (`off | low | medium | high | xhigh | max`), translated per CLI or falling back to CLI config/slug variants.
 
 **Arbitration is a tool, not a role.** Call `idu_arbitrate` to choose among options you
 already formulated, without spawning a CLI:
@@ -131,10 +131,11 @@ When the user asks to review, update, or optimize `idupi` agents/models/CLIs (fo
   user approval. To go faster inside a role, ask first, then add another CLI/model
   alternative *within that role* — that still counts as creating a profile.
 - `~/.idu/profiles.json` is the global `default` fleet; create/use named fleets (`~/.idu/fleets/<name>.json` via `idu-pi fleet create`) or pass `fleet` when projects or orchestrators need isolated configurations.
-- `effort` is **not** a profile field. It lives in each CLI's own config:
-  `reasoningEffort[<model>]` in `~/.commandcode/config.json` (cmdc), the model slug suffix
-  (`deepseek-v4-flash:high`) for gentle-shell, the `-high` slug for agy, and
-  `~/.minimax/config.yaml` for mcode. Editing "effort" in a profile does nothing.
+- `effort` is an optional profile field (`off | low | medium | high | xhigh | max`), set via
+  `idu-pi fleet set-agent <slot> --effort <level>` or `e` in `idupi`. When set, idu-pi
+  maps it to each CLI's native flag (`#<variant>` on opencode, `--thinking` on pi/gentle-shell,
+  `--effort` on claude/cmdc/mcode/agy, `model_reasoning_effort` on codex); when unset, the CLI
+  falls back to its local config or model slug convention (`#max`, `-high`, `-xhigh`).
 
 ### Profile routing quirks
 

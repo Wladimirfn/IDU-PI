@@ -49,7 +49,7 @@ guarda —y sus límites— está en [SECURITY.md](SECURITY.md).
 | Requisito | Versión | Nota |
 | :--- | :--- | :--- |
 | **Node.js** | ≥ 24 | Campo `engines` del `package.json` |
-| **pnpm** | 11.x | Se activa con `corepack` |
+| **pnpm** | 12.x | Se activa con `corepack` |
 | **Al menos un CLI de IA** | — | El arnés detecta cuáles tienes; no exige ninguno |
 
 ### Pasos
@@ -64,7 +64,7 @@ corepack enable
 pnpm install
 pnpm build
 
-# 3. Instalar: dependencias, build, MCP de Pi y shim idu-pi
+# 3. Instalar: dependencias, build, MCP de Pi, flota (25 agentes), skills y shims
 node scripts/install.mjs
 
 # 4. Verificar qué detectó
@@ -72,16 +72,17 @@ pnpm run cli status
 ```
 
 `scripts/install.mjs` instala dependencias, compila, agrega `idu-pi` al MCP de Pi
-(`~/.pi/agent/mcp.json`, con backup y sin pisar otros servidores; `--no-mcp` lo omite) y crea el
-shim `idu-pi`. En Windows el shim son `idu-pi.cmd` e `idu-pi.ps1` en
-`%LOCALAPPDATA%\idu-pi\bin`; en Linux y macOS es un script `idu-pi` con permiso de ejecución en
-`~/.local/bin`. En POSIX el instalador **no** edita tu shell rc: si esa carpeta no está en `PATH`,
-imprime la línea exacta que tenés que agregar. Para hacer solo el paso de Pi: `pnpm run cli setup mcp-init` (`--dry-run` para ver
-el resultado sin escribir, `--force` para reemplazar una entrada existente). **No escribe**
-`~/.idu/config.json` ni `~/.idu/profiles.json`: sin ellos el arnés usa los 12 presets del
-proyecto. La flota por rol se declara a mano en `~/.idu/profiles.json` (ver
-[Perfiles de ejecución](#perfiles-de-ejecución)). `pnpm run cli status` muestra qué CLIs
-detecta: los que no tengas simplemente no aparecen.
+(`~/.pi/agent/mcp.json`, con backup y sin pisar otros servidores; `--no-mcp` lo omite), inicializa
+`~/.idu/profiles.json` con la flota calibrada de 25 agentes si todavía no existe (`setup profiles-init`,
+sin pisar tu configuración previa salvo `--force`; `--no-profiles` lo omite), instala y sincroniza
+las 22 skills del repositorio —incluida `security-audit-practice`— en los harnesses detectados
+(`scripts/install-protocol-skill.mjs`; `--no-skills` lo omite), y crea el shim `idu-pi`. En Windows
+el shim son `idu-pi.cmd` e `idu-pi.ps1` en `%LOCALAPPDATA%\idu-pi\bin`; en Linux y macOS es un script
+`idu-pi` con permiso de ejecución en `~/.local/bin`. En POSIX el instalador **no** edita tu shell rc:
+si esa carpeta no está en `PATH`, imprime la línea exacta que tenés que agregar. Para ejecutar
+únicamente un paso de setup: `pnpm run cli setup mcp-init` o `pnpm run cli setup profiles-init`
+(`--dry-run` para ver el resultado sin escribir, `--force` para reemplazar una configuración existente).
+`pnpm run cli status` muestra qué CLIs detecta: los que no tengas simplemente no aparecen.
 
 ### Conectar el servidor MCP
 
@@ -161,8 +162,11 @@ lanzar agentes en paralelo o cambiar de modelo según la tarea y la cuota.
 
 Los roles read-only no editan nada: su garantía está en el prompt del worker, no en un flag.
 
-**El esfuerzo vive en el slug del modelo**, no en un campo del perfil: `glm5.3-flash:high`,
-`mimo-v2.6-flash:max`.
+**El esfuerzo se declara con `effort` en el perfil o en la TUI (`idupi` -> `e`)** (`off`, `low`,
+`medium`, `high`, `xhigh`, `max`), y `idu-pi` lo traduce automáticamente al flag nativo de cada
+CLI (por ejemplo `#max` en OpenCode, `--effort high` en `cmdc`/`claude`/`mcode`/`agy`,
+`--thinking` en `pi`/`gentle-shell`, `model_reasoning_effort` en Codex). Si `effort` no está
+definido, el arnés hereda la configuración por defecto del CLI o el sufijo del slug (`#max`).
 
 ---
 
@@ -192,77 +196,64 @@ consumo de contexto:
 
 ## Perfiles de Ejecución
 
-Los perfiles viven en `~/.idu/profiles.json` y **mergean sobre** los presets del proyecto. Para
-ver los efectivos de tu máquina, con sus timeouts reales:
+Los perfiles por defecto del código (`DEFAULT_PROFILES`) ya traen calibrada la **flota completa de
+25 agentes por rol** (`replaceDefaults: true`), y `scripts/install.mjs` la copia a
+`~/.idu/profiles.json` cuando ese archivo todavía no existe (`idu-pi setup profiles-init`). Para ver
+los efectivos de tu máquina, con sus timeouts y esfuerzos reales:
 
 ```bash
 pnpm run cli capabilities
 ```
 
-Hay **dos capas** que conviene no confundir:
+Con `"replaceDefaults": true` —el modo por defecto de esta flota— `~/.idu/profiles.json` es
+autoritativo y refleja exactamente los agentes configurados sin mezclar presets heredados. Si querés
+añadir slots propios encima de `DEFAULT_PROFILES`, omití `replaceDefaults` o editá directamente la
+flota desde `idupi`.
 
-| Capa | Qué es | Cuántos |
-| :--- | :--- | :--- |
-| **Presets del proyecto** | Los que trae el código en `DEFAULT_PROFILES` | 12 |
-| **Flota por rol** | La que declaras en `~/.idu/profiles.json` (referencia abajo) | 25 |
+### Flota calibrada por rol (25)
 
-Con `"replaceDefaults": true` —así está declarada la flota de referencia— los presets **dejan de inyectarse** y
-tu archivo es la lista completa. Sin ese flag, tu archivo se suma a los 12 presets.
-
-### Presets del proyecto (12)
-
-Son el fallback. Si no instalas nada, estos son los perfiles disponibles.
-
-| Perfil | CLI | Modelo | Trabajo | Inactividad | Techo máximo |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `architecture` | Claude Code | opus | 60 min | 5 min | 240 min |
-| `antigravity-advisory` | Antigravity (`agy`) | gemini-4-argon-high | 60 min | 5 min | 240 min |
-| `deep-refactor` | Claude Code | sonnet | 60 min | 5 min | 240 min |
-| `coding` | Codex CLI | gpt-5.6-luna | 60 min | — | 240 min |
-| `cheap-explore` | OpenCode | MiniMax-M3 | 30 min | 5 min | 120 min |
-| `cheap-debug` | OpenCode | deepseek-v4-flash | 30 min | 5 min | 120 min |
-| `commandcode` | Command Code (`cmdc`) | deepseek/deepseek-v4.1-flash | 30 min | 5 min | 120 min |
-| `mcode` | MiniMax Code (`mcode`) | minimax/MiniMax-M3.1-Flash-Preview | 30 min | 5 min | 120 min |
-| `antigravity` | Antigravity (`agy`) | gemini-4-argon-high | 30 min | 5 min | 120 min |
-| `kimi` | Kimi | (default del CLI) | 30 min | — | — |
-| `qwen` | Qwen | (default del CLI) | 30 min | — | — |
-| `fast` | Pi CLI | MiniMax-M3 | 3 min | — | — |
-
-`—` significa que el perfil no declara ese techo: el único freno es el timeout total.
-
-### Flota por rol (25)
-
-La flota de referencia del autor. El instalador todavía no la escribe: copia a
-`~/.idu/profiles.json` los perfiles que quieras usar. Cada perfil declara su `harness` y, cuando
-aplica, el `provider` que lo enruta.
-
-| Rol | Slots (CLI · modelo actual) |
-| :--- | :--- |
-| **Exploración** (3) | `explore-1` (pi · DeepSeek V4 Flash nan) · `explore-2` (gentle-shell · GLM 5.3 Flash nan) · `explore-3` (opencode · MiMo 2.6 Flash high nan) |
-| **Consultas** (4) | `consult-1` (opencode · GPT-6.1 Terra) · `consult-2` (cmdc · MiMo 2.6 Pro) · `consult-3` (claude · Opus 5.5) · `consult-4` (agy · Gemini 4 Hydrogen XHigh) |
-| **Arquitectura** (4) | `arch-1` (agy · Gemini 4 Argon high) · `arch-2` (claude · Opus 5.5) · `arch-3` (opencode · GPT-6.1 Sol) · `arch-4` (pi · Kimi K3.1 Pro nan) |
-| **Diseño** (2) | `design-1` (opencode · Kimi K3.1 Pro nan) · `design-2` (mcode · Kimi K3.1 Pro nan) |
-| **Iconografía** (2) | `icon-1` (mcode · Kimi K3.1 Pro nan) · `icon-2` (opencode · MiMo 2.6 Flash max nan) |
-| **Voz** (1) | `voice-1` (cmdc · DeepSeek V4 Flash nan) |
-| **Música** (1) | `music-1` (cmdc · DeepSeek V4 Flash nan) |
-| **Auditoría** (5) | `audit-1` (agy · Gemini 4 Argon high) · `audit-2` (claude · Opus 5.5) · `audit-3` (opencode · DeepSeek V4 Flash nan) · `audit-4` (pi · HY4 nan) · `audit-5` (pi · Kimi K3.1 Pro nan) |
-| **Trabajo** (3) | `work-1` (mcode · GLM 5.3 Flash nan) · `work-2` (pi · DeepSeek V4 Flash nan) · `work-3` (kimi · HY4 nan) |
+| Perfil | Rol | CLI | Modelo | Esfuerzo | Permisos | Trabajo | Inactividad | Techo máximo |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `work-1` | Trabajo (1º) | OpenCode | `opencode-go/deepseek-v4.1-flash` | `max` | `workspace` | 60 min | 10 min | 240 min |
+| `work-2` | Trabajo (2º) | Command Code (`cmdc`) | `command-code/deepseek/deepseek-v4.1-flash` | `high` | `workspace` | 60 min | 10 min | 240 min |
+| `work-3` | Trabajo (3º) | OpenCode | `opencode-go/deepseek-v4.1-flash` | `high` | `workspace` | 60 min | 10 min | 240 min |
+| `audit-1` | Auditoría (1º) | Antigravity (`agy`) | `gemini-4-argon-high` | slug `-high` | `read-only` | 60 min | 10 min | 240 min |
+| `audit-2` | Auditoría (2º) | Antigravity (`agy`) | `claude-opus-5-5-high` | slug `-high` | `read-only` | 60 min | 10 min | 240 min |
+| `audit-3` | Auditoría (3º) | Command Code (`cmdc`) | `xiaomi/mimo-v2.6-pro` | CLI default | `read-only` | 60 min | 10 min | 240 min |
+| `audit-4` | Auditoría (4º) | Pi CLI | `nan/hy4` | CLI default | `read-only` | 60 min | 10 min | 240 min |
+| `audit-5` | Auditoría (5º) | Pi CLI | `nan/kimi-k3.1-pro` | CLI default | `read-only` | 60 min | 10 min | 240 min |
+| `design-1` | Diseño (1º) | Antigravity (`agy`) | `gemini-4-hydrogen-xhigh` | slug `-xhigh` | `workspace` | 60 min | 10 min | 240 min |
+| `design-2` | Diseño (2º) | Antigravity (`agy`) | `gemini-4-neon-xhigh` | slug `-xhigh` | `workspace` | 60 min | 10 min | 240 min |
+| `arch-1` | Arquitectura (1º) | Antigravity (`agy`) | `gemini-4-argon-high` | slug `-high` | `read-only` | 60 min | 10 min | 240 min |
+| `arch-2` | Arquitectura (2º) | Antigravity (`agy`) | `claude-opus-5-5-high` | slug `-high` | `read-only` | 60 min | 10 min | 240 min |
+| `arch-3` | Arquitectura (3º) | OpenCode | `openai/gpt-6.1-sol` | CLI default | `read-only` | 60 min | 10 min | 240 min |
+| `arch-4` | Arquitectura (4º) | Pi CLI | `nan/kimi-k3.1-pro` | CLI default | `read-only` | 30 min | 5 min | 120 min |
+| `consult-1` | Consultas (1º) | OpenCode | `openai/gpt-6.1-terra` | CLI default | `read-only` | 60 min | 10 min | 240 min |
+| `consult-2` | Consultas (2º) | Command Code (`cmdc`) | `xiaomi/mimo-v2.6-pro` | CLI default | `read-only` | 60 min | 10 min | 240 min |
+| `consult-3` | Consultas (3º) | Antigravity (`agy`) | `claude-opus-5-5-high` | slug `-high` | `read-only` | 60 min | 10 min | 240 min |
+| `consult-4` | Consultas (4º) | Antigravity (`agy`) | `gemini-4-hydrogen-xhigh` | slug `-xhigh` | `read-only` | 60 min | 10 min | 240 min |
+| `explore-1` | Exploración (1º) | Pi CLI | `nan/deepseek-v4-flash` | CLI default | `read-only` | 30 min | 5 min | 120 min |
+| `explore-2` | Exploración (2º) | Gentle Shell | `nan/glm5.3-flash` | CLI default | `read-only` | 30 min | 5 min | 120 min |
+| `explore-3` | Exploración (3º) | OpenCode | `nan/mimo-v2.6-flash` | CLI default | `read-only` | 30 min | 5 min | 120 min |
+| `icon-1` | Iconografía (1º) | MiniMax Code (`mcode`) | `custom_provider:nan/kimi-k3.1-pro` | CLI default | `workspace` | 30 min | 10 min | 120 min |
+| `icon-2` | Iconografía (2º) | OpenCode | `nan/mimo-v2.6-flash#max` | slug `#max` | `workspace` | 30 min | 10 min | 120 min |
+| `voice-1` | Voz (1º) | Command Code (`cmdc`) | `nan/deepseek-v4-flash` | CLI default | `workspace` | 60 min | 10 min | 240 min |
+| `music-1` | Música (1º) | Command Code (`cmdc`) | `nan/deepseek-v4-flash` | CLI default | `workspace` | 60 min | 10 min | 240 min |
 
 **El identificador de modelo es un pass-through opaco.** El arnés no lo valida ni normaliza: lo
 reenvía al CLI, que acepta lo que entienda. Por eso conviven formas distintas
-(`custom_provider:nan/glm5.3-flash`, `nan/hy4`, `xiaomi/mimo-v2.6-pro`) según cómo
-exponga cada proveedor su catálogo. Para usar otro modelo, agrega un perfil — no hace falta tocar
-código.
+(`custom_provider:nan/kimi-k3.1-pro`, `nan/hy4`, `xiaomi/mimo-v2.6-pro`) según cómo
+exponga cada proveedor su catálogo. Para usar otro modelo, editá o creá un perfil en `idupi` — no
+hace falta tocar código.
 
-**El esfuerzo vive en el slug o config de cada CLI, no en un campo.** `explore-3` usa
-`mimo-v2.6-flash#high`; `icon-2`, `mimo-v2.6-flash#max`; Antigravity usa `-high` / `-xhigh`. No hay un campo `effort` en el perfil.
+**Esfuerzo configurable por perfil (`effort`).** Podés fijar `effort` explícitamente
+(`off`/`low`/`medium`/`high`/`xhigh`/`max`) con `idu-pi fleet set-agent <slot> --effort <nivel>` o la
+tecla `e` en `idupi` (`work-1` usa `max`; `work-2` y `work-3` usan `high`), o dejarlo vacío para
+heredar el default del CLI o el sufijo del slug (`#max` en `icon-2`, `-high`/`-xhigh` en Antigravity).
 
-**Inactividad vs. streaming.** `idleTimeoutMs` solo aplica a perfiles con `streams: true`. En un
-perfil sin streaming el único freno es el timeout total: si delegas tareas largas, añade
-`streams: true`.
-
-Techos por perfil: `timeoutMs` (trabajo), `idleTimeoutMs` (silencio), `hardCapMs` (techo duro;
-`0` lo desactiva).
+**Inactividad vs. streaming.** `idleTimeoutMs` aplica a la vigilancia por streaming cuando
+`streams: true`. Techos por perfil: `timeoutMs` (trabajo), `idleTimeoutMs` (silencio),
+`hardCapMs` (techo duro; `0` lo desactiva).
 
 ---
 
@@ -510,7 +501,7 @@ código vive en el tag `legacy-archive-pre-purge` y ya no ocupa el árbol de tra
 4. **Protocolo v2.3.0**: skill reescrita tras auditoría cruzada de cuatro modelos — fronteras de
    rol explícitas, gobernanza inequívoca y orden real del arbitraje.
 5. **Instalación en Antigravity**: el instalador cubre `~/.gemini/antigravity-cli/skills`.
-6. **Perfiles curados y calibrados**: flota de 25 agentes calibrada por benchmarks de rol reales (`bench/`) y sincronizada sin los 16 heredados.
+6. **Perfiles curados y calibrados**: `DEFAULT_PROFILES` incorpora la flota completa de 25 agentes por rol (`replaceDefaults: true`), e `idu-pi setup profiles-init` (ejecutado por `scripts/install.mjs` si falta `~/.idu/profiles.json`) más `scripts/install-protocol-skill.mjs` dejan configurados los 25 agentes y las 22 skills (incluida `security-audit-practice`) en un clon fresco.
 7. **Visor TUI `idupi`**: tablero interactivo de agentes configurados por rol (`--plain` / `--json` fuera de TTY).
 8. **Auto-Optimizador `idu-pi optimize` (3 etapas)**: descubrimiento seguro de CLIs/keys/cuotas + catálogo Artificial Analysis (`propose`), mini-benchmark aislado (`--run-bench`) con guarda anti-duplicados/cuotas y aplicación con backup (`--apply`).
 9. **Validador de voz y puerta STT (`idu-pi video validate-audio`)**: síntesis española por oración con normalización fonética y recorte de bordes verificado por Whisper (`tts_es.py`), detección acústica y STT contra `guion.md` (`voz_validator.py`) y registro trazable en `audit/audio-qa.json` conectado al gate de `idu-pi video render`.

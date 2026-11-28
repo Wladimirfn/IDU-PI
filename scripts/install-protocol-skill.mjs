@@ -107,6 +107,50 @@ const skills = [
 		name: "kanagawa-html",
 		files: ["SKILL.md", "validate_palette.js"],
 	},
+	{
+		name: "bug-hunter",
+		files: ["SKILL.md", "README.md"],
+	},
+	{
+		name: "codebase-audit-pre-push",
+		files: ["SKILL.md"],
+	},
+	{
+		name: "higgsfield-scene",
+		files: ["SKILL.md"],
+	},
+	{
+		name: "jq",
+		files: ["SKILL.md"],
+	},
+	{
+		name: "mcp-work-discipline",
+		files: ["SKILL.md"],
+	},
+	{
+		name: "music-composition",
+		files: ["SKILL.md"],
+	},
+	{
+		name: "performance-optimizer",
+		files: ["SKILL.md", "README.md"],
+	},
+	{
+		name: "project-understanding",
+		files: ["SKILL.md"],
+	},
+	{
+		name: "skill-check",
+		files: ["SKILL.md"],
+	},
+	{
+		name: "soul-icons",
+		files: ["SKILL.md"],
+	},
+	{
+		name: "technical-change-tracker",
+		files: ["SKILL.md"],
+	},
 ];
 
 /** In-repo mirrors that must stay byte-identical to the bundle. */
@@ -123,8 +167,11 @@ const targets = [
 	{ harness: "claude", dir: join(homedir(), ".claude", "skills") },
 	{ harness: "pi", dir: join(homedir(), ".pi", "agent", "skills") },
 	{ harness: "gemini", dir: join(homedir(), ".gemini", "skills") },
-	{ harness: "antigravity", dir: join(homedir(), ".gemini", "antigravity-cli", "skills") },
+	{ harness: "antigravity-cli", dir: join(homedir(), ".gemini", "antigravity-cli", "skills") },
+	{ harness: "antigravity", dir: join(homedir(), ".gemini", "antigravity", "skills") },
 	{ harness: "codex", dir: join(homedir(), ".codex", "skills") },
+	{ harness: "qwen", dir: join(homedir(), ".qwen", "skills") },
+	{ harness: "agents", dir: join(homedir(), ".agents", "skills") },
 ];
 
 const check = process.argv.includes("--check");
@@ -172,7 +219,8 @@ for (const skill of skills) {
 		}
 
 		for (const { harness, dir } of targets) {
-			if (!existsSync(dir)) {
+			const canCreateOnInstall = !check && existsSync(dirname(dir));
+			if (!existsSync(dir) && !canCreateOnInstall) {
 				skipped++;
 				console.log(`skip      ${harness}: ${dir} no existe en esta maquina`);
 				continue;

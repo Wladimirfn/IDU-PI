@@ -56,7 +56,7 @@ invocarlo).
 ### Perfiles con permiso de escritura
 
 Un perfil `workspace` queda bloqueado si hay un intento SDD activo (guard de Work Unit). Para
-revisión externa usá perfiles `read-only`, como `architecture` o `antigravity-advisory`.
+revisión externa usá perfiles `read-only`, como `arch-1`, `audit-1` o `consult-1`.
 
 ## Validación de entrada
 

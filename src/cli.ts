@@ -45,7 +45,7 @@ import {
 	resolveVideoEngine,
 	type VideoLanesDocument,
 } from "./video-engine.js";
-import { installPiMcpConfig, resolvePiAgentDir } from "./setup.js";
+import { installPiMcpConfig, installProfilesConfig, resolvePiAgentDir } from "./setup.js";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -367,7 +367,7 @@ async function main(): Promise<void> {
 		case "delegate": {
 			const profileIndex = args.indexOf("--profile");
 			const profileExplicit = profileIndex !== -1;
-			const profile = profileExplicit ? args[profileIndex + 1] : "fast";
+			const profile = profileExplicit ? args[profileIndex + 1] : "explore-1";
 			const fleetIndex = args.indexOf("--fleet");
 			const fleet = fleetIndex !== -1 && args[fleetIndex + 1] ? args[fleetIndex + 1] : undefined;
 			const sessionIndex = args.indexOf("--session");
@@ -809,8 +809,18 @@ async function main(): Promise<void> {
 
 		case "setup": {
 			const sub = args[1];
+			if (sub === "profiles-init") {
+				const result = installProfilesConfig({
+					force: args.includes("--force"),
+					dryRun: args.includes("--dry-run"),
+				});
+				console.log(result.summary);
+				break;
+			}
 			if (sub !== "mcp-init" && sub !== "mcp-print") {
-				console.error("Uso: idu-pi setup mcp-init [--force] [--dry-run] | idu-pi setup mcp-print");
+				console.error(
+					"Uso: idu-pi setup mcp-init [--force] [--dry-run] | idu-pi setup mcp-print | idu-pi setup profiles-init [--force] [--dry-run]",
+				);
 				process.exit(1);
 			}
 			const mcpServerPath = join(dirname(fileURLToPath(import.meta.url)), "mcp-server.js");
@@ -1101,6 +1111,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi preflight <r> --expected-files <a,b>  Declare expected blast radius");
 	out("  idu-pi arbitrate --option <id:desc> ...    Autonomous task decision via Kev/Jev");
 	out("  idu-pi setup mcp-init [--force] [--dry-run]  Write idu-pi into Pi's ~/.pi/agent/mcp.json");
+	out("  idu-pi setup profiles-init [--force] [--dry-run] Seed ~/.idu/profiles.json with default 25-agent fleet");
 	out("  idu-pi delegate <task> --profile <p>       Directly delegate to a worker");
 	out("  idu-pi delegate <task> --session <id>      Resume an existing session");
 	out("  idu-pi delegate <task> --session <id> --fork Branch a child session");

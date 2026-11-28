@@ -121,3 +121,6 @@ bench/results/
 
 # Local Playwright MCP browser scratch captures
 .playwright-mcp/
+
+# Local Claude Code permissions cache (contains machine-specific paths)
+.claude/settings.local.json
