@@ -1,6 +1,7 @@
+import { homedir } from "node:os";
 import { checkCliAvailable } from "./cmdline.js";
 import { loadIduConfig } from "./config.js";
-import { parseReasoningEffortInput } from "./effort.js";
+import { filterSaveableEffortForHarness, parseReasoningEffortInput } from "./effort.js";
 import {
 	bindProjectFleet,
 	buildDynamicProfileDescription,
@@ -200,12 +201,14 @@ export async function runFleetCli(args: string[]): Promise<void> {
 			const effortFlag = flagValue(args, "--effort");
 			const explicitEffort = effortFlag !== undefined ? parseReasoningEffortInput(effortFlag) : undefined;
 
+			const hostHome = homedir();
 			const report = await testModelAcrossTerminals({
 				role,
 				modelInput,
 				...(explicitEffort ? { effort: explicitEffort } : {}),
 				harnesses,
 				includeHeavyBench,
+				homeDir: hostHome,
 				onProgress: asJson ? undefined : (line) => console.log(line),
 			});
 
@@ -216,8 +219,13 @@ export async function runFleetCli(args: string[]): Promise<void> {
 				const slotName = resolvedExisting?.resolvedName ?? applyTo;
 				const existing = resolvedExisting?.profile;
 				const parsed = parseModelSpec(modelInput);
-				const finalEffort = explicitEffort ?? parsed.effortSuffix ?? existing?.effort;
-				const formatted = formatProfileFieldsForHarness(report.recommendedHarness, parsed);
+				const finalEffort = filterSaveableEffortForHarness(
+					report.recommendedHarness,
+					parsed.display,
+					explicitEffort ?? parsed.effortSuffix ?? existing?.effort,
+					hostHome,
+				);
+				const formatted = formatProfileFieldsForHarness(report.recommendedHarness, parsed, { homeDir: hostHome });
 				const winnerCell = report.results.find((r) => r.harness === report.recommendedHarness);
 				const roleLabel = existing ? inferProfileRole(slotName, existing) : role;
 				const rank = extractRoleRank(existing?.description, slotName);
@@ -351,16 +359,18 @@ export async function runFleetCli(args: string[]): Promise<void> {
 				process.exit(1);
 			}
 
+			const hostHome = homedir();
 			const cfg = loadIduConfig();
 			const cliDef = cfg.clis[targetHarness];
 			const avail = cliDef ? checkCliAvailable(cliDef.command) : true;
-			const compat = checkHarnessModelCompatibility(targetHarness, parsed, avail);
+			const compat = checkHarnessModelCompatibility(targetHarness, parsed, avail, { homeDir: hostHome });
 			if (!compat.compatible) {
 				console.error(`Terminal "${targetHarness}" incompatible con "${parsed.display}": ${compat.reason}`);
 				process.exit(1);
 			}
 
-			const formatted = formatProfileFieldsForHarness(targetHarness, parsed);
+			const formatted = formatProfileFieldsForHarness(targetHarness, parsed, { homeDir: hostHome });
+			const saveEffort = filterSaveableEffortForHarness(targetHarness, parsed.display, finalEffort, hostHome);
 			const rank = extractRoleRank(existing?.description, slotName);
 			const description = buildDynamicProfileDescription({
 				slotName,
@@ -370,9 +380,9 @@ export async function runFleetCli(args: string[]): Promise<void> {
 				harness: formatted.harness,
 				provider: formatted.provider,
 				model: formatted.model,
-				...(finalEffort ? { effort: finalEffort } : {}),
+				...(saveEffort ? { effort: saveEffort } : {}),
 				benchmark: benchmarkSummary,
-				manualNote: benchmarkSummary ? undefined : finalEffort ? `effort ${finalEffort}` : "configuración manual",
+				manualNote: benchmarkSummary ? undefined : saveEffort ? `effort ${saveEffort}` : "configuración manual",
 			});
 
 			const nextProfile: IduProfile = {
@@ -391,7 +401,7 @@ export async function runFleetCli(args: string[]): Promise<void> {
 			};
 			if (formatted.provider) nextProfile.provider = formatted.provider;
 			else delete nextProfile.provider;
-			if (finalEffort) nextProfile.effort = finalEffort;
+			if (saveEffort) nextProfile.effort = saveEffort;
 			else delete nextProfile.effort;
 
 			const saved = upsertFleetAgent({
@@ -403,7 +413,7 @@ export async function runFleetCli(args: string[]): Promise<void> {
 			if (asJson) {
 				console.log(JSON.stringify(saved, null, 2));
 			} else {
-				console.log(`Actualizado "${saved.slotName}" en perfil "${saved.fleetName}" -> ${formatted.harness} · ${parsed.display}${finalEffort ? ` · effort=${finalEffort}` : ""}`);
+				console.log(`Actualizado "${saved.slotName}" en perfil "${saved.fleetName}" -> ${formatted.harness} · ${parsed.display}${saveEffort ? ` · effort=${saveEffort}` : ""}`);
 				console.log(`Descripción: ${description}`);
 			}
 			return;

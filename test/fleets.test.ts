@@ -8,9 +8,11 @@ import { fileURLToPath } from "node:url";
 import { buildWorkerArgs } from "../src/cmdline.js";
 import { loadIduConfig, loadProfilesConfig, getProfile } from "../src/config.js";
 import {
+	filterSaveableEffortForHarness,
 	formatModelForOpenCode,
 	inspectProfileEffort,
 	parseReasoningEffortInput,
+	readCommandCodeModelEffortCaps,
 	resolveHarnessEffortArg,
 } from "../src/effort.js";
 import {
@@ -677,4 +679,197 @@ test("CLI `idu-pi fleet set-agent <slot> --effort` updates and clears effort wit
 		assert.equal(afterClear.profiles["work-1"].effort, undefined);
 		assert.doesNotMatch(afterClear.profiles["work-1"].description ?? "", /effort: max/);
 	});
+});
+
+test("commandcode catalog guards --effort for non-adjustable models and maps limited reasoningEfforts", () => {
+	const fakeHome = mkdtempSync(join(tmpdir(), "idu-cmdc-caps-"));
+	try {
+		const catalogDir = join(fakeHome, ".commandcode", "cache", "model-catalog", "v1");
+		mkdirSync(catalogDir, { recursive: true });
+		writeFileSync(
+			join(catalogDir, "catalog-test.json"),
+			JSON.stringify({
+				body: {
+					data: [
+						{ id: "xiaomi/mimo-v2.6-pro", aliases: ["mimo-v2.6-pro"], reasoningEfforts: null },
+						{ id: "deepseek/deepseek-v4.1-flash", reasoningEfforts: ["off", "low", "high", "max"] },
+						{ id: "Qwen/Qwen3.8-Max", reasoningEfforts: ["low", "medium", "xhigh"] },
+					],
+				},
+			}),
+			"utf8",
+		);
+
+		const mimoCaps = readCommandCodeModelEffortCaps("xiaomi/mimo-v2.6-pro", fakeHome);
+		assert.deepEqual(mimoCaps, { adjustable: false, levels: [] });
+
+		const mimoArg = resolveHarnessEffortArg("commandcode", "max", {
+			model: "xiaomi/mimo-v2.6-pro",
+			homeDir: fakeHome,
+		});
+		assert.equal(mimoArg.supported, false);
+		assert.deepEqual(mimoArg.args, []);
+		assert.equal(filterSaveableEffortForHarness("commandcode", "xiaomi/mimo-v2.6-pro", "max", fakeHome), undefined);
+
+		const insp = inspectProfileEffort(
+			{ harness: "commandcode", model: "xiaomi/mimo-v2.6-pro", effort: "max" },
+			fakeHome,
+		);
+		assert.equal(insp.adjustable, false);
+		assert.equal(insp.supported, false);
+		assert.deepEqual(insp.advertisedModelLevels, []);
+
+		const cfg = loadIduConfig();
+		const builtMimo = buildWorkerArgs(
+			{ harness: "commandcode", model: "xiaomi/mimo-v2.6-pro", effort: "max", permissions: "workspace" },
+			"Audit race condition",
+			[],
+			cfg,
+			{ homeDir: fakeHome },
+		);
+		assert.ok(!builtMimo.args.includes("--effort"));
+		assert.ok(builtMimo.args.includes("-m") && builtMimo.args.includes("xiaomi/mimo-v2.6-pro"));
+
+		const builtDs = buildWorkerArgs(
+			{ harness: "commandcode", model: "deepseek/deepseek-v4.1-flash", effort: "medium", permissions: "workspace" },
+			"Fix bug",
+			[],
+			cfg,
+			{ homeDir: fakeHome },
+		);
+		const dsIdx = builtDs.args.indexOf("--effort");
+		assert.notEqual(dsIdx, -1);
+		assert.equal(builtDs.args[dsIdx + 1], "high");
+		assert.equal(
+			filterSaveableEffortForHarness("commandcode", "deepseek/deepseek-v4.1-flash", "medium", fakeHome),
+			"medium",
+		);
+
+		const builtQwen = buildWorkerArgs(
+			{ harness: "commandcode", model: "Qwen/Qwen3.8-Max", effort: "max", permissions: "workspace" },
+			"Explore",
+			[],
+			cfg,
+			{ homeDir: fakeHome },
+		);
+		const qIdx = builtQwen.args.indexOf("--effort");
+		assert.notEqual(qIdx, -1);
+		assert.equal(builtQwen.args[qIdx + 1], "xhigh");
+	} finally {
+		rmSync(fakeHome, { recursive: true, force: true });
+	}
+});
+
+test("gateway compatibility & routing detect stale commandcode tokens and format commandcode/ providers cleanly", () => {
+	const fakeHome = mkdtempSync(join(tmpdir(), "idu-gateway-compat-"));
+	try {
+		mkdirSync(join(fakeHome, ".commandcode"), { recursive: true });
+		mkdirSync(join(fakeHome, ".config", "opencode"), { recursive: true });
+		mkdirSync(join(fakeHome, ".local", "share", "opencode"), { recursive: true });
+		mkdirSync(join(fakeHome, ".pi", "agent"), { recursive: true });
+
+		writeFileSync(join(fakeHome, ".commandcode", "auth.json"), JSON.stringify({ apiKey: "cmdc_live_token" }), "utf8");
+		writeFileSync(
+			join(fakeHome, ".config", "opencode", "opencode.jsonc"),
+			`// jsonc comment\n{\n  "provider": {\n    "commandcode": {\n      "npm": "@ai-sdk/openai-compatible",\n      "options": { "baseURL": "https://api.commandcode.ai/v1", "apiKey": "cmdc_stale_token" },\n      "models": { "xiaomi/mimo-v2.6-pro": {} }\n    },\n  },\n}`,
+			"utf8",
+		);
+		writeFileSync(
+			join(fakeHome, ".pi", "agent", "models.json"),
+			JSON.stringify({
+				providers: {
+					commandcode: { apiKey: "cmdc_stale_token", models: [{ id: "xiaomi/mimo-v2.6-pro" }] },
+				},
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(fakeHome, ".pi", "agent", "auth.json"),
+			JSON.stringify({ commandcode: { key: "cmdc_stale_token" } }),
+			"utf8",
+		);
+
+		const spec = parseModelSpec("xiaomi/mimo-v2.6-pro");
+		assert.equal(checkHarnessModelCompatibility("commandcode", spec, true, { homeDir: fakeHome }).compatible, true);
+
+		const staleOc = checkHarnessModelCompatibility("opencode", spec, true, { homeDir: fakeHome });
+		assert.equal(staleOc.compatible, false);
+		assert.match(staleOc.reason ?? "", /desactualizado/i);
+
+		const stalePi = checkHarnessModelCompatibility("pi", spec, true, { homeDir: fakeHome });
+		assert.equal(stalePi.compatible, false);
+		assert.match(stalePi.reason ?? "", /desactualizado/i);
+
+		// Refresh tokens in opencode & pi, but ask for an undeclared model first
+		writeFileSync(
+			join(fakeHome, ".config", "opencode", "opencode.jsonc"),
+			JSON.stringify({
+				provider: {
+					commandcode: {
+						npm: "@ai-sdk/openai-compatible",
+						options: { baseURL: "https://api.commandcode.ai/v1", apiKey: "cmdc_live_token" },
+						models: { "xiaomi/mimo-v2.6-pro": {} },
+					},
+				},
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(fakeHome, ".pi", "agent", "auth.json"),
+			JSON.stringify({ commandcode: { key: "cmdc_live_token" } }),
+			"utf8",
+		);
+		writeFileSync(
+			join(fakeHome, ".pi", "agent", "models.json"),
+			JSON.stringify({
+				providers: {
+					commandcode: { apiKey: "cmdc_live_token", models: [{ id: "xiaomi/mimo-v2.6-pro" }] },
+				},
+			}),
+			"utf8",
+		);
+
+		const undeclaredDs = parseModelSpec("deepseek/deepseek-v4.1-flash");
+		assert.equal(checkHarnessModelCompatibility("opencode", undeclaredDs, true, { homeDir: fakeHome }).compatible, false);
+		assert.equal(checkHarnessModelCompatibility("pi", undeclaredDs, true, { homeDir: fakeHome }).compatible, false);
+
+		assert.equal(checkHarnessModelCompatibility("opencode", spec, true, { homeDir: fakeHome }).compatible, true);
+		assert.equal(checkHarnessModelCompatibility("pi", spec, true, { homeDir: fakeHome }).compatible, true);
+
+		assert.deepEqual(formatProfileFieldsForHarness("opencode", spec, { homeDir: fakeHome }), {
+			harness: "opencode",
+			model: "commandcode/xiaomi/mimo-v2.6-pro",
+			streams: false,
+		});
+		assert.deepEqual(formatProfileFieldsForHarness("pi", spec, { homeDir: fakeHome }), {
+			harness: "pi",
+			provider: "commandcode",
+			model: "xiaomi/mimo-v2.6-pro",
+			streams: false,
+		});
+
+		const wrapperSpec = parseModelSpec("command-code/xiaomi/mimo-v2.6-pro");
+		assert.deepEqual(formatProfileFieldsForHarness("commandcode", wrapperSpec, { homeDir: fakeHome }), {
+			harness: "commandcode",
+			model: "xiaomi/mimo-v2.6-pro",
+			streams: false,
+		});
+		assert.deepEqual(formatProfileFieldsForHarness("opencode", wrapperSpec, { homeDir: fakeHome }), {
+			harness: "opencode",
+			model: "commandcode/xiaomi/mimo-v2.6-pro",
+			streams: false,
+		});
+	} finally {
+		rmSync(fakeHome, { recursive: true, force: true });
+	}
+});
+
+test("buildWorkerSpawnEnv disables Gentle-Pi interactive overlays for both gentle-shell and pi", () => {
+	const piEnv = buildWorkerSpawnEnv({ harness: "pi", args: [], env: {} }, {});
+	assert.equal(piEnv.GENTLE_PI_AGENTS_CHILD, "1");
+	assert.equal(piEnv.GENTLE_PI_AUTONOMOUS_MODE, "1");
+
+	const gsEnv = buildWorkerSpawnEnv({ harness: "gentle-shell", args: [], env: {} }, {});
+	assert.equal(gsEnv.GENTLE_PI_AGENTS_CHILD, "1");
+	assert.equal(gsEnv.GENTLE_PI_AUTONOMOUS_MODE, "1");
 });

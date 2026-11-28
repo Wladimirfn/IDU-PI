@@ -14,6 +14,7 @@ import {
 	matchesRoleFilter,
 	parseAaLeaderboardHtml,
 	parseCsvFlag,
+	prepareHostBenchmarkInvocation,
 	proposeOptimization,
 	ROLE_OBJECTIVES,
 	runOptimizationBench,
@@ -1037,4 +1038,153 @@ test("testModelAcrossTerminals propagates effort from option or #variant into be
 	assert.ok(cellEfforts.some((c) => c.harness === "opencode" && c.effort === "max" && c.profileModel === "kimi-k3.1-pro"));
 	const codexCell = report.results.find((r) => r.harness === "codex");
 	assert.equal(codexCell?.effortApplied, "xhigh");
+});
+
+test("prepareHostBenchmarkInvocation isolates pi, commandcode, and opencode from host plugins cleanly", () => {
+	const root = mkdtempSync(join(tmpdir(), "idu-bench-iso-"));
+	try {
+		const fakeHome = join(root, "real-home");
+		const isoRoot = join(root, "iso");
+		mkdirSync(join(fakeHome, ".config", "opencode"), { recursive: true });
+		mkdirSync(join(fakeHome, ".local", "share", "opencode"), { recursive: true });
+		mkdirSync(join(fakeHome, ".cache", "opencode"), { recursive: true });
+		writeFileSync(
+			join(fakeHome, ".config", "opencode", "opencode.jsonc"),
+			`{\n  "plugin": ["@opencode/skill-registry.ts"],\n  "plugins": ["extra"],\n  "mcp": { "foo": {} },\n  "provider": { "commandcode": { "options": { "apiKey": "k1" } } }\n}`,
+			"utf8",
+		);
+		writeFileSync(join(fakeHome, ".local", "share", "opencode", "auth.json"), JSON.stringify({ nan: { key: "k" } }), "utf8");
+		writeFileSync(join(fakeHome, ".cache", "opencode", "models.json"), JSON.stringify({ cached: true }), "utf8");
+
+		const piPrep = prepareHostBenchmarkInvocation({
+			harness: "pi",
+			command: "pi",
+			args: ["--mode", "json", "--provider", "nan", "--model", "k", "-p", "task prompt"],
+			isolationRoot: isoRoot,
+			runId: "pi-1",
+			realHome: fakeHome,
+			baseEnv: {},
+		});
+		const pIdx = piPrep.args.indexOf("-p");
+		assert.notEqual(pIdx, -1);
+		for (const flag of ["--no-extensions", "--no-skills", "--no-mcp", "--no-context-files", "--no-session"]) {
+			const idx = piPrep.args.indexOf(flag);
+			assert.ok(idx !== -1 && idx < pIdx, `Expected ${flag} before -p`);
+		}
+		assert.equal(piPrep.env.GENTLE_PI_AGENTS_CHILD, "1");
+		assert.equal(piPrep.env.GENTLE_PI_AUTONOMOUS_MODE, "1");
+
+		const cmdcPrep = prepareHostBenchmarkInvocation({
+			harness: "commandcode",
+			command: "cmdc",
+			args: ["-m", "xiaomi/mimo-v2.6-pro", "--output-format", "json", "-y", "task prompt"],
+			isolationRoot: isoRoot,
+			runId: "cmdc-1",
+			realHome: fakeHome,
+			baseEnv: {},
+		});
+		const cmdcPromptIdx = cmdcPrep.args.indexOf("task prompt");
+		assert.ok(cmdcPrep.args.includes("--no-skills") && cmdcPrep.args.indexOf("--no-skills") < cmdcPromptIdx);
+		assert.ok(cmdcPrep.args.includes("--no-session") && cmdcPrep.args.indexOf("--no-session") < cmdcPromptIdx);
+
+		const ocPrep = prepareHostBenchmarkInvocation({
+			harness: "opencode",
+			command: "opencode",
+			args: ["run", "--format", "json", "-m", "nan/kimi-k3.1-pro", "task prompt"],
+			isolationRoot: isoRoot,
+			runId: "oc-1",
+			realHome: fakeHome,
+			baseEnv: {},
+		});
+		assert.ok(ocPrep.env.OPENCODE_CONFIG);
+		const sanitizedCfg = JSON.parse(readFileSync(ocPrep.env.OPENCODE_CONFIG!, "utf8")) as Record<string, unknown>;
+		assert.equal("plugin" in sanitizedCfg, false);
+		assert.equal("plugins" in sanitizedCfg, false);
+		assert.equal("mcp" in sanitizedCfg, false);
+		assert.ok(sanitizedCfg.provider);
+		assert.equal(ocPrep.env.HOME, ocPrep.env.USERPROFILE);
+		assert.ok(existsSync(join(ocPrep.env.XDG_DATA_HOME!, "opencode", "auth.json")));
+		assert.ok(existsSync(join(ocPrep.env.XDG_CACHE_HOME!, "opencode", "models.json")));
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("testModelAcrossTerminals skips stale commandcode gateways on opencode/pi and omits --effort on non-adjustable cmdc model", async () => {
+	const fakeHome = mkdtempSync(join(tmpdir(), "idu-mimo-terminals-"));
+	try {
+		mkdirSync(join(fakeHome, ".commandcode", "cache", "model-catalog", "v1"), { recursive: true });
+		mkdirSync(join(fakeHome, ".config", "opencode"), { recursive: true });
+		mkdirSync(join(fakeHome, ".pi", "agent"), { recursive: true });
+		writeFileSync(join(fakeHome, ".commandcode", "auth.json"), JSON.stringify({ apiKey: "cmdc_fresh" }), "utf8");
+		writeFileSync(
+			join(fakeHome, ".commandcode", "cache", "model-catalog", "v1", "catalog-test.json"),
+			JSON.stringify({ body: { data: [{ id: "xiaomi/mimo-v2.6-pro", reasoningEfforts: null }] } }),
+			"utf8",
+		);
+		writeFileSync(
+			join(fakeHome, ".config", "opencode", "opencode.jsonc"),
+			JSON.stringify({
+				provider: {
+					commandcode: {
+						npm: "@ai-sdk/openai-compatible",
+						options: { baseURL: "https://api.commandcode.ai/v1", apiKey: "cmdc_stale" },
+						models: { "xiaomi/mimo-v2.6-pro": {} },
+					},
+				},
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(fakeHome, ".pi", "agent", "models.json"),
+			JSON.stringify({ providers: { commandcode: { apiKey: "cmdc_stale", models: [{ id: "xiaomi/mimo-v2.6-pro" }] } } }),
+			"utf8",
+		);
+
+		const ranHarnesses: Array<{ harness: string; effort?: string; profileModel: string }> = [];
+		const report = await testModelAcrossTerminals({
+			role: "Seguridad",
+			modelInput: "xiaomi/mimo-v2.6-pro",
+			effort: "max",
+			homeDir: fakeHome,
+			installedClisOverride: [
+				{ name: "commandcode", available: true },
+				{ name: "opencode", available: true },
+				{ name: "pi", available: true },
+			],
+			aaFetcher: async () => ({ models: [], source: "unavailable", fetchedAt: null }),
+			cellRunner: async (cell, task) => {
+				ranHarnesses.push({ harness: cell.harness, effort: cell.effort, profileModel: cell.profileModel });
+				return {
+					role: cell.role,
+					harness: cell.harness,
+					provider: cell.provider,
+					modelId: cell.modelId,
+					profileModel: cell.profileModel,
+					profileProvider: cell.profileProvider,
+					billingModel: cell.billingModel,
+					taskId: task.id,
+					supported: true,
+					resolved: true,
+					regressionsClean: true,
+					autonomous: true,
+					failToPassPassed: 4,
+					failToPassTotal: 4,
+					durationMs: 9_000,
+					totalTokens: 10_000,
+					costUsd: 0.01,
+					compositeBenchScore: 95,
+					summaryPreview: "ok",
+				};
+			},
+		});
+
+		assert.deepEqual(ranHarnesses, [{ harness: "commandcode", effort: undefined, profileModel: "xiaomi/mimo-v2.6-pro" }]);
+		assert.equal(report.recommendedHarness, "commandcode");
+		assert.equal(report.results.find((r) => r.harness === "opencode")?.compatible, false);
+		assert.equal(report.results.find((r) => r.harness === "pi")?.compatible, false);
+		assert.equal(report.results.find((r) => r.harness === "commandcode")?.effortApplied, undefined);
+	} finally {
+		rmSync(fakeHome, { recursive: true, force: true });
+	}
 });

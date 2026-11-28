@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, resolve, join } from "node:path";
 import { formatModelForOpenCode, resolveHarnessEffortArg, stripEffortVariantSuffix } from "./effort.js";
 import { NAN_BASE_URL } from "./nan-auth.js";
@@ -133,6 +134,7 @@ export interface BuildWorkerArgsOptions {
 	parentNativeSessionId?: string;
 	isResumed?: boolean;
 	fork?: boolean;
+	homeDir?: string;
 }
 
 function hasWorkspacePermissions(profile: IduProfile): boolean {
@@ -171,7 +173,11 @@ export function buildWorkerArgs(
 	const args: string[] = [];
 	const sessionId = sessionOptions.sessionId?.trim();
 	const parentSessionId = sessionOptions.parentSessionId?.trim();
-	const effortRes = resolveHarnessEffortArg(harness, profile.effort);
+	const effortRes = resolveHarnessEffortArg(
+		harness,
+		profile.effort,
+		harness === "commandcode" ? { model: profile.model, homeDir: sessionOptions.homeDir ?? homedir() } : undefined,
+	);
 	const normalizeNonOpenCodeModel = (rawModel: string): string =>
 		profile.effort ? stripEffortVariantSuffix(rawModel).model : rawModel;
 

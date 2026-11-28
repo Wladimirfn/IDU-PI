@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { emitKeypressEvents } from "node:readline";
 import {
+	filterSaveableEffortForHarness,
 	inspectProfileEffort,
 	resolveHarnessEffortArg,
 	type EffortInspection,
@@ -484,17 +485,28 @@ async function pickEffortInteractive(
 
 	for (const entry of EFFORT_MENU_ORDER) {
 		const isCurrent = info.explicit === entry.level;
-		const modelNote = advertisedSet
-			? advertisedSet.has(entry.level)
-				? " · ✓ modelo soporta"
-				: " · no listado en cache"
-			: "";
+		const modelNote =
+			info.adjustable === false || (advertisedSet && advertisedSet.size === 0)
+				? " · modelo sin esfuerzo ajustable"
+				: advertisedSet
+					? advertisedSet.has(entry.level)
+						? " · ✓ modelo soporta"
+						: " · no listado en cache"
+					: "";
 
 		let compatNote = entry.hint;
 		if (params.harness) {
-			const argInfo = resolveHarnessEffortArg(params.harness, entry.level);
+			const argInfo = resolveHarnessEffortArg(params.harness, entry.level, {
+				model: params.modelDisplay,
+				homeDir: homedir(),
+				advertisedLevels: info.advertisedModelLevels,
+				adjustable: info.adjustable,
+			});
 			if (!argInfo.supported) {
-				compatNote = `Sin flag en ${params.harness} (se guarda para otras terminales)${modelNote}`;
+				compatNote =
+					info.adjustable === false
+						? `${argInfo.mechanism} (se omite --effort)`
+						: `Sin flag en ${params.harness} (se guarda para otras terminales)${modelNote}`;
 			} else if (argInfo.mappedFrom) {
 				compatNote = `En ${params.harness} se envía como ${argInfo.effective} (${argInfo.mechanism})${modelNote}`;
 			} else {
@@ -593,8 +605,14 @@ async function runTerminalTestFlow(
 
 	const chosenCell = report.results.find((r) => r.harness === picked.value);
 	const parsed = parseModelSpec(params.modelInput);
-	const chosenEffort = params.effort ?? parsed.effortSuffix;
-	const formatted = formatProfileFieldsForHarness(picked.value, parsed);
+	const hostHome = homedir();
+	const chosenEffort = filterSaveableEffortForHarness(
+		picked.value,
+		parsed.display,
+		params.effort ?? parsed.effortSuffix,
+		hostHome,
+	);
+	const formatted = formatProfileFieldsForHarness(picked.value, parsed, { homeDir: hostHome });
 	const description = buildDynamicProfileDescription({
 		slotName: params.slotName,
 		role: params.role,
@@ -634,11 +652,13 @@ async function pickTerminalManualFlow(
 		existingDescription?: string;
 	},
 ): Promise<ResolvedSlotUpdate | null> {
+	const hostHome = homedir();
 	const parsed = parseModelSpec(params.modelInput);
 	const chosenEffort = params.effort ?? parsed.effortSuffix;
 	const compatList = listCompatibleHarnessesForModel(
 		parsed,
 		ctx.installedClis.map((c) => ({ name: c.name, available: c.available })),
+		{ homeDir: hostHome },
 	);
 	const items: Array<SelectItem<string>> = compatList.map((info) => {
 		const curMark = info.harness === params.currentHarness ? " (actual)" : "";
@@ -659,7 +679,8 @@ async function pickTerminalManualFlow(
 	});
 	if (picked.kind !== "select") return null;
 
-	const formatted = formatProfileFieldsForHarness(picked.value, parsed);
+	const formatted = formatProfileFieldsForHarness(picked.value, parsed, { homeDir: hostHome });
+	const saveEffort = filterSaveableEffortForHarness(picked.value, parsed.display, chosenEffort, hostHome);
 	const description = buildDynamicProfileDescription({
 		slotName: params.slotName,
 		role: params.role,
@@ -668,10 +689,10 @@ async function pickTerminalManualFlow(
 		harness: formatted.harness,
 		provider: formatted.provider,
 		model: formatted.model,
-		...(chosenEffort ? { effort: chosenEffort } : {}),
-		manualNote: chosenEffort ? `effort ${chosenEffort}` : "configuración manual",
+		...(saveEffort ? { effort: saveEffort } : {}),
+		manualNote: saveEffort ? `effort ${saveEffort}` : "configuración manual",
 	});
-	return { ...formatted, ...(chosenEffort ? { effort: chosenEffort } : {}), description };
+	return { ...formatted, ...(saveEffort ? { effort: saveEffort } : {}), description };
 }
 
 function ioFromCtx(ctx: EditorContext): EditorIo {
@@ -710,8 +731,9 @@ export async function runEditModelAction(
 		if (effPick.kind === "set") chosenEffort = effPick.effort;
 	}
 
+	const hostHome = homedir();
 	const compatMap = new Map(
-		listCompatibleHarnessesForModel(parsed, ctx.installedClis).map((c) => [c.harness, c]),
+		listCompatibleHarnessesForModel(parsed, ctx.installedClis, { homeDir: hostHome }).map((c) => [c.harness, c]),
 	);
 	const currentCompat = compatMap.get(agent.harness);
 
@@ -763,10 +785,11 @@ export async function runEditModelAction(
 			existingDescription: agent.description,
 		});
 	} else {
-		const formatted = formatProfileFieldsForHarness(agent.harness, parsed);
+		const formatted = formatProfileFieldsForHarness(agent.harness, parsed, { homeDir: hostHome });
+		const saveEffort = filterSaveableEffortForHarness(agent.harness, parsed.display, chosenEffort, hostHome);
 		nextFields = {
 			...formatted,
-			...(chosenEffort ? { effort: chosenEffort } : {}),
+			...(saveEffort ? { effort: saveEffort } : {}),
 			description: buildDynamicProfileDescription({
 				slotName: agent.name,
 				role: agent.role,
@@ -775,8 +798,8 @@ export async function runEditModelAction(
 				harness: formatted.harness,
 				provider: formatted.provider,
 				model: formatted.model,
-				...(chosenEffort ? { effort: chosenEffort } : {}),
-				manualNote: chosenEffort ? `effort ${chosenEffort}` : "configuración manual",
+				...(saveEffort ? { effort: saveEffort } : {}),
+				manualNote: saveEffort ? `effort ${saveEffort}` : "configuración manual",
 			}),
 		};
 	}
@@ -799,8 +822,10 @@ export async function runEditEffortAction(
 	});
 	if (picked.kind !== "set") return false;
 
+	const hostHome = homedir();
 	const parsed = parseModelSpec(agent.rawProfile.model ?? "default", agent.rawProfile.provider);
-	const formatted = formatProfileFieldsForHarness(agent.harness, parsed);
+	const formatted = formatProfileFieldsForHarness(agent.harness, parsed, { homeDir: hostHome });
+	const saveEffort = filterSaveableEffortForHarness(agent.harness, parsed.display, picked.effort, hostHome);
 	const description = buildDynamicProfileDescription({
 		slotName: agent.name,
 		role: agent.role,
@@ -809,12 +834,12 @@ export async function runEditEffortAction(
 		harness: formatted.harness,
 		provider: formatted.provider,
 		model: formatted.model,
-		...(picked.effort ? { effort: picked.effort } : {}),
-		manualNote: picked.effort ? `effort ${picked.effort}` : "configuración manual",
+		...(saveEffort ? { effort: saveEffort } : {}),
+		manualNote: saveEffort ? `effort ${saveEffort}` : "configuración manual",
 	});
 	saveSlotProfileUpdate(ctx, agent.name, agent.rawProfile, {
 		...formatted,
-		...(picked.effort ? { effort: picked.effort } : {}),
+		...(saveEffort ? { effort: saveEffort } : {}),
 		description,
 	});
 	return true;

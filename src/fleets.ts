@@ -23,10 +23,13 @@ export {
 	getHarnessEffortSpec,
 	inspectProfileEffort,
 	parseReasoningEffortInput,
+	readCommandCodeModelEffortCaps,
 	REASONING_EFFORT_LEVELS,
 	resolveHarnessEffortArg,
 	stripEffortVariantSuffix,
+	type CommandCodeModelEffortCaps,
 	type EffortInspection,
+	type ResolveHarnessEffortOptions,
 } from "./effort.js";
 
 export const DEFAULT_FLEET_NAME = "default";
@@ -750,14 +753,240 @@ export function parseModelSpec(rawInput: string, fallbackProvider?: string | nul
 	};
 }
 
+export interface HarnessCompatibilityOptions {
+	homeDir?: string;
+	env?: NodeJS.ProcessEnv;
+}
+
+export interface FormattedHarnessProfileFields {
+	harness: string;
+	provider?: string;
+	model: string;
+	streams: boolean;
+}
+
+const GATEWAY_PROVIDER_SET = new Set(["xiaomi", "deepseek", "command-code", "commandcode"]);
+
+function stripJsonCommentsAndCommas(input: string): string {
+	let out = "";
+	let inString = false;
+	let escaped = false;
+	let i = 0;
+	while (i < input.length) {
+		const ch = input[i];
+		const next = input[i + 1];
+		if (inString) {
+			out += ch;
+			if (escaped) escaped = false;
+			else if (ch === "\\") escaped = true;
+			else if (ch === '"') inString = false;
+			i++;
+			continue;
+		}
+		if (ch === '"') {
+			inString = true;
+			out += ch;
+			i++;
+			continue;
+		}
+		if (ch === "/" && next === "/") {
+			while (i < input.length && input[i] !== "\n") i++;
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			i += 2;
+			while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) i++;
+			i += 2;
+			continue;
+		}
+		out += ch;
+		i++;
+	}
+	return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+function readJsoncObject(filePath: string): Record<string, unknown> | null {
+	if (!existsSync(filePath)) return null;
+	try {
+		const parsed = JSON.parse(stripJsonCommentsAndCommas(readFileSync(filePath, "utf8")));
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+			? (parsed as Record<string, unknown>)
+			: null;
+	} catch {
+		return null;
+	}
+}
+
+function extractAuthSecret(entry: unknown, env: NodeJS.ProcessEnv): string | null {
+	if (typeof entry === "string" && entry.trim()) {
+		const raw = entry.trim();
+		const curlyEnv = raw.match(/^\{env:([A-Z0-9_]+)\}$/i);
+		if (curlyEnv) return env[curlyEnv[1]]?.trim() || null;
+		if (raw.startsWith("env:") || /^\$\{?[A-Z0-9_]+\}?$/.test(raw)) {
+			const envName = raw.replace(/^env:/, "").replace(/^\$\{?|\}?$/g, "");
+			return env[envName]?.trim() || null;
+		}
+		return raw;
+	}
+	if (entry && typeof entry === "object") {
+		const rec = entry as Record<string, unknown>;
+		for (const field of ["key", "apiKey", "token", "access", "api_key"]) {
+			const resolved = extractAuthSecret(rec[field], env);
+			if (resolved) return resolved;
+		}
+	}
+	return null;
+}
+
+function resolveOpenCodeGatewayRoute(
+	prov: string,
+	modelId: string,
+	homeDir: string,
+	env: NodeJS.ProcessEnv,
+): { compatible: boolean; reason?: string; formattedModel?: string } {
+	const ocCfg =
+		readJsoncObject(join(homeDir, ".config", "opencode", "opencode.jsonc")) ??
+		readJsoncObject(join(homeDir, ".config", "opencode", "opencode.json"));
+	const ocAuth = readJsoncObject(join(homeDir, ".local", "share", "opencode", "auth.json"));
+	const cmdcAuth = readJsoncObject(join(homeDir, ".commandcode", "auth.json"));
+	const cmdcKey = extractAuthSecret(cmdcAuth?.apiKey, env);
+	const cfgProviders = (ocCfg?.provider as Record<string, unknown> | undefined) ?? {};
+	const isWrapperProv = prov === "command-code" || prov === "commandcode";
+	const gatewayId = isWrapperProv ? modelId : `${prov}/${modelId}`;
+
+	// 1. Direct provider configured in OpenCode (when caller named e.g. deepseek/* or xiaomi/* directly).
+	if (!isWrapperProv) {
+		const directAuth = ocAuth?.[prov];
+		const directRec = directAuth && typeof directAuth === "object" ? (directAuth as Record<string, unknown>) : null;
+		const expires = typeof directRec?.expires === "number" ? directRec.expires : null;
+		const expired = expires !== null && expires < Date.now();
+		const directDef = cfgProviders[prov] as Record<string, unknown> | undefined;
+		const directOpts = (directDef?.options as Record<string, unknown> | undefined) ?? {};
+		const directKey = !expired ? (extractAuthSecret(directAuth, env) ?? extractAuthSecret(directOpts, env)) : null;
+		if (directKey || (!expired && Boolean(directDef?.options && typeof directOpts.baseURL === "string" && /^https?:\/\/(?:127\.0\.0\.1|localhost)/i.test(directOpts.baseURL)))) {
+			const modelsMap = directDef?.models as Record<string, unknown> | undefined;
+			const keys = modelsMap && typeof modelsMap === "object" ? Object.keys(modelsMap) : [];
+			if (keys.length === 0 || keys.includes(modelId)) {
+				return { compatible: true, formattedModel: `${prov}/${modelId}` };
+			}
+		}
+	}
+
+	// 2. Command Code gateway provider inside OpenCode (`provider.commandcode`).
+	const ccDef = cfgProviders.commandcode as Record<string, unknown> | undefined;
+	if (!ccDef || typeof ccDef !== "object") {
+		return {
+			compatible: false,
+			reason: `opencode no tiene proveedor "${prov}" ni gateway "commandcode" configurado (usa CLI cmdc).`,
+		};
+	}
+
+	const opts = (ccDef.options as Record<string, unknown> | undefined) ?? {};
+	const npmPkg = typeof ccDef.npm === "string" ? ccDef.npm : "";
+	const baseUrl = typeof opts.baseURL === "string" ? opts.baseURL : "";
+	if (npmPkg === "@ai-sdk/anthropic" && /commandcode\.ai/i.test(baseUrl)) {
+		return {
+			compatible: false,
+			reason: "opencode/commandcode usa @ai-sdk/anthropic incompatible con gateway commandcode (usa CLI cmdc).",
+		};
+	}
+
+	const ocCcKey = extractAuthSecret(opts, env) ?? extractAuthSecret(ocAuth?.commandcode, env);
+	if (ocCcKey && cmdcKey && ocCcKey !== cmdcKey) {
+		return {
+			compatible: false,
+			reason: "opencode/commandcode: token desactualizado respecto a ~/.commandcode/auth.json (usa CLI cmdc).",
+		};
+	}
+	if (!ocCcKey && !ocAuth?.commandcode) {
+		return {
+			compatible: false,
+			reason: `opencode/commandcode sin token activo; usa CLI cmdc.`,
+		};
+	}
+
+	const modelsMap = ccDef.models as Record<string, unknown> | undefined;
+	if (modelsMap && typeof modelsMap === "object" && Object.keys(modelsMap).length > 0) {
+		if (!(gatewayId in modelsMap)) {
+			return {
+				compatible: false,
+				reason: `opencode/commandcode no declara "${gatewayId}" en opencode.jsonc (usa CLI cmdc).`,
+			};
+		}
+	}
+
+	return { compatible: true, formattedModel: `commandcode/${gatewayId}` };
+}
+
+function resolvePiGatewayRoute(
+	prov: string,
+	modelId: string,
+	homeDir: string,
+	env: NodeJS.ProcessEnv,
+): { compatible: boolean; reason?: string; provider?: string; formattedModel?: string } {
+	const piModels = readJsoncObject(join(homeDir, ".pi", "agent", "models.json"));
+	const piAuth = readJsoncObject(join(homeDir, ".pi", "agent", "auth.json"));
+	const cmdcAuth = readJsoncObject(join(homeDir, ".commandcode", "auth.json"));
+	const cmdcKey = extractAuthSecret(cmdcAuth?.apiKey, env);
+	const providersRoot = (piModels?.providers as Record<string, unknown> | undefined) ?? {};
+	const isWrapperProv = prov === "command-code" || prov === "commandcode";
+	const gatewayId = isWrapperProv ? modelId : `${prov}/${modelId}`;
+
+	// 1. Direct provider configured in Pi (`models.json` + auth).
+	if (!isWrapperProv) {
+		const directDef = providersRoot[prov] as { apiKey?: unknown; models?: Array<{ id?: string }> } | undefined;
+		const directKey = extractAuthSecret(piAuth?.[prov], env) ?? extractAuthSecret(directDef?.apiKey, env);
+		if (directDef && directKey) {
+			const hasModel = !Array.isArray(directDef.models) || directDef.models.length === 0 || directDef.models.some((m) => m?.id === modelId);
+			if (hasModel) {
+				return { compatible: true, provider: prov, formattedModel: modelId };
+			}
+		}
+	}
+
+	// 2. Command Code gateway provider inside Pi (`providers.commandcode`).
+	const ccDef = providersRoot.commandcode as { apiKey?: unknown; models?: Array<{ id?: string }> } | undefined;
+	if (!ccDef || typeof ccDef !== "object") {
+		return {
+			compatible: false,
+			reason: `pi no tiene proveedor "${prov}" ni gateway "commandcode" configurado (usa CLI cmdc).`,
+		};
+	}
+
+	const piCcKey = extractAuthSecret(piAuth?.commandcode, env) ?? extractAuthSecret(ccDef.apiKey, env);
+	if (piCcKey && cmdcKey && piCcKey !== cmdcKey) {
+		return {
+			compatible: false,
+			reason: "pi/commandcode: token desactualizado respecto a ~/.commandcode/auth.json (usa CLI cmdc).",
+		};
+	}
+	if (!piCcKey && !piAuth?.commandcode) {
+		return {
+			compatible: false,
+			reason: "pi/commandcode sin credenciales activas; usa CLI cmdc.",
+		};
+	}
+
+	if (Array.isArray(ccDef.models) && !ccDef.models.some((m) => m?.id === gatewayId)) {
+		return {
+			compatible: false,
+			reason: `pi/commandcode no declara "${gatewayId}" en ~/.pi/agent/models.json (usa CLI cmdc).`,
+		};
+	}
+
+	return { compatible: true, provider: "commandcode", formattedModel: gatewayId };
+}
+
 /** Converts canonical `{ provider, modelId }` into exact CLI-specific `{ provider?, model, streams }` fields. */
 export function formatProfileFieldsForHarness(
 	rawHarness: string,
 	spec: ParsedModelSpec,
-): { harness: string; provider?: string; model: string; streams: boolean } {
+	options?: HarnessCompatibilityOptions,
+): FormattedHarnessProfileFields {
 	const harness = canonicalHarnessName(rawHarness.trim().toLowerCase());
 	const prov = spec.provider?.toLowerCase() ?? null;
 	const id = spec.modelId;
+	const env = options?.env ?? process.env;
 
 	switch (harness) {
 		case "claude":
@@ -767,6 +996,17 @@ export function formatProfileFieldsForHarness(
 		case "pi":
 		case "gentle-shell":
 		case "qwen":
+			if (harness === "pi" && prov && GATEWAY_PROVIDER_SET.has(prov)) {
+				if (options?.homeDir) {
+					const route = resolvePiGatewayRoute(prov, id, options.homeDir, env);
+					if (route.compatible && route.provider && route.formattedModel) {
+						return { harness: "pi", provider: route.provider, model: route.formattedModel, streams: false };
+					}
+				}
+				if (prov === "command-code" || prov === "commandcode") {
+					return { harness: "pi", provider: "commandcode", model: id, streams: false };
+				}
+			}
 			return {
 				harness,
 				...(prov ? { provider: prov } : {}),
@@ -776,6 +1016,17 @@ export function formatProfileFieldsForHarness(
 		case "opencode":
 			if (prov === "nan") {
 				return { harness: "opencode", provider: "nan", model: id, streams: false };
+			}
+			if (prov && GATEWAY_PROVIDER_SET.has(prov)) {
+				if (options?.homeDir) {
+					const route = resolveOpenCodeGatewayRoute(prov, id, options.homeDir, env);
+					if (route.compatible && route.formattedModel) {
+						return { harness: "opencode", model: route.formattedModel, streams: false };
+					}
+				}
+				if (prov === "command-code" || prov === "commandcode") {
+					return { harness: "opencode", model: `commandcode/${id}`, streams: false };
+				}
 			}
 			return {
 				harness: "opencode",
@@ -795,7 +1046,15 @@ export function formatProfileFieldsForHarness(
 				streams: false,
 			};
 		case "kimi":
+			return {
+				harness,
+				model: prov ? `${prov}/${id}` : id,
+				streams: false,
+			};
 		case "commandcode":
+			if (prov === "commandcode" || prov === "command-code") {
+				return { harness, model: id, streams: false };
+			}
 			return {
 				harness,
 				model: prov ? `${prov}/${id}` : id,
@@ -829,10 +1088,12 @@ export function checkHarnessModelCompatibility(
 	rawHarness: string,
 	spec: ParsedModelSpec,
 	available = true,
+	options?: HarnessCompatibilityOptions,
 ): HarnessCompatibilityInfo {
 	const harness = canonicalHarnessName(rawHarness.trim().toLowerCase());
 	const prov = spec.provider?.toLowerCase() ?? null;
 	const modelLower = spec.modelId.toLowerCase();
+	const env = options?.env ?? process.env;
 
 	if (prov === "nan") {
 		if (harness === "claude") {
@@ -899,9 +1160,37 @@ export function checkHarnessModelCompatibility(
 		return { harness, compatible: false, available, reason: `${harness} no enruta minimax nativo.` };
 	}
 
-	if (prov === "xiaomi" || prov === "deepseek" || prov === "command-code") {
-		if (harness === "commandcode" || harness === "opencode" || harness === "pi") {
+	if (prov && GATEWAY_PROVIDER_SET.has(prov)) {
+		if (harness === "commandcode") {
 			return { harness, compatible: true, available };
+		}
+		if (harness === "opencode") {
+			if (!options?.homeDir) {
+				return {
+					harness,
+					compatible: false,
+					available,
+					reason: `opencode requiere proveedor "${prov}" o gateway "commandcode" activo (usá CLI cmdc).`,
+				};
+			}
+			const route = resolveOpenCodeGatewayRoute(prov, spec.modelId, options.homeDir, env);
+			return route.compatible
+				? { harness, compatible: true, available }
+				: { harness, compatible: false, available, reason: route.reason };
+		}
+		if (harness === "pi") {
+			if (!options?.homeDir) {
+				return {
+					harness,
+					compatible: false,
+					available,
+					reason: `pi requiere proveedor "${prov}" o gateway "commandcode" activo (usá CLI cmdc).`,
+				};
+			}
+			const route = resolvePiGatewayRoute(prov, spec.modelId, options.homeDir, env);
+			return route.compatible
+				? { harness, compatible: true, available }
+				: { harness, compatible: false, available, reason: route.reason };
 		}
 		return { harness, compatible: false, available, reason: `${harness} no enruta gateway ${prov}.` };
 	}
@@ -919,10 +1208,11 @@ export function checkHarnessModelCompatibility(
 export function listCompatibleHarnessesForModel(
 	spec: ParsedModelSpec,
 	installedClis: Array<{ name: string; available: boolean }>,
+	options?: HarnessCompatibilityOptions,
 ): HarnessCompatibilityInfo[] {
 	const byName = new Map(installedClis.map((c) => [canonicalHarnessName(c.name), c.available]));
 	return ALL_SUPPORTED_HARNESSES.map((harness) =>
-		checkHarnessModelCompatibility(harness, spec, byName.get(harness) ?? false),
+		checkHarnessModelCompatibility(harness, spec, byName.get(harness) ?? false, options),
 	);
 }
 

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalHarnessName } from "./session-policy.js";
 import type { IduProfile, ReasoningEffort } from "./types.js";
@@ -153,50 +153,171 @@ export interface ResolvedHarnessEffortArg {
 	opencodeVariant?: ReasoningEffort;
 }
 
+export interface CommandCodeModelEffortCaps {
+	adjustable: boolean;
+	levels: ReasoningEffort[];
+}
+
+export interface ResolveHarnessEffortOptions {
+	model?: string;
+	homeDir?: string;
+	advertisedLevels?: readonly ReasoningEffort[];
+	adjustable?: boolean;
+}
+
+function findNearestSupportedEffort(
+	effort: ReasoningEffort,
+	levels: readonly ReasoningEffort[],
+): ReasoningEffort | undefined {
+	if (levels.includes(effort)) return effort;
+	const idx = REASONING_EFFORT_LEVELS.indexOf(effort);
+	for (let delta = 1; delta < REASONING_EFFORT_LEVELS.length; delta++) {
+		const order =
+			idx >= 4
+				? [REASONING_EFFORT_LEVELS[idx - delta], REASONING_EFFORT_LEVELS[idx + delta]]
+				: [REASONING_EFFORT_LEVELS[idx + delta], REASONING_EFFORT_LEVELS[idx - delta]];
+		for (const cand of order) {
+			if (cand && levels.includes(cand)) {
+				return cand;
+			}
+		}
+	}
+	return undefined;
+}
+
+function parseEffortList(raw: unknown): ReasoningEffort[] {
+	if (!Array.isArray(raw)) return [];
+	const parsed: ReasoningEffort[] = [];
+	for (const item of raw) {
+		const eff = safeParseEffort(item);
+		if (eff && !parsed.includes(eff)) parsed.push(eff);
+	}
+	return parsed;
+}
+
+/**
+ * Inspects `~/.commandcode/providers.json` and `~/.commandcode/cache/model-catalog/v1`
+ * to check whether a Command Code model declares adjustable reasoning efforts.
+ */
+export function readCommandCodeModelEffortCaps(
+	modelDisplay: string,
+	homeDir?: string,
+): CommandCodeModelEffortCaps | undefined {
+	if (!homeDir || !modelDisplay.trim()) return undefined;
+	const stripped = stripEffortVariantSuffix(modelDisplay).model.replace(/^custom_provider:/i, "");
+	const withoutWrapper = stripped.replace(/^command-?code\//i, "");
+	const candidates = new Set([stripped.toLowerCase(), withoutWrapper.toLowerCase()]);
+
+	const providersCfg = safeReadJsonFile(join(homeDir, ".commandcode", "providers.json"));
+	const provRoot = providersCfg?.provider as Record<string, { models?: Record<string, unknown> }> | undefined;
+	if (provRoot && typeof provRoot === "object") {
+		for (const [provKey, provDef] of Object.entries(provRoot)) {
+			const models = provDef?.models;
+			if (!models || typeof models !== "object") continue;
+			for (const [modelKey, rawMeta] of Object.entries(models)) {
+				const fullKey = `${provKey}/${modelKey}`.toLowerCase();
+				if (!candidates.has(modelKey.toLowerCase()) && !candidates.has(fullKey)) continue;
+				const meta = rawMeta && typeof rawMeta === "object" ? (rawMeta as Record<string, unknown>) : null;
+				if (meta && "reasoningEfforts" in meta) {
+					const levels = parseEffortList(meta.reasoningEfforts);
+					return { adjustable: levels.length > 0, levels };
+				}
+			}
+		}
+	}
+
+	const catalogDir = join(homeDir, ".commandcode", "cache", "model-catalog", "v1");
+	if (!existsSync(catalogDir)) return undefined;
+	try {
+		const files = readdirSync(catalogDir)
+			.filter((name) => name.startsWith("catalog-") && name.endsWith(".json"))
+			.map((name) => {
+				const fullPath = join(catalogDir, name);
+				try {
+					return { fullPath, mtimeMs: statSync(fullPath).mtimeMs };
+				} catch {
+					return { fullPath, mtimeMs: 0 };
+				}
+			})
+			.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+		for (const file of files) {
+			const parsed = safeReadJsonFile(file.fullPath);
+			const body = parsed?.body as { data?: Array<Record<string, unknown>> } | undefined;
+			const rows = Array.isArray(body?.data) ? body.data : [];
+			for (const entry of rows) {
+				if (!entry || typeof entry !== "object") continue;
+				const id = typeof entry.id === "string" ? entry.id.trim().toLowerCase() : "";
+				const aliases = Array.isArray(entry.aliases)
+					? entry.aliases.filter((a): a is string => typeof a === "string").map((a) => a.trim().toLowerCase())
+					: [];
+				const matches = (id && candidates.has(id)) || aliases.some((a) => candidates.has(a));
+				if (!matches) continue;
+				if ("reasoningEfforts" in entry) {
+					const levels = parseEffortList(entry.reasoningEfforts);
+					return { adjustable: levels.length > 0, levels };
+				}
+			}
+		}
+	} catch {
+		// Ignore malformed catalog caches safely.
+	}
+	return undefined;
+}
+
 /**
  * Translates an abstract `ReasoningEffort` into the exact CLI arguments (or
  * OpenCode `#variant` suffix) for the given harness, falling back cleanly to the
- * nearest natively supported level when needed.
+ * nearest natively supported level (and honoring Command Code per-model caps).
  */
 export function resolveHarnessEffortArg(
 	rawHarness: string,
 	effort?: ReasoningEffort,
+	options?: ResolveHarnessEffortOptions,
 ): ResolvedHarnessEffortArg {
 	const spec = getHarnessEffortSpec(rawHarness);
-	if (!effort) {
-		return { supported: spec.supported, mechanism: spec.mechanism, args: [] };
+	let effectiveLevels: readonly ReasoningEffort[] = spec.nativeLevels;
+	let cmdcMechanism = spec.mechanism;
+
+	if (spec.canonicalHarness === "commandcode") {
+		let caps: CommandCodeModelEffortCaps | undefined;
+		if (options?.adjustable === false) {
+			caps = { adjustable: false, levels: [] };
+		} else if (options?.advertisedLevels) {
+			caps = { adjustable: options.advertisedLevels.length > 0, levels: [...options.advertisedLevels] };
+		} else if (options?.model && options?.homeDir) {
+			caps = readCommandCodeModelEffortCaps(options.model, options.homeDir);
+		}
+		if (caps) {
+			if (!caps.adjustable || caps.levels.length === 0) {
+				return {
+					supported: false,
+					...(effort ? { mappedFrom: effort } : {}),
+					mechanism: "modelo sin esfuerzo ajustable en commandcode",
+					args: [],
+				};
+			}
+			const intersected = spec.nativeLevels.filter((lvl) => caps!.levels.includes(lvl));
+			effectiveLevels = intersected.length > 0 ? intersected : caps.levels;
+			cmdcMechanism = `--effort <${effectiveLevels.join("|")}>`;
+		}
 	}
-	if (!spec.supported || spec.nativeLevels.length === 0) {
+
+	if (!effort) {
+		return { supported: spec.supported, mechanism: cmdcMechanism, args: [] };
+	}
+	if (!spec.supported || effectiveLevels.length === 0) {
 		return {
 			supported: false,
 			mappedFrom: effort,
-			mechanism: spec.mechanism,
+			mechanism: cmdcMechanism,
 			args: [],
 		};
 	}
 
-	let effective: ReasoningEffort | undefined;
-	if (spec.nativeLevels.includes(effort)) {
-		effective = effort;
-	} else {
-		const idx = REASONING_EFFORT_LEVELS.indexOf(effort);
-		for (let delta = 1; delta < REASONING_EFFORT_LEVELS.length; delta++) {
-			const order =
-				idx >= 4
-					? [REASONING_EFFORT_LEVELS[idx - delta], REASONING_EFFORT_LEVELS[idx + delta]]
-					: [REASONING_EFFORT_LEVELS[idx + delta], REASONING_EFFORT_LEVELS[idx - delta]];
-			for (const cand of order) {
-				if (cand && spec.nativeLevels.includes(cand)) {
-					effective = cand;
-					break;
-				}
-			}
-			if (effective) break;
-		}
-	}
-
+	const effective = findNearestSupportedEffort(effort, effectiveLevels);
 	if (!effective) {
-		return { supported: false, mappedFrom: effort, mechanism: spec.mechanism, args: [] };
+		return { supported: false, mappedFrom: effort, mechanism: cmdcMechanism, args: [] };
 	}
 
 	const mappedFrom = effective !== effort ? effort : undefined;
@@ -235,12 +356,32 @@ export function resolveHarnessEffortArg(
 				supported: true,
 				effective,
 				mappedFrom,
-				mechanism: spec.mechanism,
+				mechanism: cmdcMechanism,
 				args: ["--effort", effective],
 			};
 		default:
-			return { supported: false, mappedFrom: effort, mechanism: spec.mechanism, args: [] };
+			return { supported: false, mappedFrom: effort, mechanism: cmdcMechanism, args: [] };
 	}
+}
+
+/**
+ * Drops an explicit effort setting when targeting `commandcode` with a model
+ * whose catalog entry declares no adjustable reasoning effort (`adjustable: false`).
+ * Other harnesses keep the requested effort for profile portability.
+ */
+export function filterSaveableEffortForHarness(
+	rawHarness: string,
+	modelDisplay: string,
+	requestedEffort: ReasoningEffort | undefined,
+	homeDir?: string,
+): ReasoningEffort | undefined {
+	if (!requestedEffort) return undefined;
+	if (canonicalHarnessName(rawHarness) !== "commandcode") return requestedEffort;
+	const resolved = resolveHarnessEffortArg(rawHarness, requestedEffort, {
+		model: modelDisplay,
+		...(homeDir ? { homeDir } : {}),
+	});
+	return resolved.supported ? requestedEffort : undefined;
 }
 
 /** Strips trailing `#effort` or `:effort` suffixes (preserves `:free` and similar tags). */
@@ -313,6 +454,7 @@ export interface CliDefaultEffortInfo {
 	effort?: ReasoningEffort;
 	source: string;
 	advertisedLevels?: ReasoningEffort[];
+	adjustable?: boolean;
 }
 
 function safeReadJsonFile(filePath: string): Record<string, unknown> | null {
@@ -396,14 +538,20 @@ export function readCliDefaultEffort(
 			}
 		}
 		case "commandcode": {
+			const caps = readCommandCodeModelEffortCaps(modelDisplay, homeDir);
 			const cfg = safeReadJsonFile(join(homeDir, ".commandcode", "config.json"));
 			const map = cfg?.reasoningEffort;
+			const lookupDisplay = modelDisplay.replace(/^command-?code\//i, "");
+			let effort: ReasoningEffort | undefined;
 			if (map && typeof map === "object") {
 				const rec = map as Record<string, unknown>;
-				const effort = safeParseEffort(rec[modelDisplay] ?? rec[modelId]);
-				return { effort, source: "~/.commandcode/config.json" };
+				effort = safeParseEffort(rec[modelDisplay] ?? rec[lookupDisplay] ?? rec[modelId]);
 			}
-			return { source: "~/.commandcode/config.json" };
+			return {
+				effort,
+				source: "~/.commandcode/config.json",
+				...(caps ? { advertisedLevels: caps.levels, adjustable: caps.adjustable } : {}),
+			};
 		}
 		case "opencode": {
 			let advertisedLevels: ReasoningEffort[] | undefined;
@@ -459,6 +607,7 @@ export interface EffortInspection {
 	supported: boolean;
 	nativeLevels: readonly ReasoningEffort[];
 	advertisedModelLevels?: readonly ReasoningEffort[];
+	adjustable?: boolean;
 	badge: string;
 	detail: string;
 }
@@ -482,9 +631,15 @@ export function inspectProfileEffort(
 	const embedded = extractModelEffortSuffix(profile.harness, profile.model).embeddedEffort;
 	const cliDefault = readCliDefaultEffort(profile.harness, modelDisplay, cliHomeDir);
 	const advertised = cliDefault.advertisedLevels;
+	const resolveOpts: ResolveHarnessEffortOptions = {
+		model: modelDisplay,
+		homeDir: cliHomeDir,
+		advertisedLevels: advertised,
+		adjustable: cliDefault.adjustable,
+	};
 
 	if (explicit) {
-		const argInfo = resolveHarnessEffortArg(profile.harness, explicit);
+		const argInfo = resolveHarnessEffortArg(profile.harness, explicit, resolveOpts);
 		if (!argInfo.supported) {
 			return {
 				explicit,
@@ -493,8 +648,9 @@ export function inspectProfileEffort(
 				supported: false,
 				nativeLevels: spec.nativeLevels,
 				advertisedModelLevels: advertised,
+				adjustable: cliDefault.adjustable,
 				badge: `${EFFORT_BADGE_UPPER[explicit]}!`,
-				detail: `${explicit} (${spec.mechanism}; guardado en perfil, sin flag CLI)`,
+				detail: `${explicit} (${argInfo.mechanism}; guardado en perfil, sin flag CLI)`,
 			};
 		}
 		const cliEffective = argInfo.effective ?? explicit;
@@ -511,33 +667,41 @@ export function inspectProfileEffort(
 			supported: true,
 			nativeLevels: spec.nativeLevels,
 			advertisedModelLevels: advertised,
+			adjustable: cliDefault.adjustable,
 			badge: argInfo.mappedFrom ? `${EFFORT_BADGE_UPPER[cliEffective]}*` : EFFORT_BADGE_UPPER[explicit],
-			detail: `${explicit}${mappedNote} [explícito · ${spec.mechanism}]${modelHint}`,
+			detail: `${explicit}${mappedNote} [explícito · ${argInfo.mechanism}]${modelHint}`,
 		};
 	}
 
 	if (embedded) {
-		const argInfo = resolveHarnessEffortArg(profile.harness, embedded);
+		const argInfo = resolveHarnessEffortArg(profile.harness, embedded, resolveOpts);
 		return {
 			effective: embedded,
 			cliEffective: argInfo.effective ?? embedded,
-			source: "model-suffix",
-			supported: spec.supported,
+			source: argInfo.supported ? "model-suffix" : "unsupported",
+			supported: argInfo.supported,
 			nativeLevels: spec.nativeLevels,
 			advertisedModelLevels: advertised,
-			badge: EFFORT_BADGE_UPPER[embedded],
-			detail: `${embedded} [en modelo (${rawModel.includes("#") ? "#" : "-"})]`,
+			adjustable: cliDefault.adjustable,
+			badge: argInfo.supported ? EFFORT_BADGE_UPPER[embedded] : "n/a",
+			detail: argInfo.supported
+				? `${embedded} [en modelo (${rawModel.includes("#") ? "#" : "-"})]`
+				: `${embedded} (${argInfo.mechanism})`,
 		};
 	}
 
-	if (!spec.supported) {
+	if (!spec.supported || cliDefault.adjustable === false) {
 		return {
 			source: "unsupported",
 			supported: false,
 			nativeLevels: spec.nativeLevels,
 			advertisedModelLevels: advertised,
+			adjustable: cliDefault.adjustable,
 			badge: "n/a",
-			detail: `default del modelo (${spec.mechanism})`,
+			detail:
+				cliDefault.adjustable === false
+					? `modelo sin esfuerzo ajustable en ${spec.canonicalHarness}`
+					: `default del modelo (${spec.mechanism})`,
 		};
 	}
 
@@ -551,6 +715,7 @@ export function inspectProfileEffort(
 			supported: true,
 			nativeLevels: spec.nativeLevels,
 			advertisedModelLevels: advertised,
+			adjustable: cliDefault.adjustable,
 			badge: `~${EFFORT_BADGE_UPPER[cliDefault.effort].toLowerCase()}`,
 			detail: `${cliDefault.effort} [default ${cliDefault.source}]${modelHint}`,
 		};
@@ -563,6 +728,7 @@ export function inspectProfileEffort(
 		supported: true,
 		nativeLevels: spec.nativeLevels,
 		advertisedModelLevels: advertised,
+		adjustable: cliDefault.adjustable,
 		badge: "def",
 		detail: `default de ${spec.canonicalHarness} (sin override explícito${modelHint})`,
 	};

@@ -28,7 +28,9 @@ from pathlib import Path
 import numpy as np
 
 WHISPER_SAMPLE_RATE = 16000
-DEFAULT_WHISPER_MODEL = "openai/whisper-base"
+# IDU_STT_MODEL overrides the gate model (e.g. openai/whisper-large-v3-turbo):
+# whisper-base misreads Spanish renderings of brand names (Claude, Tailscale).
+DEFAULT_WHISPER_MODEL = os.environ.get("IDU_STT_MODEL", "").strip() or "openai/whisper-base"
 
 DEFAULT_WER_WARN = 0.24
 DEFAULT_WER_ERROR = 0.36
@@ -60,7 +62,8 @@ PHONETIC_EQUIVALENTS: dict[str, tuple[str, ...]] = {
     "json": ("json", "jotason", "yotason", "yeison"),
     "idupi": ("idupi", "idupii", "idu pi", "y dupi", "ydupi"),
     "openai": ("openai", "openi", "openay", "upenay", "oupen ei ai"),
-    "claude": ("claude", "clod", "claud", "clot"),
+    # Whisper turbo writes "Claude Code" said in Spanish as "Cloud Code" (Google product prior).
+    "claude": ("claude", "clod", "claud", "clot", "cloud"),
     "deepseek": ("deepseek", "dipsik", "deepsick", "deep seek"),
     "xiaomi": ("xiaomi", "shaomi", "siaomi"),
     "gemini": ("gemini", "yemini", "jemini"),
@@ -88,6 +91,8 @@ PHONETIC_EQUIVALENTS: dict[str, tuple[str, ...]] = {
     "benchmark": ("benchmark", "bench"),
     "run": ("run", "ran"),
     "bench": ("bench",),
+    "tailscale": ("tailscale", "tayscale", "teilskeil", "tail scale"),
+    "pc": ("pc", "pese", "pe se", "pece", "pecé", "pe ce"),
 }
 
 _SPANISH_STOPWORDS = frozenset({
