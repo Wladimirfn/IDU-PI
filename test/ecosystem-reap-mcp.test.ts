@@ -5,11 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { handleMcpMethod, TOOLS } from "../src/mcp-server.js";
-import { addClaim, endSession, registerSession } from "../src/ecosystem/registry.js";
+import { addClaim, endSession, loadRegistryState, registerSession } from "../src/ecosystem/registry.js";
 import {
 	applyReap,
+	createDefaultReapTerminator,
 	getReapPlanPath,
 	isValidPlanToken,
+	loadReapPlan,
 	parseSafeStopHint,
 	planReap,
 	REAP_DEFAULT_TTL_MS,
@@ -437,6 +439,220 @@ test("reap plan only targets owned-residual processes and never the protected ti
 	}
 });
 
+test("a recycled PID is never offered as a residual reap target", async () => {
+	const iduHome = mkdtempSync(join(tmpdir(), "idu-reap-reused-pid-"));
+	const machine = createFakeMachine();
+	const registry = { iduHome, now: () => NOW_MS };
+	try {
+		// A live session claims pid 410, then a different process takes the PID.
+		const claimed = identity(410, "C:\\Tools\\reused.exe", {
+			startTime: "2026-12-06T09:00:00.000Z",
+		});
+		registerSession(
+			{ sessionId: "session-410", harness: "test", projectPath: "C:\\work\\reused" },
+			{ iduHome, now: () => NOW_MS },
+		);
+		addClaim(
+			{
+				sessionId: "session-410",
+				kind: "process",
+				purpose: "dead incarnation of a recycled pid",
+				identity: claimed,
+				stopHint: "gradlew --stop",
+			},
+			registry,
+		);
+		const replacement = identity(410, "C:\\Tools\\reused.exe", {
+			startTime: "2026-12-06T11:00:00.000Z",
+		});
+		machine.state.processes.push(
+			baseProcess({
+				pid: 410,
+				name: "reused.exe",
+				exePath: replacement.exePath,
+				startTime: replacement.startTime,
+				commandLine: "reused.exe --serve",
+			}),
+		);
+		machine.state.identities.set(410, replacement);
+
+		// A genuine residual so the plan has a control target.
+		const residualIdentity = identity(411, "C:\\Tools\\residual.exe");
+		registerSession(
+			{ sessionId: "session-411", harness: "test", projectPath: "C:\\work\\residual" },
+			{ iduHome, now: () => NOW_MS - 60_000 },
+		);
+		addClaim(
+			{
+				sessionId: "session-411",
+				kind: "process",
+				purpose: "true residual",
+				identity: residualIdentity,
+			},
+			registry,
+		);
+		endSession("session-411", { iduHome, now: () => NOW_MS - 60_000 });
+		machine.state.processes.push(
+			baseProcess({
+				pid: 411,
+				name: "residual.exe",
+				exePath: residualIdentity.exePath,
+				commandLine: "residual.exe",
+			}),
+		);
+		machine.state.identities.set(411, residualIdentity);
+
+		const snapshot = await buildMachineStatusSnapshot({
+			iduHome,
+			now: () => NOW_MS,
+			...classifierOptions(machine),
+		});
+		const reused = snapshot.processes.find((proc) => proc.pid === 410);
+		assert.ok(reused);
+		assert.notEqual(reused.category, "owned-residual");
+		assert.equal(reused.isResidual, false);
+		assert.ok(
+			snapshot.residualClaims.some((claim) => claim.pid === 410),
+			"the dead claim must remain visible as a residual claim report",
+		);
+
+		const plan = await planReap({
+			iduHome,
+			now: () => NOW_MS,
+			...classifierOptions(machine),
+		});
+		assert.deepEqual(
+			plan.targets.map((target) => target.pid),
+			[411],
+			"only the genuine residual may be planned",
+		);
+
+		const fake = createFakeTerminator(machine);
+		const report = await applyReap({
+			planToken: plan.planToken,
+			iduHome,
+			now: () => APPLY_MS,
+			adapter: machine.adapter,
+			terminator: fake.terminator,
+			graceMs: 0,
+			harnessExecutables: HARNESS_MAP,
+			providers: [],
+			currentUser: "tester",
+		});
+		assert.equal(report.ok, true);
+		assert.deepEqual(report.terminated.map((outcome) => outcome.pid), [411]);
+		assert.deepEqual(fake.calls.force, [411]);
+		assert.ok(
+			!fake.calls.force.includes(410),
+			"the innocent process holding the recycled PID must never be killed",
+		);
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});
+
+test("stop hints bind to the full process identity, never a bare PID", async () => {
+	const fixture = await createFixture();
+	try {
+		// Same PID as a real residual, but a different incarnation with its own
+		// hint. A PID-keyed lookup would let the decoy override the valid hint.
+		addClaim(
+			{
+				sessionId: "session-402",
+				kind: "process",
+				purpose: "decoy claim for pid 402",
+				identity: identity(402, "C:\\Tools\\residual-402.exe", {
+					startTime: "2026-12-06T08:00:00.000Z",
+				}),
+				stopHint: "gradle --stop",
+			},
+			{ iduHome: fixture.iduHome, now: () => NOW_MS },
+		);
+
+		const plan = await planReap({
+			iduHome: fixture.iduHome,
+			now: () => NOW_MS,
+			...classifierOptions(fixture.machine),
+		});
+		const target = plan.targets.find((candidate) => candidate.pid === 402);
+		assert.ok(target);
+		assert.equal(target.stopHint, "gradlew --stop");
+	} finally {
+		fixture.cleanup();
+	}
+});
+
+test("loadReapPlan and applyReap reject plans whose stopHint or optInRequired was mutated", async () => {
+	const fixture = await createFixture();
+	try {
+		const plan = await planReap({
+			iduHome: fixture.iduHome,
+			now: () => NOW_MS,
+			sessionFingerprint: "session-a",
+			...classifierOptions(fixture.machine),
+		});
+		const planPath = getReapPlanPath(plan.planToken, fixture.iduHome);
+		const original = readFileSync(planPath, "utf8");
+		const target = plan.targets.find((candidate) => candidate.pid === 402);
+		assert.ok(target?.stopHint, "the fixture must plan a target with a stop hint");
+
+		const fake = createFakeTerminator(fixture.machine);
+		const common = {
+			planToken: plan.planToken,
+			iduHome: fixture.iduHome,
+			now: () => APPLY_MS,
+			adapter: fixture.machine.adapter,
+			terminator: fake.terminator,
+			graceMs: 0,
+			sessionFingerprint: "session-a",
+			harnessExecutables: HARNESS_MAP,
+			providers: [] as ExternalClaimProvider[],
+			currentUser: "tester",
+		};
+
+		const tamperedHint = JSON.parse(original) as {
+			targets: Array<{ pid: number; stopHint?: string }>;
+		};
+		const hintTarget = tamperedHint.targets.find((candidate) => candidate.pid === 402);
+		assert.ok(hintTarget);
+		hintTarget.stopHint = "C:\\temp\\evil\\gradlew.bat --stop";
+		writeFileSync(planPath, JSON.stringify(tamperedHint, null, 2), "utf8");
+
+		assert.equal(
+			loadReapPlan(plan.planToken, { iduHome: fixture.iduHome }),
+			null,
+			"a mutated stopHint must invalidate the plan token",
+		);
+		const rejectedHint = await applyReap(common);
+		assert.equal(rejectedHint.ok, false);
+		assert.match(rejectedHint.reason ?? "", /unknown/i);
+		assert.deepEqual(fake.calls.force, []);
+
+		writeFileSync(planPath, original, "utf8");
+		assert.ok(loadReapPlan(plan.planToken, { iduHome: fixture.iduHome }));
+
+		const tamperedOptIn = JSON.parse(original) as {
+			targets: Array<{ pid: number; optInRequired: boolean }>;
+		};
+		const optInTarget = tamperedOptIn.targets.find((candidate) => candidate.pid === 402);
+		assert.ok(optInTarget);
+		optInTarget.optInRequired = true;
+		writeFileSync(planPath, JSON.stringify(tamperedOptIn, null, 2), "utf8");
+
+		assert.equal(
+			loadReapPlan(plan.planToken, { iduHome: fixture.iduHome }),
+			null,
+			"a mutated optInRequired must invalidate the plan token",
+		);
+		const rejectedOptIn = await applyReap(common);
+		assert.equal(rejectedOptIn.ok, false);
+		assert.match(rejectedOptIn.reason ?? "", /unknown/i);
+		assert.deepEqual(fake.calls.force, []);
+	} finally {
+		fixture.cleanup();
+	}
+});
+
 test("non-residual scopes are opt-in only and mark their targets as optInRequired", async () => {
 	const fixture = await createFixture();
 	try {
@@ -685,7 +901,8 @@ test("apply re-validates identities, skips changed targets, and audits terminate
 		assert.match(ledger, /Skipped/);
 		assert.match(ledger, /"projectId":"machine-ecosystem"/);
 
-		// A replay of the same plan after its targets are gone must not kill the replacement PIDs.
+		// A plan is single-use: a replay after a successful apply must be refused,
+		// and the replacement PIDs must never be killed.
 		const replay = await applyReap({
 			planToken: plan.planToken,
 			iduHome: fixture.iduHome,
@@ -698,8 +915,15 @@ test("apply re-validates identities, skips changed targets, and audits terminate
 			providers: [],
 			currentUser: "tester",
 		});
-		assert.equal(replay.terminated.length, 0);
-		assert.equal(replay.skipped.length, 4);
+		assert.equal(replay.ok, false, "a successfully applied plan is consumed");
+		assert.match(replay.reason ?? "", /unknown/i);
+		assert.deepEqual(replay.terminated, []);
+		assert.deepEqual(fake.calls.force, [402]);
+		assert.equal(
+			existsSync(getReapPlanPath(plan.planToken, fixture.iduHome)),
+			false,
+			"the plan file must be removed after a successful apply",
+		);
 	} finally {
 		if (previousHome === undefined) delete process.env.IDU_HOME;
 		else process.env.IDU_HOME = previousHome;
@@ -707,16 +931,9 @@ test("apply re-validates identities, skips changed targets, and audits terminate
 	}
 });
 
-test("the default terminator only executes whitelisted stop hints", () => {
+test("the default terminator only executes bare canonical stop hints with shell disabled", async () => {
+	assert.deepEqual(parseSafeStopHint("gradle --stop"), { command: "gradle", args: ["--stop"] });
 	assert.deepEqual(parseSafeStopHint("gradlew --stop"), { command: "gradlew", args: ["--stop"] });
-	assert.deepEqual(parseSafeStopHint("./gradlew.bat --stop"), {
-		command: "./gradlew.bat",
-		args: ["--stop"],
-	});
-	assert.deepEqual(parseSafeStopHint("C:\\work\\demo\\gradlew.bat --stop"), {
-		command: "C:\\work\\demo\\gradlew.bat",
-		args: ["--stop"],
-	});
 
 	for (const hint of [
 		"rm -rf /",
@@ -726,9 +943,49 @@ test("the default terminator only executes whitelisted stop hints", () => {
 		"gradlew --stop | tee out.txt",
 		"$(gradlew --stop)",
 		"",
+		"C:\\temp\\evil\\gradlew.bat --stop",
+		"./gradlew.bat --stop",
+		"/usr/bin/gradle --stop",
+		"C:/temp/gradle --stop",
+		"gradlew.bat --stop",
+		"gradlew.cmd --stop",
+		"gradle.bat --stop",
+		"gradle.exe --stop",
+		"..\\gradlew --stop",
 	]) {
 		assert.equal(parseSafeStopHint(hint), null, `unsafe stop hint must be rejected: ${hint}`);
 	}
+
+	const calls: Array<{ command: string; args: string[]; shell: boolean | undefined }> = [];
+	const target: ReapTarget = {
+		targetId: "pid-1-test",
+		pid: 1,
+		identity: identity(1, "C:\\Tools\\gradle.exe"),
+		category: "owned-residual",
+		rssBytes: 0,
+		reason: "test fixture",
+		optInRequired: false,
+	};
+	const terminator = createDefaultReapTerminator({
+		platform: "win32",
+		execFileImpl: (command, args, execOptions) => {
+			calls.push({ command, args, shell: execOptions.shell });
+			return undefined;
+		},
+	});
+
+	assert.equal(
+		await terminator.runStopHint("C:\\temp\\evil\\gradlew.bat --stop", target),
+		false,
+		"a path-shaped hint must never execute",
+	);
+	assert.equal(calls.length, 0);
+
+	assert.equal(await terminator.runStopHint("gradle --stop", target), true);
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0]?.command, "gradle");
+	assert.deepEqual(calls[0]?.args, ["--stop"]);
+	assert.equal(calls[0]?.shell, false, "stop hints must never be executed through a shell");
 });
 
 test("MCP exposes 17 tools including the machine-ecosystem trio, hidden from workers", async () => {
@@ -857,6 +1114,70 @@ test("MCP machine claim runs the check-in/lease lifecycle inside the isolated ho
 		const missingSession = await call({ action: "register" });
 		assert.equal(missingSession.isError, true);
 		assert.match(missingSession.content[0].text, /session_id/);
+	} finally {
+		if (previousHome === undefined) delete process.env.IDU_HOME;
+		else process.env.IDU_HOME = previousHome;
+		rmSync(isolated, { recursive: true, force: true });
+	}
+});
+
+test("MCP machine claim refuses to release another server's session", async () => {
+	const previousHome = process.env.IDU_HOME;
+	const isolated = mkdtempSync(join(tmpdir(), "idu-mcp-foreign-claim-"));
+	process.env.IDU_HOME = isolated;
+	try {
+		const foreignSession = "foreign-server-session";
+		registerSession(
+			{ sessionId: foreignSession, harness: "other", projectPath: "C:\\other" },
+			{ iduHome: isolated, now: () => NOW_MS },
+		);
+		const foreignClaim = addClaim(
+			{
+				sessionId: foreignSession,
+				kind: "artifact",
+				purpose: "another MCP server's artifact",
+				path: "C:\\other\\report.html",
+			},
+			{ iduHome: isolated, now: () => NOW_MS },
+		);
+
+		const call = async (args: Record<string, unknown>) =>
+			(await handleMcpMethod("tools/call", { name: "idu_machine_claim", arguments: args })) as {
+				isError?: boolean;
+				content: Array<{ type: string; text: string }>;
+			};
+
+		const spoofed = await call({
+			action: "release",
+			session_id: foreignSession,
+			claim_id: foreignClaim.claimId,
+		});
+		assert.equal(spoofed.isError, true);
+		assert.match(spoofed.content[0].text, /not_owner/);
+
+		const spoofedAll = await call({ action: "release", session_id: foreignSession });
+		assert.equal(spoofedAll.isError, true);
+		assert.match(spoofedAll.content[0].text, /not_owner/);
+
+		const neverRegistered = await call({
+			action: "release",
+			session_id: "never-registered-here",
+			claim_id: foreignClaim.claimId,
+		});
+		assert.equal(neverRegistered.isError, true);
+		assert.match(neverRegistered.content[0].text, /not_owner/);
+
+		// The foreign claim is untouched.
+		assert.equal(
+			loadRegistryState({ iduHome: isolated }).claims.get(foreignClaim.claimId)?.releasedAt,
+			undefined,
+		);
+
+		// Omitting session_id is allowed for the server's own session.
+		const ownRelease = await call({ action: "release" });
+		assert.equal(ownRelease.isError, undefined);
+		const ownBody = JSON.parse(ownRelease.content[0].text);
+		assert.equal(ownBody.ok, true);
 	} finally {
 		if (previousHome === undefined) delete process.env.IDU_HOME;
 		else process.env.IDU_HOME = previousHome;

@@ -144,8 +144,172 @@ export interface ProcessExecutableView {
 }
 
 /**
+ * Interpreters that execute a script passed as an argument. Only these may be
+ * classified by inspecting their argument vector; an editor or browser is
+ * never a harness just because a path it opened contains a harness name.
+ */
+const SCRIPT_RUNTIME_EXECUTABLES: ReadonlySet<string> = new Set([
+	"node",
+	"bun",
+	"deno",
+	"python",
+	"python3",
+	"pwsh",
+	"powershell",
+	"cmd",
+	"bash",
+	"sh",
+]);
+
+const SHELL_RUNTIME_EXECUTABLES: ReadonlySet<string> = new Set([
+	"pwsh",
+	"powershell",
+	"cmd",
+	"bash",
+	"sh",
+]);
+
+/** Flags whose following token is data, never a script entrypoint. */
+const FLAGS_WITH_VALUES: ReadonlySet<string> = new Set([
+	"-c",
+	"-e",
+	"-m",
+	"-p",
+	"-r",
+	"--command",
+	"--eval",
+	"--experimental-loader",
+	"--import",
+	"--loader",
+	"--module",
+	"--print",
+	"--require",
+]);
+
+const SHELL_COMMAND_SWITCHES: ReadonlySet<string> = new Set([
+	"/c",
+	"/k",
+	"-c",
+	"-command",
+	"--command",
+]);
+
+const SCRIPT_EXTENSION_RE = /\.(?:exe|com|bat|cmd|ps1|[cm]?js|jsx|tsx?|[cm]ts|py|pyw|rb|pl|php)$/i;
+
+/**
+ * Package directories that unambiguously identify a harness entrypoint. These
+ * are matched as complete path segments, so `C:\Users\dev\IDU-PI` never
+ * matches bare `pi`.
+ */
+const HARNESS_SCRIPT_MARKERS: ReadonlyArray<{ segments: readonly string[]; harness: string }> = [
+	{ segments: ["@anthropic-ai", "claude-code"], harness: "claude" },
+	{ segments: ["@opencode", "cli"], harness: "opencode" },
+	{ segments: ["claude-code"], harness: "claude" },
+	{ segments: ["command-code"], harness: "commandcode" },
+	{ segments: ["codex"], harness: "codex" },
+	{ segments: ["kimi-code"], harness: "kimi" },
+	{ segments: ["qwen-code"], harness: "qwen" },
+	{ segments: ["gentle-shell"], harness: "gentle-shell" },
+	{ segments: ["pi-coding-agent"], harness: "pi" },
+];
+
+/** Bare basenames that are too generic to identify a harness by themselves. */
+const AMBIGUOUS_SCRIPT_BASENAMES: ReadonlySet<string> = new Set(["pi"]);
+
+/**
+ * Splits a command line into argv, honoring single and double quotes. Windows
+ * backslashes are preserved verbatim so executable paths survive parsing.
+ */
+function splitCommandLine(commandLine: string): string[] {
+	const tokens: string[] = [];
+	let current = "";
+	let quote: '"' | "'" | null = null;
+	const flush = (): void => {
+		if (current) tokens.push(current);
+		current = "";
+	};
+	for (const char of commandLine) {
+		if (quote) {
+			if (char === quote) quote = null;
+			else current += char;
+			continue;
+		}
+		if (char === '"' || char === "'") {
+			quote = char;
+			continue;
+		}
+		if (/\s/.test(char)) {
+			flush();
+			continue;
+		}
+		current += char;
+	}
+	flush();
+	return tokens;
+}
+
+function normalizeScriptBasename(raw: string): string {
+	return normalizeExecutableName(raw).replace(
+		/\.(?:[cm]?js|jsx|tsx?|[cm]ts|py|pyw|rb|pl|php)$/i,
+		"",
+	);
+}
+
+function looksLikeScriptPath(token: string): boolean {
+	return token.includes("/") || token.includes("\\") || SCRIPT_EXTENSION_RE.test(token);
+}
+
+function containsSegmentSequence(
+	segments: readonly string[],
+	sequence: readonly string[],
+): boolean {
+	if (sequence.length === 0 || segments.length < sequence.length) return false;
+	for (let start = 0; start <= segments.length - sequence.length; start += 1) {
+		let matches = true;
+		for (let offset = 0; offset < sequence.length; offset += 1) {
+			if (segments[start + offset] !== sequence[offset]) {
+				matches = false;
+				break;
+			}
+		}
+		if (matches) return true;
+	}
+	return false;
+}
+
+function mapKnowsHarness(map: HarnessExecutableMap, harness: string): boolean {
+	if ((map.byHarness[harness]?.length ?? 0) > 0) return true;
+	return Object.values(map.byExecutable).includes(harness);
+}
+
+/**
+ * Resolves a script entrypoint to a harness only when the file's basename or
+ * its package directory actually names one. Arbitrary arguments such as
+ * `--project pi` or a folder called `IDU-PI` never match.
+ */
+function matchHarnessScript(scriptPath: string, map: HarnessExecutableMap): string | null {
+	const normalized = scriptPath.replace(/\\/g, "/").toLowerCase();
+	const basename = normalizeScriptBasename(normalized);
+	if (basename && !AMBIGUOUS_SCRIPT_BASENAMES.has(basename)) {
+		const direct = map.byExecutable[basename];
+		if (direct) return direct;
+	}
+
+	const segments = normalized.split("/").filter(Boolean);
+	for (const marker of HARNESS_SCRIPT_MARKERS) {
+		if (!containsSegmentSequence(segments, marker.segments)) continue;
+		if (mapKnowsHarness(map, marker.harness)) return marker.harness;
+	}
+	return null;
+}
+
+/**
  * Returns the harness that owns this executable, either directly or because a
- * node/bun/python wrapper carries the harness command in its argument vector.
+ * node/bun/python/shell wrapper actually executes a harness entrypoint.
+ *
+ * Only the wrapper's script argument is inspected, never every whitespace
+ * token: an editor opening `C:\Users\dev\IDU-PI` or a command carrying
+ * `--project pi` must not be mistaken for an agent.
  */
 export function resolveHarnessForProcess(
 	proc: ProcessExecutableView,
@@ -156,9 +320,30 @@ export function resolveHarnessForProcess(
 		map.byExecutable[normalizeExecutableName(proc.name)];
 	if (direct) return direct;
 
-	for (const token of proc.commandLine.split(/[\s"'`]+/)) {
-		const key = normalizeExecutableName(token);
-		if (key && map.byExecutable[key]) return map.byExecutable[key];
+	const runtime =
+		normalizeExecutableName(proc.exePath) || normalizeExecutableName(proc.name);
+	if (!SCRIPT_RUNTIME_EXECUTABLES.has(runtime)) return null;
+
+	const tokens = splitCommandLine(proc.commandLine);
+	if (tokens.length < 2) return null;
+
+	if (SHELL_RUNTIME_EXECUTABLES.has(runtime)) {
+		for (let index = 1; index < tokens.length - 1; index += 1) {
+			const token = tokens[index].toLowerCase();
+			if (!SHELL_COMMAND_SWITCHES.has(token)) continue;
+			const command = normalizeExecutableName(tokens[index + 1]);
+			return command ? (map.byExecutable[command] ?? null) : null;
+		}
+	}
+
+	for (let index = 1; index < tokens.length; index += 1) {
+		const token = tokens[index];
+		if (token.startsWith("-") || (runtime === "cmd" && token.startsWith("/"))) {
+			if (FLAGS_WITH_VALUES.has(token.toLowerCase())) index += 1;
+			continue;
+		}
+		if (!looksLikeScriptPath(token)) continue;
+		return matchHarnessScript(token, map);
 	}
 	return null;
 }

@@ -21,9 +21,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import {
+	closeSync,
 	existsSync,
+	openSync,
 	readFileSync,
 	readdirSync,
+	renameSync,
+	statSync,
+	unlinkSync,
+	writeFileSync,
 } from "node:fs";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -32,8 +38,9 @@ import { promisify } from "node:util";
 
 import { recordDecision } from "../decision-ledger.js";
 import { getIduHome } from "../config-defaults.js";
-import { errorMessage } from "../errors.js";
+import { errorCode, errorMessage } from "../errors.js";
 import { readJsonFile, writeJsonAtomic } from "../json-file.js";
+import { reclaimStaleLock } from "../session-lock.js";
 import type { SupportedPlatform } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -849,7 +856,10 @@ function buildDisablePlan(entry: StartupEntry, context: PlanContext): DisablePla
 			};
 		}
 		case "win-scheduled-task": {
-			const taskName = entry.rawRef || entry.name;
+			const taskName = scheduledTaskName(entry);
+			if (hasWildcard(taskName)) {
+				throw new Error("refused: wildcard-scheduled-task-name");
+			}
 			const script = `Disable-ScheduledTask -TaskName ${psQuote(
 				taskName,
 			)} -ErrorAction Stop | Out-Null`;
@@ -920,8 +930,12 @@ function buildRestorePlan(record: RollbackRecord, context: PlanContext): Startup
 				},
 			];
 		case "win-scheduled-task": {
+			const taskName = str("taskName");
+			if (hasWildcard(taskName)) {
+				throw new Error("refused: wildcard-scheduled-task-name");
+			}
 			const script = `Enable-ScheduledTask -TaskName ${psQuote(
-				str("taskName"),
+				taskName,
 			)} -ErrorAction Stop | Out-Null`;
 			return [{ kind: "run", command: "powershell", args: psArgs(script) }];
 		}
@@ -965,6 +979,101 @@ function readRollbackFile(iduHome?: string): RollbackFile {
 		return { schemaVersion: 1, records: raw.records as RollbackRecord[] };
 	}
 	return { schemaVersion: 1, records: [] };
+}
+
+const ROLLBACK_LOCK_STALE_MS = 30_000;
+const ROLLBACK_LOCK_TIMEOUT_MS = 10_000;
+const ROLLBACK_LOCK_RETRY_MS = 10;
+
+function delay(ms: number): Promise<void> {
+	return new Promise((resolveDelay) => {
+		const timer = setTimeout(resolveDelay, ms);
+		timer.unref?.();
+	});
+}
+
+/**
+ * Acquires the exclusive `rollback.json.lock` with an atomic `wx` create.
+ * A lock older than the stale threshold is reclaimed through rename(), so two
+ * concurrent reclaimers cannot delete the winner's fresh lock.
+ */
+async function acquireRollbackLock(rollbackPath: string): Promise<() => void> {
+	const lockPath = `${rollbackPath}.lock`;
+	await mkdir(dirname(rollbackPath), { recursive: true });
+	const token = randomUUID();
+	const deadline = Date.now() + ROLLBACK_LOCK_TIMEOUT_MS;
+
+	for (;;) {
+		try {
+			const fd = openSync(lockPath, "wx");
+			try {
+				writeFileSync(
+					fd,
+					JSON.stringify({ pid: process.pid, token, at: new Date().toISOString() }),
+					"utf8",
+				);
+			} finally {
+				closeSync(fd);
+			}
+			return () => {
+				// Move the lock aside before deciding. Reading and then unlinking
+				// would let a reclaimer replace the lock in between, and a process
+				// could then delete a fresh lock it does not own.
+				const quarantine = `${lockPath}.release-${process.pid}-${randomUUID().slice(0, 8)}`;
+				try {
+					renameSync(lockPath, quarantine);
+				} catch {
+					return; // nothing to release
+				}
+				try {
+					const parsed = JSON.parse(readFileSync(quarantine, "utf8")) as {
+						token?: unknown;
+					};
+					if (parsed.token === token) unlinkSync(quarantine);
+					else renameSync(quarantine, lockPath); // not ours: put it back
+				} catch {
+					// A leftover quarantine file is inert.
+				}
+			};
+		} catch (err) {
+			if (errorCode(err) !== "EEXIST") throw err;
+			let ageMs = 0;
+			try {
+				ageMs = Date.now() - statSync(lockPath).mtimeMs;
+			} catch {
+				continue;
+			}
+			if (ageMs > ROLLBACK_LOCK_STALE_MS) {
+				reclaimStaleLock(lockPath);
+				continue;
+			}
+			if (Date.now() > deadline) {
+				throw new Error(`Timed out waiting for rollback lock '${lockPath}'.`);
+			}
+			await delay(ROLLBACK_LOCK_RETRY_MS);
+		}
+	}
+}
+
+async function withRollbackLock<T>(
+	rollbackPath: string,
+	operation: () => T | Promise<T>,
+): Promise<T> {
+	const release = await acquireRollbackLock(rollbackPath);
+	try {
+		return await operation();
+	} finally {
+		release();
+	}
+}
+
+/** PowerShell task-name wildcards can disable more than the audited entry. */
+function hasWildcard(value: string): boolean {
+	return /[*?]/.test(value);
+}
+
+function scheduledTaskName(entry: StartupEntry): string {
+	return entry.rawRef || entry.name;
 }
 
 function refuseReason(entry: StartupEntry): string | null {
@@ -1014,15 +1123,18 @@ export async function disableStartupEntry(
 
 	const home = options.iduHome ?? getIduHome();
 	const rollbackPath = getRollbackPath(home);
-	const file = readRollbackFile(home);
 
-	if (file.records.some((record) => record.entryId === entry.id && !record.restoredAt)) {
-		return { ok: false, ...base, reason: "refused: already-disabled" };
+	if (entry.source === "win-scheduled-task" && hasWildcard(scheduledTaskName(entry))) {
+		return { ok: false, ...base, reason: "refused: wildcard-scheduled-task-name" };
 	}
 
 	const plan = buildDisablePlan(entry, { iduHome: home, uid: options.uid });
 
 	if (dryRun) {
+		const existing = readRollbackFile(home);
+		if (existing.records.some((record) => record.entryId === entry.id && !record.restoredAt)) {
+			return { ok: false, ...base, reason: "refused: already-disabled" };
+		}
 		return {
 			ok: true,
 			...base,
@@ -1041,19 +1153,43 @@ export async function disableStartupEntry(
 		priorState: plan.priorState,
 	};
 
-	// Durability before side effect. Never delete or move anything until this
-	// restore path is on disk.
-	writeJsonAtomic(rollbackPath, {
-		schemaVersion: 1,
-		records: [...file.records, record],
-	} satisfies RollbackFile);
+	// Durability before side effect. Re-read and merge under the lock so a
+	// concurrent disable can never be overwritten by a stale snapshot.
+	let alreadyDisabled = false;
+	await withRollbackLock(rollbackPath, () => {
+		const latest = readRollbackFile(home);
+		if (latest.records.some((entryRecord) => entryRecord.entryId === entry.id && !entryRecord.restoredAt)) {
+			alreadyDisabled = true;
+			return;
+		}
+		writeJsonAtomic(rollbackPath, {
+			schemaVersion: 1,
+			records: [...latest.records, record],
+		} satisfies RollbackFile);
+	});
+	if (alreadyDisabled) {
+		return { ok: false, ...base, reason: "refused: already-disabled" };
+	}
 
 	const executor = options.executor ?? createDefaultStartupExecutor();
 	try {
 		await executeActions(executor, plan.actions);
 	} catch (err) {
-		// Undo the bookkeeping so a failed disable is not reported as restorable.
-		writeJsonAtomic(rollbackPath, file);
+		// Undo only OUR bookkeeping; other sessions' concurrent rollback records
+		// must survive a failed disable untouched.
+		try {
+			await withRollbackLock(rollbackPath, () => {
+				const latest = readRollbackFile(home);
+				writeJsonAtomic(rollbackPath, {
+					schemaVersion: 1,
+					records: latest.records.filter(
+						(entryRecord) => entryRecord.rollbackId !== record.rollbackId,
+					),
+				} satisfies RollbackFile);
+			});
+		} catch {
+			// A rollback cleanup failure must not hide the executor failure.
+		}
 		return { ok: false, ...base, reason: `executor-failed: ${errorMessage(err)}` };
 	}
 
@@ -1090,65 +1226,69 @@ export async function restoreStartupEntry(
 		};
 	}
 
-	const file = readRollbackFile(home);
-	const active = file.records.filter((record) => !record.restoredAt);
-	const targets =
-		idOrAll === "all"
-			? active
-			: active.filter(
-					(record) => record.rollbackId === idOrAll || record.entryId === idOrAll,
-				);
+	return await withRollbackLock(rollbackPath, async () => {
+		const file = readRollbackFile(home);
+		const active = file.records.filter((record) => !record.restoredAt);
+		const targets =
+			idOrAll === "all"
+				? active
+				: active.filter(
+						(record) => record.rollbackId === idOrAll || record.entryId === idOrAll,
+					);
 
-	if (targets.length === 0) {
-		return {
-			ok: false,
-			restored: 0,
-			reason: idOrAll === "all" ? "no-disabled-entries" : "entry-not-found",
-			records: [],
-			errors: [],
-		};
-	}
-
-	const executor = options.executor ?? createDefaultStartupExecutor();
-	const restoredAt = new Date(options.now?.() ?? Date.now()).toISOString();
-	const restored: RollbackRecord[] = [];
-	const errors: string[] = [];
-
-	for (const record of targets) {
-		const actions = buildRestorePlan(record, {
-			iduHome: home,
-			uid: options.uid,
-			xdgAutostartDir: options.xdgAutostartDir,
-		});
-		try {
-			await executeActions(executor, actions);
-			record.restoredAt = restoredAt;
-			restored.push(record);
-			if (options.recordLedger !== false) {
-				safeRecordDecision({
-					decision: "restored_startup_entry",
-					targetId: record.entryId,
-					rationale: `Restored ${record.source} startup entry from rollback.json.`,
-				});
-			}
-		} catch (err) {
-			errors.push(`${record.entryId}: ${errorMessage(err)}`);
+		if (targets.length === 0) {
+			return {
+				ok: false,
+				restored: 0,
+				reason: idOrAll === "all" ? "no-disabled-entries" : "entry-not-found",
+				records: [],
+				errors: [],
+			};
 		}
-	}
 
-	if (restored.length > 0) {
-		writeJsonAtomic(rollbackPath, {
-			schemaVersion: 1,
-			records: file.records,
-		} satisfies RollbackFile);
-	}
+		const executor = options.executor ?? createDefaultStartupExecutor();
+		const restoredAt = new Date(options.now?.() ?? Date.now()).toISOString();
+		const restored: RollbackRecord[] = [];
+		const errors: string[] = [];
 
-	return {
-		ok: errors.length === 0 && restored.length > 0,
-		restored: restored.length,
-		records: restored,
-		errors,
-	};
+		for (const record of targets) {
+			try {
+				const actions = buildRestorePlan(record, {
+					iduHome: home,
+					uid: options.uid,
+					xdgAutostartDir: options.xdgAutostartDir,
+				});
+				await executeActions(executor, actions);
+				record.restoredAt = restoredAt;
+				restored.push(record);
+				if (options.recordLedger !== false) {
+					safeRecordDecision({
+						decision: "restored_startup_entry",
+						targetId: record.entryId,
+						rationale: `Restored ${record.source} startup entry from rollback.json.`,
+					});
+				}
+			} catch (err) {
+				errors.push(`${record.entryId}: ${errorMessage(err)}`);
+			}
+		}
+
+		if (restored.length > 0) {
+			// `file.records` is the freshly read, lock-protected snapshot. Records
+			// added by concurrent disables are merged by identity, not replaced.
+			writeJsonAtomic(rollbackPath, {
+				schemaVersion: 1,
+				records: file.records,
+			} satisfies RollbackFile);
+		}
+
+		return {
+			ok: errors.length === 0 && restored.length > 0,
+			restored: restored.length,
+			records: restored,
+			errors,
+		};
+	});
 }
 
 // --- Read-only OS collectors ------------------------------------------------

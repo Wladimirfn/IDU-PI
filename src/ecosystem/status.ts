@@ -2,7 +2,7 @@ import { userInfo } from "node:os";
 
 import { createNativeOsAdapter } from "./adapters/index.js";
 import { isProtectedProcess } from "./denylist.js";
-import { evaluateLeaseLiveness, normalizeExePath } from "./identity.js";
+import { evaluateLeaseLiveness, normalizeExePath, sameProcess } from "./identity.js";
 import { getHardwareProfile, getLiveSnapshot } from "./probe.js";
 import {
 	createPiLensInstanceProvider,
@@ -303,6 +303,49 @@ export function evaluateEcosystemClaim(
 	};
 }
 
+/**
+ * Liveness results that prove the claim belongs to a different, already-dead
+ * incarnation of the PID. Such a claim is never evidence about the live
+ * process currently holding that PID: attaching it would turn an innocent
+ * process into a default-scope reap target.
+ */
+const PID_REUSE_LIVENESS: ReadonlySet<LeaseLivenessStatus> = new Set([
+	"pid-reused",
+	"previous-boot",
+	"exe-mismatch",
+]);
+
+function liveIdentityOf(proc: LiveProcessInfo): ProcessIdentity {
+	return {
+		bootId: proc.bootId,
+		pid: proc.pid,
+		startTime: proc.startTime,
+		exePath: proc.exePath,
+	};
+}
+
+/**
+ * A residual claim may describe the live process at its PID only when the full
+ * captured identity matches it. A claim without a complete identity cannot be
+ * compared, so it keeps the historical benefit of the doubt.
+ */
+function residualClaimBelongsToProcess(
+	claim: EcosystemClaimRecord,
+	proc: LiveProcessInfo,
+	context: ClassificationContext,
+): boolean {
+	const identity = claim.identity;
+	if (!identity || !identity.startTime || !identity.exePath) return true;
+	// The identity inspection is authoritative when it produced a result; the
+	// live listing is the fallback for platforms that cannot inspect a PID.
+	const observed = context.observedIdentities?.get(proc.pid) ?? null;
+	return sameProcess(
+		identity,
+		observed ?? liveIdentityOf(proc),
+		context.platform,
+	);
+}
+
 function claimEvaluationsForProcess(
 	proc: LiveProcessInfo,
 	context: ClassificationContext,
@@ -311,7 +354,15 @@ function claimEvaluationsForProcess(
 	for (const claim of context.claims ?? []) {
 		if (claim.identity?.pid !== proc.pid) continue;
 		const evaluation = evaluateEcosystemClaim(claim, context);
-		if (evaluation) evaluations.push(evaluation);
+		if (!evaluation) continue;
+		if (evaluation.isResidual) {
+			// Never bind a dead incarnation's claim to the process that recycled
+			// its PID. The claim stays visible through `snapshot.residualClaims`
+			// and the live process falls through to normal classification.
+			if (PID_REUSE_LIVENESS.has(evaluation.liveness)) continue;
+			if (!residualClaimBelongsToProcess(claim, proc, context)) continue;
+		}
+		evaluations.push(evaluation);
 	}
 	return evaluations;
 }
