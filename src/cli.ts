@@ -259,6 +259,12 @@ async function main(): Promise<void> {
 			break;
 		}
 
+		case "machine": {
+			const { runMachineCli } = await import("./ecosystem/cli.js");
+			await runMachineCli(args.slice(1));
+			break;
+		}
+
 		case "security-scan": {
 			const { runSecurityScan, formatSecurityScanPrompt } = await import("./security-scan.js");
 			const cwdIdx = args.indexOf("--cwd");
@@ -1105,6 +1111,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi tui [--fleet <f>] [--plain] [--json] Interactive TUI & profile/model editor (`idupi`)");
 	out("  idu-pi fleet <list|create|use|bind|set-agent|test-model|migrate> Manage named fleets & test terminals");
 	out("  idu-pi optimize [--fleet <f>] [--run-bench] [--apply] Discover, bench & apply updates");
+	out("  idu-pi machine probe [--json] [--fresh]    Detect CPU, RAM, GPU, volumes & dynamic roles");
 	out("  idu-pi security-scan [--diff|--full] [--base <ref>] [--format prompt|json] Deterministic secret/SAST pre-scan");
 	out("  idu-pi quota [--fresh]                     Each CLI's own account quota (cached 10m; --fresh spends a live call)");
 	out("  idu-pi preflight <request> [--cwd <dir>]   Run preflight safety check");
