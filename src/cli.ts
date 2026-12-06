@@ -1117,6 +1117,9 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi machine heartbeat --session <id>    Refresh a session heartbeat");
 	out("  idu-pi machine release --session <id> [--claim-id <id> | --all]");
 	out("  idu-pi machine disk <scan|refresh|status>  Metadata-only disk index scanner & section refresh");
+	out("  idu-pi machine startup audit [--json]      Read-only third-party background startup audit");
+	out("  idu-pi machine startup disable <id> [--dry-run|--apply] Reversible user-scope disable (dry-run by default)");
+	out("  idu-pi machine startup restore <id|all>    Restore disabled startup entries from rollback.json");
 	out("  idu-pi security-scan [--diff|--full] [--base <ref>] [--format prompt|json] Deterministic secret/SAST pre-scan");
 	out("  idu-pi quota [--fresh]                     Each CLI's own account quota (cached 10m; --fresh spends a live call)");
 	out("  idu-pi preflight <request> [--cwd <dir>]   Run preflight safety check");
