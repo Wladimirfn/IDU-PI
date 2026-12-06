@@ -541,6 +541,140 @@ test("startup-folder disable moves the shortcut and restore returns identical by
 	assert.equal(readFileSync(shortcutPath, "utf8"), bytes);
 });
 
+test("concurrent disables preserve both rollback records under one lock", async () => {
+	const home = makeHome();
+	const first = hkcuBloatEntry();
+	const second = mkEntry({
+		id: "se_hkcu_bloat_2",
+		source: "win-run-hkcu",
+		scope: "user",
+		name: "BloatApp2",
+		command: '"C:\\Users\\x\\AppData\\Local\\Bloat\\bloat2.exe" --background',
+		exePath: "C:\\Users\\x\\AppData\\Local\\Bloat\\bloat2.exe",
+		rawRef: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\BloatApp2",
+	});
+
+	const [firstResult, secondResult] = await Promise.all([
+		disableStartupEntry(first, {
+			iduHome: home,
+			executor: makeFakeExecutor().executor,
+			recordLedger: false,
+		}),
+		disableStartupEntry(second, {
+			iduHome: home,
+			executor: makeFakeExecutor().executor,
+			recordLedger: false,
+		}),
+	]);
+
+	assert.equal(firstResult.ok, true);
+	assert.equal(secondResult.ok, true);
+	const file = JSON.parse(readFileSync(getRollbackPath(home), "utf8")) as {
+		records: Array<{ entryId: string }>;
+	};
+	assert.equal(file.records.length, 2);
+	const entryIds = new Set(file.records.map((record) => record.entryId));
+	assert.ok(entryIds.has(first.id));
+	assert.ok(entryIds.has(second.id));
+	assert.equal(
+		existsSync(`${getRollbackPath(home)}.lock`),
+		false,
+		"the rollback lock must be released",
+	);
+});
+
+test("a failing concurrent disable never erases another session's rollback record", async () => {
+	const home = makeHome();
+	const keeper = hkcuBloatEntry();
+	const failing = mkEntry({
+		id: "se_hkcu_bloat_failing",
+		source: "win-run-hkcu",
+		scope: "user",
+		name: "FailApp",
+		command: '"C:\\Users\\x\\AppData\\Local\\Bloat\\fail.exe"',
+		exePath: "C:\\Users\\x\\AppData\\Local\\Bloat\\fail.exe",
+		rawRef: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\FailApp",
+	});
+	const failingExecutor = makeFakeExecutor(async () => {
+		throw new Error("executor exploded");
+	}).executor;
+
+	const [keptResult, failedResult] = await Promise.all([
+		disableStartupEntry(keeper, {
+			iduHome: home,
+			executor: makeFakeExecutor().executor,
+			recordLedger: false,
+		}),
+		disableStartupEntry(failing, {
+			iduHome: home,
+			executor: failingExecutor,
+			recordLedger: false,
+		}),
+	]);
+
+	assert.equal(keptResult.ok, true);
+	assert.equal(failedResult.ok, false);
+	assert.match(failedResult.reason ?? "", /executor-failed/);
+
+	const file = JSON.parse(readFileSync(getRollbackPath(home), "utf8")) as {
+		records: Array<{ entryId: string }>;
+	};
+	assert.equal(file.records.length, 1);
+	assert.equal(file.records[0]?.entryId, keeper.id);
+	assert.ok(!file.records.some((record) => record.entryId === failing.id));
+});
+
+test("scheduled-task wildcards are refused before PowerShell can expand them", async () => {
+	const home = makeHome();
+	const cases = ["Bloat*", "Bloat?", "\\Custom\\Bloat*Updater"];
+
+	for (const [index, rawRef] of cases.entries()) {
+		const entry = mkEntry({
+			id: `se_task_wildcard_${index}`,
+			source: "win-scheduled-task",
+			scope: "user",
+			name: "BloatTask",
+			rawRef,
+		});
+		const { executor, calls } = makeFakeExecutor();
+		const result = await disableStartupEntry(entry, {
+			iduHome: home,
+			executor,
+			recordLedger: false,
+		});
+		assert.equal(result.ok, false);
+		assert.match(result.reason ?? "", /wildcard/i);
+		assert.equal(calls.length, 0);
+		assert.equal(existsSync(getRollbackPath(home)), false);
+	}
+
+	const rollback = {
+		schemaVersion: 1,
+		records: [
+			{
+				rollbackId: "rollback-wildcard",
+				entryId: "se_task_wildcard",
+				source: "win-scheduled-task",
+				scope: "user",
+				platform: "win32",
+				recordedAt: new Date().toISOString(),
+				priorState: { taskName: "Bloat*", command: "C:\\Bloat\\updater.exe" },
+			},
+		],
+	};
+	writeFileSync(getRollbackPath(home), JSON.stringify(rollback, null, 2), "utf8");
+	const { executor, calls } = makeFakeExecutor();
+	const restored = await restoreStartupEntry("all", {
+		iduHome: home,
+		executor,
+		recordLedger: false,
+	});
+	assert.equal(restored.ok, false);
+	assert.equal(restored.restored, 0);
+	assert.ok(restored.errors.some((error) => /wildcard/i.test(error)));
+	assert.equal(calls.length, 0);
+});
+
 // --- Dry run ----------------------------------------------------------------
 
 test("disable in dry-run mode plans the action without writing or executing", async () => {

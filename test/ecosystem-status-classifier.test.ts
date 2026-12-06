@@ -235,28 +235,69 @@ test("classifyProcess: alive-stale-heartbeat stays owned-live and is not residua
 	assert.equal(result.isResidual, false);
 });
 
-test("classifyProcess: owned-residual when the claimed identity is confirmed dead", () => {
-	const claimed = baseIdentity(500, {
-		startTime: "2026-12-06T09:05:00.000Z",
-		exePath: "C:\\Tools\\stale.exe",
-	});
-	const live = baseProcess({
-		pid: 500,
-		startTime: "2026-12-06T11:00:00.000Z",
-		exePath: "C:\\Tools\\stale.exe",
-		name: "stale.exe",
-	});
-	const result = classifyProcess(
-		live,
-		baseContext({
-			sessions: new Map([["session-1", baseSession("2026-12-06T11:59:00.000Z")]]),
-			claims: [baseClaim(claimed)],
-			observedIdentities: new Map([[500, baseIdentity(500, { startTime: live.startTime })]]),
-		}),
-	);
-	assert.equal(result.category, "owned-residual");
-	assert.equal(result.isResidual, true);
-	assert.equal(result.liveness, "pid-reused");
+test("classifyProcess: a recycled PID never marks the live process owned-residual", () => {
+	const scenarios = [
+		{
+			label: "pid-reused",
+			claimed: baseIdentity(500, {
+				startTime: "2026-12-06T09:05:00.000Z",
+				exePath: "C:\\Tools\\old.exe",
+			}),
+			observed: baseIdentity(500, {
+				startTime: "2026-12-06T11:00:00.000Z",
+				exePath: "C:\\Tools\\old.exe",
+			}),
+		},
+		{
+			label: "exe-mismatch",
+			claimed: baseIdentity(500, {
+				startTime: "2026-12-06T09:05:00.000Z",
+				exePath: "C:\\Tools\\old.exe",
+			}),
+			observed: baseIdentity(500, {
+				startTime: "2026-12-06T09:05:00.000Z",
+				exePath: "C:\\Tools\\replacement.exe",
+			}),
+		},
+		{
+			label: "previous-boot",
+			claimed: baseIdentity(500, {
+				bootId: "boot-previous",
+				startTime: "2026-12-06T09:05:00.000Z",
+				exePath: "C:\\Tools\\old.exe",
+			}),
+			observed: baseIdentity(500, {
+				startTime: "2026-12-06T09:05:00.000Z",
+				exePath: "C:\\Tools\\old.exe",
+			}),
+		},
+	];
+
+	for (const scenario of scenarios) {
+		const live = baseProcess({
+			pid: 500,
+			startTime: scenario.observed.startTime,
+			exePath: scenario.observed.exePath,
+			name: "replacement.exe",
+			commandLine: "replacement.exe",
+			hasWindow: false,
+		});
+		const result = classifyProcess(
+			live,
+			baseContext({
+				sessions: new Map([["session-1", baseSession("2026-12-06T11:59:00.000Z")]]),
+				claims: [baseClaim(scenario.claimed)],
+				observedIdentities: new Map([[500, scenario.observed]]),
+			}),
+		);
+		assert.notEqual(
+			result.category,
+			"owned-residual",
+			`${scenario.label}: an innocent live process must never become a residual reap target`,
+		);
+		assert.equal(result.isResidual, false, `${scenario.label}: residual flag must stay false`);
+		assert.equal(result.category, "third-party");
+	}
 });
 
 // --- Tier 4: ecosystem-service ----------------------------------------------
@@ -350,6 +391,111 @@ test("classifyProcess: harness executable and its descendants are unclaimed agen
 	);
 	assert.equal(inherited.category, "unclaimed-agent");
 	assert.equal(inherited.harness, "opencode");
+});
+
+test("classifyProcess: command-line words never turn an editor or shell into an agent", () => {
+	const editor = baseProcess({
+		pid: 900,
+		name: "Code.exe",
+		exePath: "C:\\Users\\tester\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe",
+		commandLine:
+			'"C:\\Users\\tester\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe" C:\\Users\\dev\\IDU-PI --project pi',
+		hasWindow: false,
+	});
+	const editorResult = classifyProcess(editor, baseContext());
+	assert.notEqual(editorResult.category, "unclaimed-agent");
+	assert.equal(editorResult.category, "third-party");
+
+	const child = baseProcess({
+		pid: 901,
+		ppid: 900,
+		name: "node.exe",
+		exePath: "C:\\Program Files\\nodejs\\node.exe",
+		commandLine: "node server.js",
+		hasWindow: false,
+	});
+	const childResult = classifyProcess(
+		child,
+		baseContext({
+			processTable: new Map([
+				[900, editor],
+				[901, child],
+			]),
+		}),
+	);
+	assert.notEqual(
+		childResult.category,
+		"unclaimed-agent",
+		"a child must not inherit a harness its parent is not",
+	);
+	assert.equal(childResult.category, "third-party");
+
+	const shell = baseProcess({
+		pid: 902,
+		name: "cmd.exe",
+		exePath: "C:\\Windows\\System32\\cmd.exe",
+		commandLine: "cmd.exe /c echo C:\\Users\\dev\\IDU-PI --project pi",
+		hasWindow: false,
+	});
+	assert.notEqual(classifyProcess(shell, baseContext()).category, "unclaimed-agent");
+
+	const scriptWithPiFolder = baseProcess({
+		pid: 903,
+		name: "node.exe",
+		exePath: "C:\\Program Files\\nodejs\\node.exe",
+		commandLine: "node C:\\Users\\dev\\IDU-PI\\server.js",
+		hasWindow: false,
+	});
+	assert.notEqual(
+		classifyProcess(scriptWithPiFolder, baseContext()).category,
+		"unclaimed-agent",
+	);
+});
+
+test("classifyProcess: real harness wrappers still classify as unclaimed agents", () => {
+	const nodeHarness = baseProcess({
+		pid: 910,
+		name: "node.exe",
+		exePath: "C:\\Program Files\\nodejs\\node.exe",
+		commandLine:
+			'"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\tester\\AppData\\Local\\Programs\\opencode\\bin\\opencode.js" run',
+		hasWindow: false,
+	});
+	const nodeResult = classifyProcess(nodeHarness, baseContext());
+	assert.equal(nodeResult.category, "unclaimed-agent");
+	assert.equal(nodeResult.harness, "opencode");
+
+	const directClaude = baseProcess({
+		pid: 911,
+		name: "claude.exe",
+		exePath: "C:\\Users\\tester\\AppData\\Local\\Programs\\claude\\claude.exe",
+		commandLine: "claude.exe --print",
+		hasWindow: false,
+	});
+	assert.equal(classifyProcess(directClaude, baseContext()).category, "unclaimed-agent");
+
+	const claudeModule = baseProcess({
+		pid: 912,
+		name: "node.exe",
+		exePath: "C:\\Program Files\\nodejs\\node.exe",
+		commandLine:
+			'node "C:\\Users\\tester\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js"',
+		hasWindow: false,
+	});
+	const claudeResult = classifyProcess(claudeModule, baseContext());
+	assert.equal(claudeResult.category, "unclaimed-agent");
+	assert.equal(claudeResult.harness, "claude");
+
+	const cmdWrapper = baseProcess({
+		pid: 913,
+		name: "cmd.exe",
+		exePath: "C:\\Windows\\System32\\cmd.exe",
+		commandLine: 'cmd.exe /c codex exec --json "task"',
+		hasWindow: false,
+	});
+	const cmdResult = classifyProcess(cmdWrapper, baseContext());
+	assert.equal(cmdResult.category, "unclaimed-agent");
+	assert.equal(cmdResult.harness, "codex");
 });
 
 // --- Tier 6: user-active-heavy ----------------------------------------------
@@ -819,15 +965,22 @@ test("buildMachineStatusSnapshot merges a fake adapter, registry, and external p
 
 		assert.equal(snapshot.counts.protected, 1);
 		assert.equal(snapshot.counts["owned-live"], 1);
-		assert.equal(snapshot.counts["owned-residual"], 1);
+		assert.equal(snapshot.counts["owned-residual"], 0);
 		assert.equal(snapshot.counts["ecosystem-service"], 2);
 		assert.equal(snapshot.counts["unclaimed-agent"], 1);
 		assert.equal(snapshot.counts["user-active-heavy"], 1);
 		assert.equal(snapshot.counts["suspicious-anomaly"], 1);
-		assert.equal(snapshot.counts["third-party"], 1);
+		assert.equal(snapshot.counts["third-party"], 2);
 
-		assert.equal(snapshot.residuals.length, 1);
-		assert.equal(snapshot.residuals[0]?.pid, 500);
+		assert.equal(snapshot.residuals.length, 0);
+		assert.equal(
+			snapshot.processes.find((proc) => proc.pid === 500)?.category,
+			"third-party",
+			"the process that recycled a dead claim's PID must fall through to normal classification",
+		);
+		assert.equal(snapshot.residualClaims.length, 1);
+		assert.equal(snapshot.residualClaims[0]?.pid, 500);
+		assert.equal(snapshot.residualClaims[0]?.liveness, "pid-reused");
 		assert.equal(snapshot.flags.userActiveHeavy[0]?.pid, 600);
 		assert.equal(snapshot.flags.suspiciousAnomalies[0]?.pid, 750);
 		assert.equal(snapshot.externalClaims.length, 1);
@@ -842,6 +995,65 @@ test("buildMachineStatusSnapshot merges a fake adapter, registry, and external p
 		// Paths must resolve from the injected iduHome, never an import-time constant.
 		assert.equal(existsSync(join(iduHome, "ecosystem", "hardware_profile.json")), true);
 		assert.equal(existsSync(join(iduHome, "ecosystem", "sessions.jsonl")), true);
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});
+
+test("buildMachineStatusSnapshot keeps a recycled-PID claim residual without binding it to the live process", async () => {
+	const iduHome = mkdtempSync(join(tmpdir(), "idu-pi-residual-claim-"));
+	try {
+		const claimed = baseIdentity(500, {
+			startTime: "2026-12-06T09:05:00.000Z",
+			exePath: "C:\\Tools\\dead-incarnation.exe",
+		});
+		const observed = baseIdentity(500, {
+			startTime: "2026-12-06T11:00:00.000Z",
+			exePath: "C:\\Tools\\dead-incarnation.exe",
+		});
+		registerSession(
+			{ sessionId: "session-1", harness: "test", projectPath: "C:\\work\\demo" },
+			{ iduHome, now: () => NOW_MS },
+		);
+		const claim = addClaim(
+			{
+				sessionId: "session-1",
+				kind: "process",
+				purpose: "dead incarnation",
+				identity: claimed,
+			},
+			{ iduHome, now: () => NOW_MS },
+		);
+
+		const live = baseProcess({
+			pid: 500,
+			startTime: observed.startTime,
+			exePath: observed.exePath,
+			name: "dead-incarnation.exe",
+			commandLine: "dead-incarnation.exe",
+			hasWindow: false,
+		});
+		const snapshot = await buildMachineStatusSnapshot({
+			iduHome,
+			now: () => NOW_MS,
+			currentUser: "tester",
+			adapter: fakeAdapter({
+				processes: [live],
+				ports: [],
+				identities: new Map([[500, observed]]),
+			}),
+			providers: [],
+		});
+
+		const classified = snapshot.processes.find((proc) => proc.pid === 500);
+		assert.ok(classified);
+		assert.notEqual(classified.category, "owned-residual");
+		assert.equal(classified.isResidual, false);
+		assert.equal(snapshot.counts["owned-residual"], 0);
+		assert.equal(snapshot.residuals.length, 0);
+		assert.equal(snapshot.residualClaims.length, 1);
+		assert.equal(snapshot.residualClaims[0]?.claimId, claim.claimId);
+		assert.equal(snapshot.residualClaims[0]?.liveness, "pid-reused");
 	} finally {
 		rmSync(iduHome, { recursive: true, force: true });
 	}

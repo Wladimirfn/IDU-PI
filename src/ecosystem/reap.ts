@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { dirname, join, resolve } from "node:path";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
 
 import { getIduHome } from "../config-defaults.js";
 import { recordDecision, type DecisionRecord } from "../decision-ledger.js";
@@ -354,24 +355,48 @@ function computePlanToken(input: {
 					startTime: target.identity.startTime,
 					exePath: target.identity.exePath,
 				},
+				// The stop hint is executed and the opt-in flag decides whether a
+				// kill requires an explicit include. Mutating either in the saved
+				// plan must invalidate its token.
+				stopHint: target.stopHint ?? null,
+				optInRequired: target.optInRequired === true,
 			})),
 	});
 	return createHash("sha256").update(canonical).digest("hex");
 }
 
-function stopHintsByPid(iduHome: string): Map<number, string> {
-	const hints = new Map<number, string>();
+interface StopHintBinding {
+	identity: ProcessIdentity;
+	stopHint: string;
+}
+
+/**
+ * Stop hints stay attached to the exact process identity that registered
+ * them. A bare PID is not enough: once the PID is recycled, the hint belongs
+ * to a process that is already gone.
+ */
+function stopHintsByIdentity(iduHome: string): StopHintBinding[] {
+	const hints: StopHintBinding[] = [];
 	try {
 		const state = loadRegistryState({ iduHome });
 		for (const claim of state.claims.values()) {
-			const pid = claim.identity?.pid;
-			if (claim.releasedAt || !pid || !claim.stopHint) continue;
-			hints.set(pid, claim.stopHint);
+			const identity = claim.identity;
+			if (claim.releasedAt || !identity || !claim.stopHint) continue;
+			if (!identity.startTime || !identity.exePath) continue;
+			hints.push({ identity, stopHint: claim.stopHint });
 		}
 	} catch {
 		/* a broken registry degrades to "no stop hints", never to a failed plan */
 	}
 	return hints;
+}
+
+function findStopHint(
+	hints: readonly StopHintBinding[],
+	identity: ProcessIdentity,
+	platform: SupportedPlatform,
+): string | undefined {
+	return hints.find((hint) => sameProcess(hint.identity, identity, platform))?.stopHint;
 }
 
 function summarizeNeverTargeted(snapshot: MachineStatusSnapshot): ReapNeverTargeted[] {
@@ -421,7 +446,7 @@ export async function planReap(options: PlanReapOptions = {}): Promise<ReapPlan>
 
 	const platform = snapshot.platform;
 	const callerTree = collectProcessTreePids(snapshot.processes, callerPid);
-	const hints = stopHintsByPid(iduHome);
+	const hints = stopHintsByIdentity(iduHome);
 	const wantedCategory = SCOPE_CATEGORY[scope];
 	const warnings = [...snapshot.warnings];
 	const targets: ReapTarget[] = [];
@@ -450,7 +475,7 @@ export async function planReap(options: PlanReapOptions = {}): Promise<ReapPlan>
 			category: proc.category,
 			rssBytes: proc.rssBytes,
 			reason: proc.reason,
-			stopHint: hints.get(proc.pid),
+			stopHint: findStopHint(hints, identity, platform),
 			optInRequired: scope !== "residual",
 		});
 	}
@@ -481,6 +506,12 @@ export async function planReap(options: PlanReapOptions = {}): Promise<ReapPlan>
 	return plan;
 }
 
+/**
+ * Parses a stop hint into a safe, shell-free command. Only a bare canonical
+ * `gradle --stop` / `gradlew --stop` is accepted: any path separator, drive
+ * letter, relative prefix, or `.bat`/`.cmd` suffix could name an arbitrary
+ * executable and is rejected outright.
+ */
 export function parseSafeStopHint(hint: string): { command: string; args: string[] } | null {
 	const trimmed = (hint ?? "").trim();
 	if (!trimmed) return null;
@@ -489,11 +520,22 @@ export function parseSafeStopHint(hint: string): { command: string; args: string
 	const tokens = trimmed.split(/\s+/);
 	if (tokens.length !== 2 || tokens[1] !== "--stop") return null;
 	const command = tokens[0].replace(/^"+|"+$/g, "");
-	if (!command) return null;
-	const base = command.split(/[\\/]/).pop()?.toLowerCase() ?? "";
-	if (!/^gradlew(?:\.bat|\.cmd)?$/.test(base)) return null;
+	if (!/^gradlew?$/i.test(command)) return null;
 	return { command, args: ["--stop"] };
 }
+
+export interface ReapCommandExecution {
+	cwd?: string;
+	stdio: "ignore";
+	timeout: number;
+	shell: false;
+}
+
+export type ReapCommandRunner = (
+	command: string,
+	args: string[],
+	options: ReapCommandExecution,
+) => unknown;
 
 /**
  * Real kill ladder. Every rung is best-effort: a failed graceful request still
@@ -501,25 +543,30 @@ export function parseSafeStopHint(hint: string): { command: string; args: string
  * the caller instead of being hidden.
  */
 export function createDefaultReapTerminator(
-	options: { platform?: SupportedPlatform; timeoutMs?: number } = {},
+	options: {
+		platform?: SupportedPlatform;
+		timeoutMs?: number;
+		/** Test seam; production always uses execFileSync with shell disabled. */
+		execFileImpl?: ReapCommandRunner;
+	} = {},
 ): ReapTerminator {
 	const platform = options.platform ?? (process.platform as SupportedPlatform);
 	const timeoutMs = options.timeoutMs ?? 30_000;
+	const execFile: ReapCommandRunner =
+		options.execFileImpl ??
+		((command, args, execOptions) => execFileSync(command, args, execOptions));
 
 	return {
 		async runStopHint(hint: string) {
 			const parsed = parseSafeStopHint(hint);
 			if (!parsed) return false;
-			const hasPath = /[\\/]/.test(parsed.command);
-			const cwd = hasPath ? dirname(resolve(parsed.command)) : process.cwd();
 			try {
-				execFileSync(parsed.command, parsed.args, {
-					cwd,
+				// Never reach the command through a shell: the parsed command is
+				// a bare executable name and the only argument is --stop.
+				execFile(parsed.command, parsed.args, {
 					stdio: "ignore",
 					timeout: timeoutMs,
-					// Windows resolves .bat/.cmd wrappers through the shell; the
-					// command and its only allowed argument were already validated.
-					shell: platform === "win32",
+					shell: false,
 				});
 				return true;
 			} catch {
@@ -868,6 +915,15 @@ export async function applyReap(options: ApplyReapOptions): Promise<ReapApplyRep
 		planToken,
 		`scope ${plan.scope}; session ${plan.sessionFingerprint}`,
 	);
+
+	// A plan is single-use. Removing it after a successful apply makes replay
+	// impossible instead of merely harmless. Best effort: a read-only home must
+	// not turn a completed reap into a failure.
+	try {
+		rmSync(getReapPlanPath(planToken, iduHome), { force: true });
+	} catch {
+		/* the token is already invalidated by the applied audit trail */
+	}
 
 	return {
 		ok: true,

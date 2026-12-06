@@ -64,6 +64,13 @@ function machineSessionId(): string {
 }
 
 /**
+ * Session IDs this MCP process may act on. The server's own machine session is
+ * implicit; any session it explicitly registers is added for the lifetime of
+ * the process. A release for any other ID is a spoofing attempt.
+ */
+const ownedSessions = new Set<string>([machineSessionId()]);
+
+/**
  * Machine handshake is a piggyback, never a precondition: the cached probe is
  * cheap, and any failure leaves the original response untouched.
  */
@@ -474,31 +481,36 @@ export async function handleMachineClaim(args: HandlerArgs): Promise<unknown> {
 	const action = String(args.action ?? "");
 	const iduHome = getIduHome();
 	const registryOptions = { iduHome };
-	const sessionId = args.session_id ? String(args.session_id) : undefined;
+	const requestedSessionId = args.session_id ? String(args.session_id) : undefined;
 
 	try {
 		if (action === "register" || action === "heartbeat") {
-			if (!sessionId) {
+			if (!requestedSessionId) {
 				return toolError(`idu_machine_claim action '${action}' requires session_id.`);
 			}
-			const existing = action === "heartbeat" ? heartbeatSession(sessionId, registryOptions) : null;
+			const existing =
+				action === "heartbeat"
+					? heartbeatSession(requestedSessionId, registryOptions)
+					: null;
 			const session =
 				existing ??
 				registerSession(
 					{
-						sessionId,
+						sessionId: requestedSessionId,
 						harness: process.env.IDU_HARNESS ?? "mcp",
 						projectPath: process.cwd(),
 					},
 					registryOptions,
 				);
+			ownedSessions.add(requestedSessionId);
 			return toolText({ ok: true, action, session });
 		}
 
 		if (action === "claim") {
-			if (!sessionId) {
+			if (!requestedSessionId) {
 				return toolError("idu_machine_claim action 'claim' requires session_id.");
 			}
+			const sessionId = requestedSessionId;
 			const kind = String(args.kind ?? "");
 			if (kind !== "process" && kind !== "port" && kind !== "artifact") {
 				return toolError(
@@ -539,6 +551,7 @@ export async function handleMachineClaim(args: HandlerArgs): Promise<unknown> {
 					{ sessionId, harness: process.env.IDU_HARNESS ?? "mcp", projectPath: process.cwd() },
 					registryOptions,
 				);
+				ownedSessions.add(sessionId);
 			}
 
 			const claim = addClaim(
@@ -559,8 +572,12 @@ export async function handleMachineClaim(args: HandlerArgs): Promise<unknown> {
 		}
 
 		if (action === "release") {
-			if (!sessionId) {
-				return toolError("idu_machine_claim action 'release' requires session_id.");
+			const sessionId = requestedSessionId ?? machineSessionId();
+			if (!requestedSessionId) ownedSessions.add(sessionId);
+			if (!ownedSessions.has(sessionId)) {
+				return toolError(
+					`idu_machine_claim action 'release' refused for session '${sessionId}': not_owner (this MCP server never registered it).`,
+				);
 			}
 			const claimId = args.claim_id ? String(args.claim_id) : undefined;
 			if (claimId) {
