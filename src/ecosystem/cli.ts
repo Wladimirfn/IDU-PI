@@ -10,6 +10,8 @@ import {
 	releaseClaim,
 } from "./registry.js";
 import { evaluateDiskAlert } from "./roles.js";
+import { getScanStates, openDiskIndex, resolveDiskIndexPath } from "./disk/index.js";
+import { getDefaultPrioritySections, refreshSection, scanSection } from "./disk/scan.js";
 import type { EcosystemClaimKind, ProcessIdentity } from "./types.js";
 
 const GiB = 1024 ** 3;
@@ -26,6 +28,12 @@ function formatBytes(bytes: number): string {
 	return `${bytes} B`;
 }
 
+function readPathFlag(args: string[]): string | undefined {
+	const index = args.indexOf("--path");
+	if (index === -1) return undefined;
+	return args[index + 1];
+}
+
 function printMachineUsage(): void {
 	console.log(
 		[
@@ -40,6 +48,9 @@ function printMachineUsage(): void {
 			"                         [--stop-hint <cmd>] [--json]",
 			"  idu-pi machine heartbeat --session <id> [--json]",
 			"  idu-pi machine release --session <id> [--claim-id <id> | --all] [--json]",
+			"  idu-pi machine disk scan [--path <dir>] [--json]     Index a directory section (metadata only)",
+			"  idu-pi machine disk refresh --path <dir> [--json]    Incrementally refresh an indexed section",
+			"  idu-pi machine disk status [--json]                  Show indexed sections and totals",
 			"  idu-pi machine help                       Show this help text",
 			"",
 			"claim/heartbeat/release also work from a delegated worker (IDU_WORKER=true).",
@@ -324,7 +335,82 @@ export async function runMachineCli(args: string[]): Promise<void> {
 		return;
 	}
 
+	if (sub === "disk") {
+		await runMachineDiskCli(args.slice(1), asJson);
+		return;
+	}
+
 	console.error(`Unknown machine subcommand: ${sub}`);
+	printMachineUsage();
+	process.exit(1);
+}
+
+async function runMachineDiskCli(args: string[], asJson: boolean): Promise<void> {
+	const action = args[0] ?? "status";
+	const targetPath = readPathFlag(args);
+
+	if (action === "scan") {
+		const rootPath = targetPath ?? process.cwd();
+		const result = await scanSection({ rootPath, lowPriority: true });
+		if (asJson) {
+			console.log(JSON.stringify(result, null, 2));
+			return;
+		}
+		console.log(
+			`Scanned ${result.sectionPath} — ${result.status} · ${result.dirsScanned} dirs · ${result.filesScanned} files · ${formatBytes(result.totalBytes)}`,
+		);
+		return;
+	}
+
+	if (action === "refresh") {
+		if (!targetPath) {
+			console.error("Usage: idu-pi machine disk refresh --path <dir> [--json]");
+			process.exit(1);
+		}
+		const result = await refreshSection({ sectionPath: targetPath });
+		if (asJson) {
+			console.log(JSON.stringify(result, null, 2));
+			return;
+		}
+		console.log(
+			`Refreshed ${result.sectionPath} — ${result.status} · ${result.dirsScanned} dirs · ${result.filesScanned} files · ${formatBytes(result.totalBytes)}`,
+		);
+		return;
+	}
+
+	if (action === "status") {
+		const handle = openDiskIndex({});
+		let states;
+		try {
+			states = getScanStates(handle.db);
+		} finally {
+			handle.close();
+		}
+
+		if (asJson) {
+			console.log(
+				JSON.stringify({ dbPath: resolveDiskIndexPath({}), sections: states }, null, 2),
+			);
+			return;
+		}
+
+		console.log(`Disk index: ${resolveDiskIndexPath({})}`);
+		if (states.length === 0) {
+			console.log(
+				`No sections indexed yet. Hot sections: ${getDefaultPrioritySections().join(", ") || "none detected"}`,
+			);
+			return;
+		}
+		for (const state of states) {
+			const scannedAt = state.scannedAt ?? "never";
+			console.log(
+				`  ${state.sectionPath} · ${state.status} · ${scannedAt} · ${state.dirsScanned} dirs · ${state.filesScanned} files · ${formatBytes(state.totalBytes)}`,
+			);
+		}
+		return;
+	}
+
+	console.error(`Unknown machine disk subcommand: ${action}`);
 	printMachineUsage();
 	process.exit(1);
 }
