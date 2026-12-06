@@ -192,6 +192,55 @@ export interface MachineAudit {
 	capturedAt: string;
 }
 
+/** One process captured by a live OS process listing. */
+export interface LiveProcessInfo {
+	pid: number;
+	ppid: number;
+	bootId: string;
+	startTime: string;
+	exePath: string;
+	name: string;
+	commandLine: string;
+	rssBytes: number;
+	cpuPct: number | null;
+	osUser: string | null;
+	hasWindow: boolean | null;
+}
+
+/** One listening TCP or UDP socket captured from the OS. */
+export interface ListeningPortInfo {
+	port: number;
+	pid: number;
+	protocol: "tcp" | "udp";
+	address: string;
+}
+
+/** Result of one pure per-OS process and listener parser. */
+export interface ParsedProcessSnapshot {
+	bootId: string;
+	processes: LiveProcessInfo[];
+	ports: ListeningPortInfo[];
+}
+
+/**
+ * One resource claim published by an external tool (for example pi-lens).
+ * External claims are evidence only: they never grant ownership inside
+ * idu-pi's own registry, but they let the classifier recognize services the
+ * user's other tooling already owns.
+ */
+export interface ExternalClaimEntry {
+	provider: string;
+	name: string;
+	kind: EcosystemClaimKind;
+	pid?: number;
+	port?: number;
+	identity?: ProcessIdentity;
+	harness?: string;
+	sessionId?: string;
+	purpose?: string;
+	claimedAt?: string;
+}
+
 export interface OsAdapter {
 	readonly platform: SupportedPlatform;
 	probeStatic(): Promise<{
@@ -204,4 +253,8 @@ export interface OsAdapter {
 	}>;
 	probeLive(): Promise<LiveSnapshot>;
 	inspectProcess(pid: number): Promise<ProcessIdentity | null>;
+	/** Full process table when the platform adapter can list it. */
+	listProcesses?(): Promise<LiveProcessInfo[]>;
+	/** Listening TCP/UDP sockets when the platform adapter can list them. */
+	listListeningPorts?(): Promise<ListeningPortInfo[]>;
 }

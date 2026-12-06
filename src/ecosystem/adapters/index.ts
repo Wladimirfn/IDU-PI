@@ -6,13 +6,19 @@ import { promisify } from "node:util";
 
 import {
 	parseDarwinProbe,
+	parseDarwinPsAndLsof,
 	parseLinuxProbe,
+	parseLinuxPsAndSs,
 	parseWindowsBatchedProbe,
+	parseWindowsProcessesAndPorts,
 	type LinuxDrmCardFixture,
 } from "../parsers.js";
 import type {
+	LiveProcessInfo,
 	LiveSnapshot,
+	ListeningPortInfo,
 	OsAdapter,
+	ParsedProcessSnapshot,
 	ProcessIdentity,
 	SupportedPlatform,
 	VolumeInfo,
@@ -104,7 +110,60 @@ const WINDOWS_LIVE_PROBE_SCRIPT = [
 	"} | ConvertTo-Json -Depth 4 -Compress",
 ].join(" ");
 
+// One batched listing: Win32_Process rows, Get-Process MainWindowHandle and CPU
+// seconds, optional UserName, and Get-NetTCPConnection listeners in one spawn.
+const WINDOWS_PROCESS_LISTING_SCRIPT = [
+	"$ErrorActionPreference='SilentlyContinue';",
+	"$os = Get-CimInstance Win32_OperatingSystem;",
+	"$procs = @(Get-Process);",
+	"$windows = @{};",
+	"$cpuSeconds = @{};",
+	"foreach ($p in $procs) {",
+	"  $id = [int]$p.Id;",
+	"  $windows[$id] = [long]$p.MainWindowHandle;",
+	"  if ($null -ne $p.CPU) { $cpuSeconds[$id] = [double]$p.CPU };",
+	"}",
+	"$users = @{};",
+	"try { foreach ($p in (Get-Process -IncludeUserName -ErrorAction Stop)) { $users[[int]$p.Id] = [string]$p.UserName } } catch {}",
+	"$items = @(Get-CimInstance Win32_Process | ForEach-Object {",
+	"  $id = [int]$_.ProcessId;",
+	"  [pscustomobject]@{",
+	"    pid = $id;",
+	"    ppid = [int]$_.ParentProcessId;",
+	"    created = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString('o') } else { $null };",
+	"    exePath = [string]$_.ExecutablePath;",
+	"    name = [string]$_.Name;",
+	"    commandLine = [string]$_.CommandLine;",
+	"    rssBytes = [double]$_.WorkingSetSize;",
+	"    cpuSeconds = if ($cpuSeconds.ContainsKey($id)) { $cpuSeconds[$id] } else { $null };",
+	"    osUser = if ($users.ContainsKey($id)) { $users[$id] } else { $null };",
+	"    hasWindow = if ($windows.ContainsKey($id)) { ($windows[$id] -ne 0) } else { $null };",
+	"  }",
+	"});",
+	"$listeners = @(Get-NetTCPConnection -State Listen | ForEach-Object { [pscustomobject]@{ port = [int]$_.LocalPort; pid = [int]$_.OwningProcess; protocol = 'tcp'; address = [string]$_.LocalAddress } });",
+	"[pscustomobject]@{ bootTime = if ($os.LastBootUpTime) { $os.LastBootUpTime.ToUniversalTime().ToString('o') } else { 'unknown' }; logicalProcessors = [int]$env:NUMBER_OF_PROCESSORS; processes = $items; listeners = $listeners } | ConvertTo-Json -Depth 5 -Compress",
+].join(" ");
+
 function createWindowsAdapter(): OsAdapter {
+	// listProcesses and listListeningPorts share one PowerShell spawn when the
+	// caller runs them concurrently, which is how the snapshot asks for them.
+	let listingPromise: Promise<ParsedProcessSnapshot> | null = null;
+	function readProcessListing(): Promise<ParsedProcessSnapshot> {
+		if (listingPromise) return listingPromise;
+		listingPromise = (async () => {
+			const out = await runExec(
+				"powershell.exe",
+				["-NoProfile", "-NonInteractive", "-Command", WINDOWS_PROCESS_LISTING_SCRIPT],
+				15_000,
+			);
+			if (!out) return { bootId: "unknown", processes: [], ports: [] };
+			return parseWindowsProcessesAndPorts(out);
+		})().finally(() => {
+			listingPromise = null;
+		});
+		return listingPromise;
+	}
+
 	async function runStaticBatched() {
 		const [psOut, nvOut] = await Promise.all([
 			runExec(
@@ -195,6 +254,12 @@ function createWindowsAdapter(): OsAdapter {
 				return null;
 			}
 		},
+		async listProcesses(): Promise<LiveProcessInfo[]> {
+			return (await readProcessListing()).processes;
+		},
+		async listListeningPorts(): Promise<ListeningPortInfo[]> {
+			return (await readProcessListing()).ports;
+		},
 	};
 }
 
@@ -273,6 +338,22 @@ function readLinuxDrmCards(): LinuxDrmCardFixture[] {
 }
 
 function createLinuxAdapter(): OsAdapter {
+	let listingPromise: Promise<ParsedProcessSnapshot> | null = null;
+	function readProcessListing(): Promise<ParsedProcessSnapshot> {
+		if (listingPromise) return listingPromise;
+		listingPromise = (async () => {
+			const bootId = (readTextSafe("/proc/sys/kernel/random/boot_id") ?? "unknown").trim();
+			const [psOut, ssOut] = await Promise.all([
+				runExec("ps", ["-eo", "pid=,ppid=,lstart=,rss=,pcpu=,user=,comm=,args="], 8_000),
+				runExec("ss", ["-ltnpH"], 8_000),
+			]);
+			return parseLinuxPsAndSs(psOut ?? "", ssOut ?? "", bootId);
+		})().finally(() => {
+			listingPromise = null;
+		});
+		return listingPromise;
+	}
+
 	async function collect() {
 		const bootId = (readTextSafe("/proc/sys/kernel/random/boot_id") ?? "unknown").trim();
 		const meminfo = readTextSafe("/proc/meminfo") ?? "";
@@ -341,10 +422,32 @@ function createLinuxAdapter(): OsAdapter {
 			const bootId = (readTextSafe("/proc/sys/kernel/random/boot_id") ?? "unknown").trim();
 			return { bootId, pid, startTime: startTicks, exePath };
 		},
+		async listProcesses(): Promise<LiveProcessInfo[]> {
+			return (await readProcessListing()).processes;
+		},
+		async listListeningPorts(): Promise<ListeningPortInfo[]> {
+			return (await readProcessListing()).ports;
+		},
 	};
 }
 
 function createDarwinAdapter(): OsAdapter {
+	let listingPromise: Promise<ParsedProcessSnapshot> | null = null;
+	function readProcessListing(): Promise<ParsedProcessSnapshot> {
+		if (listingPromise) return listingPromise;
+		listingPromise = (async () => {
+			const [psOut, lsofOut, bootOut] = await Promise.all([
+				runExec("ps", ["-axo", "pid=,ppid=,lstart=,rss=,pcpu=,user=,comm=,args="], 8_000),
+				runExec("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"], 8_000),
+				runExec("sysctl", ["-n", "kern.boottime"], 4_000),
+			]);
+			return parseDarwinPsAndLsof(psOut ?? "", lsofOut ?? "", (bootOut ?? "unknown").trim());
+		})().finally(() => {
+			listingPromise = null;
+		});
+		return listingPromise;
+	}
+
 	async function collect() {
 		const [bootOut, brandOut, physOut, displaysOut, dfOut] = await Promise.all([
 			runExec("sysctl", ["-n", "kern.boottime"]),
@@ -441,6 +544,12 @@ function createDarwinAdapter(): OsAdapter {
 				startTime,
 				exePath,
 			};
+		},
+		async listProcesses(): Promise<LiveProcessInfo[]> {
+			return (await readProcessListing()).processes;
+		},
+		async listListeningPorts(): Promise<ListeningPortInfo[]> {
+			return (await readProcessListing()).ports;
 		},
 	};
 }
