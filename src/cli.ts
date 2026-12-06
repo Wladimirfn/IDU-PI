@@ -1112,6 +1112,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi fleet <list|create|use|bind|set-agent|test-model|migrate> Manage named fleets & test terminals");
 	out("  idu-pi optimize [--fleet <f>] [--run-bench] [--apply] Discover, bench & apply updates");
 	out("  idu-pi machine probe [--json] [--fresh]    Detect CPU, RAM, GPU, volumes & dynamic roles");
+	out("  idu-pi machine status [--json] [--fresh]   Live process/port snapshot with 8-tier classification");
 	out("  idu-pi machine housekeeping [--dry-run|--apply] [--json] Retention, stale locks, backups & JSONL compaction");
 	out("  idu-pi machine claim --session <id> --kind <process|port|artifact> --purpose <text>");
 	out("  idu-pi machine heartbeat --session <id>    Refresh a session heartbeat");

@@ -3,8 +3,11 @@ import type {
 	CpuVendor,
 	GpuInfo,
 	GpuVendor,
+	LiveProcessInfo,
+	ListeningPortInfo,
 	MediaType,
 	MemoryInfo,
+	ParsedProcessSnapshot,
 	VolumeInfo,
 } from "./types.js";
 
@@ -490,5 +493,337 @@ export function parseDarwinProbe(input: ParseDarwinProbeInput): {
 		memory,
 		gpus,
 		volumes: input.volumes,
+	};
+}
+
+// --- Live process and listening-port listings --------------------------------
+
+function emptyParsedSnapshot(bootId: string): ParsedProcessSnapshot {
+	return { bootId, processes: [], ports: [] };
+}
+
+function asRecordArray<T>(value: T | T[] | null | undefined): T[] {
+	if (Array.isArray(value)) return value;
+	if (value === null || value === undefined) return [];
+	return [value];
+}
+
+function finiteNumber(value: unknown): number | null {
+	if (typeof value === "number" && Number.isFinite(value)) return value;
+	if (typeof value === "string" && value.trim()) {
+		const parsed = Number(value);
+		return Number.isFinite(parsed) ? parsed : null;
+	}
+	return null;
+}
+
+function positiveInt(value: unknown): number | null {
+	const parsed = finiteNumber(value);
+	if (parsed === null || !Number.isInteger(parsed) || parsed <= 0) return null;
+	return parsed;
+}
+
+/** Basename that understands both POSIX and Windows separators. */
+function executableBasename(raw: string): string {
+	const trimmed = raw.trim().replace(/^"+|"+$/g, "");
+	if (!trimmed) return "";
+	const lastSlash = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+	return lastSlash === -1 ? trimmed : trimmed.slice(lastSlash + 1);
+}
+
+function averageCpuPct(
+	createdAt: string | null | undefined,
+	cpuSeconds: number | null,
+	logicalCores: number,
+	nowMs: number,
+): number | null {
+	if (!createdAt || cpuSeconds === null || cpuSeconds < 0) return null;
+	const startedMs = Date.parse(createdAt);
+	if (!Number.isFinite(startedMs) || nowMs <= startedMs) return null;
+	const elapsedSeconds = (nowMs - startedMs) / 1000;
+	if (elapsedSeconds <= 0) return null;
+	const cores = Math.max(1, logicalCores);
+	const pct = (cpuSeconds / elapsedSeconds / cores) * 100;
+	return Math.round(Math.min(100, Math.max(0, pct)) * 10) / 10;
+}
+
+interface RawWindowsProcessRecord {
+	pid?: unknown;
+	ppid?: unknown;
+	created?: unknown;
+	exePath?: unknown;
+	name?: unknown;
+	commandLine?: unknown;
+	rssBytes?: unknown;
+	cpuPct?: unknown;
+	cpuSeconds?: unknown;
+	osUser?: unknown;
+	hasWindow?: unknown;
+}
+
+interface RawWindowsListenerRecord {
+	port?: unknown;
+	pid?: unknown;
+	protocol?: unknown;
+	address?: unknown;
+}
+
+/**
+ * Reads the first present alias. The adapter emits lowerCamel keys, while a
+ * raw CIM fixture naturally uses PascalCase; both describe the same process.
+ */
+function pickField(record: object, ...keys: string[]): unknown {
+	const values = record as Record<string, unknown>;
+	for (const key of keys) {
+		if (values[key] !== undefined && values[key] !== null) return values[key];
+	}
+	return undefined;
+}
+
+/**
+ * Windows PowerShell 5.1 `ConvertTo-Json` leaves some control characters
+ * (for example U+001A in a command line) unescaped, which makes the payload
+ * invalid JSON. Escaping only the non-whitespace control range keeps structural
+ * newlines intact while recovering the process listing.
+ */
+function escapeRawJsonControlCharacters(text: string): string {
+	return text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, (character) => {
+		const code = character.charCodeAt(0).toString(16).padStart(4, "0");
+		return `\\u${code}`;
+	});
+}
+
+interface RawWindowsProcessListing {
+	bootTime?: unknown;
+	logicalProcessors?: unknown;
+	processes?: RawWindowsProcessRecord | RawWindowsProcessRecord[];
+	listeners?: RawWindowsListenerRecord | RawWindowsListenerRecord[];
+}
+
+/**
+ * Parses the single batched Windows payload produced from Win32_Process,
+ * Get-Process MainWindowHandle and Get-NetTCPConnection -State Listen.
+ */
+export function parseWindowsProcessesAndPorts(jsonText: string): ParsedProcessSnapshot {
+	let raw: RawWindowsProcessListing;
+	try {
+		const parsed: unknown = JSON.parse(escapeRawJsonControlCharacters(jsonText));
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+			return emptyParsedSnapshot("unknown");
+		}
+		raw = parsed as RawWindowsProcessListing;
+	} catch {
+		return emptyParsedSnapshot("unknown");
+	}
+
+	const rawBootTime = pickField(raw, "bootTime", "BootTime");
+	const bootId = typeof rawBootTime === "string" && rawBootTime.trim() ? rawBootTime.trim() : "unknown";
+	const cores = positiveInt(pickField(raw, "logicalProcessors", "LogicalProcessors")) ?? 1;
+	const nowMs = Date.now();
+	const processRecords = asRecordArray(
+		pickField(raw, "processes", "Processes") as
+			| RawWindowsProcessRecord
+			| RawWindowsProcessRecord[]
+			| undefined,
+	);
+	const listenerRecords = asRecordArray(
+		pickField(raw, "listeners", "Listeners") as
+			| RawWindowsListenerRecord
+			| RawWindowsListenerRecord[]
+			| undefined,
+	);
+
+	const processes: LiveProcessInfo[] = [];
+	for (const record of processRecords) {
+		const pid = positiveInt(pickField(record, "pid", "ProcessId", "ProcessID", "Id"));
+		if (pid === null) continue;
+		const rawExePath = pickField(record, "exePath", "ExecutablePath", "Path");
+		const exePath = typeof rawExePath === "string" ? rawExePath.trim() : "";
+		const rawName = pickField(record, "name", "Name");
+		const name =
+			(typeof rawName === "string" && rawName.trim() ? rawName.trim() : "") ||
+			executableBasename(exePath) ||
+			`pid-${pid}`;
+		const rawCreated = pickField(record, "created", "CreationDate");
+		const created = typeof rawCreated === "string" ? rawCreated.trim() : "";
+		const explicitCpu = finiteNumber(pickField(record, "cpuPct", "CpuPct"));
+		const cpuSeconds = finiteNumber(pickField(record, "cpuSeconds", "CpuSeconds", "CPU"));
+		const rawCommandLine = pickField(record, "commandLine", "CommandLine");
+		const rawRss = pickField(record, "rssBytes", "WorkingSetSize", "WorkingSet64");
+		const rawUser = pickField(record, "osUser", "UserName", "User");
+		const rawWindow = pickField(record, "hasWindow", "HasWindow", "MainWindowHandle");
+		const hasWindow =
+			typeof rawWindow === "boolean"
+				? rawWindow
+				: typeof rawWindow === "number" && Number.isFinite(rawWindow)
+					? rawWindow !== 0
+					: null;
+		processes.push({
+			pid,
+			ppid: finiteNumber(pickField(record, "ppid", "ParentProcessId")) ?? 0,
+			bootId,
+			startTime: created,
+			exePath,
+			name,
+			commandLine: typeof rawCommandLine === "string" ? rawCommandLine : "",
+			rssBytes: Math.max(0, finiteNumber(rawRss) ?? 0),
+			cpuPct: explicitCpu ?? averageCpuPct(created, cpuSeconds, cores, nowMs),
+			osUser: typeof rawUser === "string" && rawUser.trim() ? rawUser.trim() : null,
+			hasWindow,
+		});
+	}
+
+	const ports: ListeningPortInfo[] = [];
+	for (const record of listenerRecords) {
+		const port = positiveInt(pickField(record, "port", "LocalPort"));
+		const pid = finiteNumber(pickField(record, "pid", "OwningProcess", "ProcessId"));
+		if (port === null || port > 65535 || pid === null || pid < 0) continue;
+		const rawProtocol = pickField(record, "protocol", "Protocol");
+		const protocol =
+			typeof rawProtocol === "string" && rawProtocol.toLowerCase() === "udp" ? "udp" : "tcp";
+		const rawAddress = pickField(record, "address", "LocalAddress");
+		ports.push({
+			port,
+			pid,
+			protocol,
+			address: typeof rawAddress === "string" && rawAddress.trim() ? rawAddress.trim() : "*",
+		});
+	}
+
+	return { bootId, processes, ports };
+}
+
+const POSIX_PS_ROW_RE = /^\s*(\d+)\s+(\d+)\s+(.{24})\s+(.*)$/;
+const POSIX_PS_REST_RE = /^(\d+)\s+([\d.]+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$/;
+
+/**
+ * Parses `ps -eo pid=,ppid=,lstart=,rss=,pcpu=,user=,comm=,args=` rows.
+ * `lstart` is a fixed 24-character field, which keeps the remaining columns
+ * unambiguous even when the command line contains spaces.
+ */
+function parsePosixPsRows(psText: string, bootId: string): LiveProcessInfo[] {
+	const processes: LiveProcessInfo[] = [];
+	for (const rawLine of psText.split(/\r?\n/)) {
+		const line = rawLine.trimEnd();
+		if (!line.trim()) continue;
+		const head = POSIX_PS_ROW_RE.exec(line);
+		if (!head) continue;
+		const pid = Number(head[1]);
+		const ppid = Number(head[2]);
+		const startTime = head[3].trim();
+		const rest = POSIX_PS_REST_RE.exec(head[4]);
+		if (!Number.isInteger(pid) || pid <= 0 || !rest) continue;
+
+		const rssKiB = Number(rest[1]);
+		const cpuPct = Number(rest[2]);
+		const osUser = rest[3];
+		const comm = rest[4];
+		const args = rest[5]?.trim() ?? "";
+
+		let exePath = "";
+		if (comm.startsWith("/")) {
+			exePath = comm;
+		} else {
+			const firstArg = args.split(/\s+/)[0] ?? "";
+			if (firstArg.startsWith("/")) exePath = firstArg;
+		}
+		const name = (exePath ? executableBasename(exePath) : executableBasename(comm)) || comm;
+
+		processes.push({
+			pid,
+			ppid: Number.isInteger(ppid) ? ppid : 0,
+			bootId,
+			startTime,
+			exePath,
+			name,
+			commandLine: args || comm,
+			rssBytes: Number.isFinite(rssKiB) ? Math.max(0, rssKiB) * 1024 : 0,
+			cpuPct: Number.isFinite(cpuPct) ? cpuPct : null,
+			osUser: osUser || null,
+			hasWindow: null,
+		});
+	}
+	return processes;
+}
+
+/** Parses `ss -ltnpH` rows; lines without an owner keep pid 0. */
+function parseSsListeners(ssText: string): ListeningPortInfo[] {
+	const ports: ListeningPortInfo[] = [];
+	for (const rawLine of ssText.split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line) continue;
+		const head = line.split(/\s+users:/)[0] ?? line;
+		const tokens = head.trim().split(/\s+/);
+		const local = tokens[3];
+		if (!local) continue;
+		const separator = local.lastIndexOf(":");
+		if (separator <= 0) continue;
+		const port = Number(local.slice(separator + 1));
+		if (!Number.isInteger(port) || port <= 0 || port > 65535) continue;
+		const pidMatch = /pid=(\d+)/.exec(line);
+		const pid = pidMatch ? Number(pidMatch[1]) : 0;
+		ports.push({
+			port,
+			pid: Number.isInteger(pid) && pid >= 0 ? pid : 0,
+			protocol: "tcp",
+			address: local.slice(0, separator) || "*",
+		});
+	}
+	return ports;
+}
+
+/** Parses `ps` rows plus `ss -ltnpH` output on Linux. */
+export function parseLinuxPsAndSs(
+	psText: string,
+	ssText: string,
+	bootId: string,
+): ParsedProcessSnapshot {
+	const normalizedBootId = bootId.trim() || "unknown";
+	return {
+		bootId: normalizedBootId,
+		processes: parsePosixPsRows(psText, normalizedBootId),
+		ports: parseSsListeners(ssText),
+	};
+}
+
+const LSOF_LISTEN_RE =
+	/^(.+?)\s+(\d+)\s+(\S+)\s+(\S+)\s+(IPv[46])\s+(\S+)\s+(\S+)\s+(TCP|UDP)\s+(\S+)(?:\s+\(LISTEN\))?\s*$/;
+
+/** Parses `lsof -nP -iTCP -sTCP:LISTEN` rows. */
+function parseLsofListeners(lsofText: string): ListeningPortInfo[] {
+	const ports: ListeningPortInfo[] = [];
+	for (const rawLine of lsofText.split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line) continue;
+		const match = LSOF_LISTEN_RE.exec(line);
+		if (!match) continue;
+		const pid = Number(match[2]);
+		const protocol = match[8] === "UDP" ? "udp" : "tcp";
+		const name = match[9];
+		const separator = name.lastIndexOf(":");
+		if (!Number.isInteger(pid) || pid <= 0 || separator <= 0) continue;
+		const port = Number(name.slice(separator + 1));
+		if (!Number.isInteger(port) || port <= 0 || port > 65535) continue;
+		ports.push({
+			port,
+			pid,
+			protocol,
+			address: name.slice(0, separator) || "*",
+		});
+	}
+	return ports;
+}
+
+/** Parses `ps` rows plus `lsof -nP -iTCP -sTCP:LISTEN` output on macOS. */
+export function parseDarwinPsAndLsof(
+	psText: string,
+	lsofText: string,
+	bootId: string,
+): ParsedProcessSnapshot {
+	const normalizedBootId = bootId.trim() || "unknown";
+	return {
+		bootId: normalizedBootId,
+		processes: parsePosixPsRows(psText, normalizedBootId),
+		ports: parseLsofListeners(lsofText),
 	};
 }

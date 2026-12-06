@@ -1,6 +1,7 @@
 import { captureProcessIdentity } from "./handshake.js";
 import { runHousekeeping, type HousekeepingMode } from "./housekeeping.js";
 import { getHardwareProfile } from "./probe.js";
+import { findKnownEcosystemServiceByPort } from "./providers.js";
 import {
 	addClaim,
 	heartbeatSession,
@@ -19,6 +20,7 @@ import {
 	disableStartupEntry,
 	restoreStartupEntry,
 } from "./startup.js";
+import { buildMachineStatusSnapshot, type MachineStatusSnapshot } from "./status.js";
 import type { EcosystemClaimKind, ProcessIdentity } from "./types.js";
 
 const GiB = 1024 ** 3;
@@ -48,6 +50,7 @@ function printMachineUsage(): void {
 			"",
 			"Usage:",
 			"  idu-pi machine probe [--json] [--fresh]   Detect CPU, RAM, GPU, volumes & dynamic roles",
+			"  idu-pi machine status [--json] [--fresh]  Live process/port ecosystem snapshot with 8-tier classification",
 			"  idu-pi machine housekeeping [--dry-run] [--apply] [--json]",
 			"                                            Retention, stale locks, backups & JSONL compaction",
 			"  idu-pi machine claim --session <id> --kind <process|port|artifact> --purpose <text>",
@@ -337,6 +340,100 @@ async function runStartupCli(args: string[], asJson: boolean): Promise<void> {
 	process.exitCode = 1;
 }
 
+function formatGpuLines(snapshot: MachineStatusSnapshot): string[] {
+	const gpus = snapshot.live?.gpus ?? snapshot.hardware?.gpus ?? [];
+	const lines: string[] = [];
+	for (const gpu of gpus) {
+		const vram =
+			gpu.vramTotalMb !== null ? `${(gpu.vramTotalMb / 1024).toFixed(1)} GiB VRAM` : "VRAM n/a";
+		const used = gpu.vramUsedMb !== null ? ` · ${gpu.vramUsedMb} MiB used` : "";
+		const util = gpu.utilizationPct !== null ? ` · ${gpu.utilizationPct}% util` : "";
+		const temp = gpu.temperatureC !== null ? ` · ${gpu.temperatureC}°C` : "";
+		lines.push(`GPU: ${gpu.model} · ${vram}${used}${util}${temp}`);
+	}
+	return lines;
+}
+
+function printMachineStatus(snapshot: MachineStatusSnapshot): void {
+	console.log(`Machine status · ${snapshot.platform} · bootId=${snapshot.bootId || "unknown"}`);
+
+	const hardware = snapshot.hardware;
+	if (hardware) {
+		console.log(
+			`CPU: ${hardware.cpu.model} [${hardware.cpu.vendor}] · ${hardware.cpu.physicalCores ?? "?"}C/${hardware.cpu.logicalCores}T`,
+		);
+	} else {
+		console.log("CPU: hardware probe unavailable");
+	}
+
+	const memory = snapshot.live?.memory ?? hardware?.memory ?? null;
+	if (memory) {
+		console.log(
+			`RAM: ${formatGiB(memory.availableBytes)} free / ${formatGiB(memory.totalBytes)} (${memory.usedPercent}% used)`,
+		);
+	} else {
+		console.log("RAM: live metric unavailable");
+	}
+	for (const line of formatGpuLines(snapshot)) console.log(line);
+
+	const sessionIds = snapshot.activeSessions.map((session) => session.sessionId);
+	console.log(
+		`Sessions: ${sessionIds.length} active${sessionIds.length > 0 ? ` (${sessionIds.join(", ")})` : ""} · ${snapshot.unreleasedClaimsCount} unreleased claim(s)`,
+	);
+
+	const counts = snapshot.counts;
+	console.log(
+		`Processes: ${snapshot.processes.length} · protected ${counts.protected} · owned-live ${counts["owned-live"]} · owned-residual ${counts["owned-residual"]} · ecosystem-service ${counts["ecosystem-service"]} · unclaimed-agent ${counts["unclaimed-agent"]} · user-active-heavy ${counts["user-active-heavy"]} · suspicious-anomaly ${counts["suspicious-anomaly"]} · third-party ${counts["third-party"]}`,
+	);
+
+	if (snapshot.listeningPorts.length > 0) {
+		const shown = snapshot.listeningPorts.slice(0, 10).map((port) => {
+			const service = findKnownEcosystemServiceByPort(port.port);
+			return service ? `${port.port} (${service})` : `${port.port}`;
+		});
+		const rest = snapshot.listeningPorts.length - shown.length;
+		console.log(`Listening ports: ${shown.join(", ")}${rest > 0 ? `, +${rest} more` : ""}`);
+	} else {
+		console.log("Listening ports: none reported");
+	}
+
+	console.log(
+		`Residuals: ${snapshot.residuals.length} process(es) · ${snapshot.residualClaims.length} claim(s)`,
+	);
+	for (const process of snapshot.residuals.slice(0, 8)) {
+		const liveness = process.liveness ? ` (${process.liveness})` : "";
+		console.log(`  pid ${process.pid} ${process.name}${liveness} — ${process.reason}`);
+	}
+	for (const claim of snapshot.residualClaims.slice(0, 8)) {
+		console.log(
+			`  claim ${claim.claimId} (session ${claim.sessionId}, pid ${claim.pid ?? "?"}) — ${claim.liveness}: ${claim.reason}`,
+		);
+	}
+
+	const heavy = snapshot.flags.userActiveHeavy;
+	const suspicious = snapshot.flags.suspiciousAnomalies;
+	if (heavy.length > 0 || suspicious.length > 0) {
+		const parts: string[] = [];
+		if (heavy.length > 0) {
+			parts.push(
+				`${heavy.length} heavy foreground (${heavy.map((process) => `pid ${process.pid} ${process.name}`).join(", ")})`,
+			);
+		}
+		if (suspicious.length > 0) {
+			parts.push(
+				`${suspicious.length} suspicious advisory (${suspicious.map((process) => `pid ${process.pid} ${process.name}`).join(", ")})`,
+			);
+		}
+		console.log(`Attention: ${parts.join(" · ")}`);
+	} else {
+		console.log("Attention: none");
+	}
+
+	for (const warning of snapshot.warnings) {
+		console.error(`Warning: ${warning}`);
+	}
+}
+
 export async function runMachineCli(args: string[]): Promise<void> {
 	const sub = args[0] ?? "help";
 	const asJson = args.includes("--json");
@@ -344,6 +441,23 @@ export async function runMachineCli(args: string[]): Promise<void> {
 
 	if (sub === "help" || sub === "--help" || sub === "-h") {
 		printMachineUsage();
+		return;
+	}
+
+	if (sub === "status") {
+		try {
+			const snapshot = await buildMachineStatusSnapshot({ fresh });
+			if (asJson) {
+				printJson(snapshot);
+				return;
+			}
+			printMachineStatus(snapshot);
+		} catch (err) {
+			console.error(
+				`Machine status failed: ${err instanceof Error ? err.message : String(err)}`,
+			);
+			process.exitCode = 1;
+		}
 		return;
 	}
 
