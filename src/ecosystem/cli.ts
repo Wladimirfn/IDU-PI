@@ -12,6 +12,13 @@ import {
 import { evaluateDiskAlert } from "./roles.js";
 import { getScanStates, openDiskIndex, resolveDiskIndexPath } from "./disk/index.js";
 import { getDefaultPrioritySections, refreshSection, scanSection } from "./disk/scan.js";
+import {
+	auditStartupEntries,
+	collectHostStartupEntries,
+	collectRunningProcesses,
+	disableStartupEntry,
+	restoreStartupEntry,
+} from "./startup.js";
 import type { EcosystemClaimKind, ProcessIdentity } from "./types.js";
 
 const GiB = 1024 ** 3;
@@ -51,6 +58,11 @@ function printMachineUsage(): void {
 			"  idu-pi machine disk scan [--path <dir>] [--json]     Index a directory section (metadata only)",
 			"  idu-pi machine disk refresh --path <dir> [--json]    Incrementally refresh an indexed section",
 			"  idu-pi machine disk status [--json]                  Show indexed sections and totals",
+			"  idu-pi machine startup audit [--json]     Read-only third-party background startup audit",
+			"  idu-pi machine startup disable <id> [--dry-run] [--apply] [--json]",
+			"                                            Reversible user-scope disable (rollback.json; dry-run by default)",
+			"  idu-pi machine startup restore <id|all> [--json]",
+			"                                            Restore disabled startup entries from rollback.json",
 			"  idu-pi machine help                       Show this help text",
 			"",
 			"claim/heartbeat/release also work from a delegated worker (IDU_WORKER=true).",
@@ -229,6 +241,102 @@ function runRelease(args: string[], asJson: boolean): void {
 	}
 }
 
+async function runStartupCli(args: string[], asJson: boolean): Promise<void> {
+	const sub = args[0] ?? "audit";
+
+	if (sub === "audit") {
+		const [entries, running] = await Promise.all([
+			collectHostStartupEntries(),
+			collectRunningProcesses(),
+		]);
+		const items = auditStartupEntries(entries, running);
+
+		if (asJson) {
+			printJson(items);
+			return;
+		}
+
+		const candidates = items.filter((item) => item.recommendation === "candidate");
+		const savings = candidates.reduce((sum, item) => sum + item.estimatedRamBytes, 0);
+		console.log("idu-pi machine startup audit — third-party background startup");
+		if (items.length === 0) {
+			console.log("  No startup entries detected (or the OS probe was unavailable).");
+			return;
+		}
+		for (const item of items) {
+			const ram =
+				item.estimatedRamBytes > 0 ? ` · ~${formatBytes(item.estimatedRamBytes)}` : "";
+			const pids = item.runningPids.length > 0 ? ` · pid ${item.runningPids.join(",")}` : "";
+			console.log(
+				`  [${item.recommendation}] ${item.entry.name} (${item.entry.source}, ${item.entry.scope})${ram}${pids}`,
+			);
+			console.log(`      ${item.reason}`);
+		}
+		console.log(
+			`  candidates: ${candidates.length} · estimated RAM reclaimable: ${formatBytes(savings)}`,
+		);
+		return;
+	}
+
+	if (sub === "disable") {
+		const id = args[1];
+		if (!id || id.startsWith("--")) {
+			console.error("machine startup disable requires <id>.");
+			process.exitCode = 1;
+			return;
+		}
+		const entries = await collectHostStartupEntries();
+		const target = entries.find((entry) => entry.id === id);
+		if (!target) {
+			console.error(`No startup entry with id ${id}. Run 'machine startup audit' first.`);
+			process.exitCode = 1;
+			return;
+		}
+
+		// Default to a dry run: the OS is only touched with an explicit --apply.
+		const apply = args.includes("--apply");
+		const dryRun = !apply || args.includes("--dry-run");
+		const result = await disableStartupEntry(target, { dryRun });
+
+		if (asJson) {
+			printJson(result);
+		} else if (result.ok && result.dryRun) {
+			console.log(`Dry run: ${target.name} (${target.source}) would be disabled.`);
+			console.log(`  prior state: ${JSON.stringify(result.priorState)}`);
+			console.log(`  actions: ${JSON.stringify(result.plannedActions)}`);
+			console.log("  Re-run with --apply to apply. rollback.json is written before anything changes.");
+		} else if (result.ok) {
+			console.log(`Disabled ${target.name} (${target.source}). rollbackId=${result.rollbackId}`);
+			console.log("  Restore any time with 'machine startup restore all'.");
+		} else {
+			console.log(`Did not disable ${target.name}: ${result.reason}`);
+		}
+
+		if (!result.ok) process.exitCode = 1;
+		return;
+	}
+
+	if (sub === "restore") {
+		const idOrAll = args[1] && !args[1].startsWith("--") ? args[1] : "all";
+		const result = await restoreStartupEntry(idOrAll);
+
+		if (asJson) {
+			printJson(result);
+		} else if (result.ok) {
+			console.log(`Restored ${result.restored} startup entr${result.restored === 1 ? "y" : "ies"}.`);
+		} else {
+			console.log(`Nothing restored: ${result.reason ?? result.errors.join("; ")}`);
+		}
+
+		if (!result.ok) process.exitCode = 1;
+		return;
+	}
+
+	console.error(`Unknown machine startup subcommand: ${sub}`);
+	printMachineUsage();
+	process.exitCode = 1;
+}
+
 export async function runMachineCli(args: string[]): Promise<void> {
 	const sub = args[0] ?? "help";
 	const asJson = args.includes("--json");
@@ -285,6 +393,11 @@ export async function runMachineCli(args: string[]): Promise<void> {
 
 	if (sub === "release") {
 		runRelease(args.slice(1), asJson);
+		return;
+	}
+
+	if (sub === "startup") {
+		await runStartupCli(args.slice(1), asJson);
 		return;
 	}
 
