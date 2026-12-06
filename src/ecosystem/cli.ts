@@ -1,3 +1,4 @@
+import { runHousekeeping, type HousekeepingMode } from "./housekeeping.js";
 import { getHardwareProfile } from "./probe.js";
 import { evaluateDiskAlert } from "./roles.js";
 
@@ -7,6 +8,14 @@ function formatGiB(bytes: number): string {
 	return `${(bytes / GiB).toFixed(1)} GiB`;
 }
 
+function formatBytes(bytes: number): string {
+	const MiB = 1024 ** 2;
+	if (bytes >= GiB) return `${(bytes / GiB).toFixed(2)} GiB`;
+	if (bytes >= MiB) return `${(bytes / MiB).toFixed(1)} MiB`;
+	if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+	return `${bytes} B`;
+}
+
 function printMachineUsage(): void {
 	console.log(
 		[
@@ -14,6 +23,8 @@ function printMachineUsage(): void {
 			"",
 			"Usage:",
 			"  idu-pi machine probe [--json] [--fresh]   Detect CPU, RAM, GPU, volumes & dynamic roles",
+			"  idu-pi machine housekeeping [--dry-run] [--apply] [--json]",
+			"                                            Retention, stale locks, backups & JSONL compaction",
 			"  idu-pi machine help                       Show this help text",
 		].join("\n"),
 	);
@@ -26,6 +37,40 @@ export async function runMachineCli(args: string[]): Promise<void> {
 
 	if (sub === "help" || sub === "--help" || sub === "-h") {
 		printMachineUsage();
+		return;
+	}
+
+	if (sub === "housekeeping" || sub === "housekeep" || sub === "cleanup") {
+		const mode: HousekeepingMode = args.includes("--apply")
+			? "apply"
+			: args.includes("--dry-run")
+				? "dry-run"
+				: "auto";
+		const report = await runHousekeeping({ mode });
+
+		if (asJson) {
+			console.log(JSON.stringify(report, null, 2));
+			return;
+		}
+
+		console.log(`Housekeeping (${report.mode}) · iduHome=${report.iduHome}`);
+		console.log(
+			`  ${report.mode === "apply" ? "Reclaimed" : "Reclaimable"}: ${formatBytes(report.reclaimedBytes)}`,
+		);
+		console.log(
+			`  logs pruned: ${report.logsPruned} · summaries preserved: ${report.summariesPreserved} · runtime files pruned: ${report.runtimeFilesPruned}`,
+		);
+		console.log(
+			`  locks reclaimed: ${report.locksReclaimed} · profile backups pruned: ${report.profileBackupsPruned} (named kept: ${report.namedBackupsKept}) · JSONL compacted: ${report.jsonlCompacted}`,
+		);
+		console.log(`  active runs skipped: ${report.skippedActive}`);
+		if (report.mode === "dry-run") {
+			console.log("  Dry run: no files were deleted. Re-run with --apply to reclaim.");
+		}
+		if (report.errors.length > 0) {
+			console.error(`  ${report.errors.length} error(s):`);
+			for (const error of report.errors) console.error(`    - ${error}`);
+		}
 		return;
 	}
 
