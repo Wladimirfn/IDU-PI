@@ -28,6 +28,7 @@ import { extractCleanSummary } from "./summary.js";
 import { buildWorkerArgs, checkCliAvailable, unwrapCmdExecutable } from "./cmdline.js";
 import { extractUsage } from "./usage.js";
 import { readQuotaSnapshots } from "./quota.js";
+import { evaluateDelegationAdmission } from "./ecosystem/admission.js";
 import type {
 	CapabilitiesResult,
 	DelegateRequest,
@@ -383,6 +384,19 @@ export class CrossCliProcessManager {
 			logPath,
 		};
 
+		// Fast, cached, best-effort machine admission. This is advisory only: it
+		// never refuses or alters the delegation contract, and it is skipped when
+		// no cached snapshot exists (mock/test mode) or when explicitly disabled.
+		try {
+			const admission = evaluateDelegationAdmission({
+				profileName,
+				requestedWorkers: 1,
+			});
+			if (admission) record.admission = admission;
+		} catch {
+			/* admission is advisory and must never break delegation */
+		}
+
 		// 8. Acquire session concurrency lock (prevent race conditions on the same session in workingDir)
 		const sessionLock = acquireSessionLock(effectiveSessionId, workingDir, process.pid);
 
@@ -707,6 +721,8 @@ export class CrossCliProcessManager {
 			lastActivityAt: record.lastActivityAt,
 			bytesEmitted: record.bytesEmitted,
 		};
+		if (record.resourceFootprint) res.resourceFootprint = record.resourceFootprint;
+		if (record.admission) res.admission = record.admission;
 		if (usage.captured) res.usage = usage;
 		if (verbose) {
 			res.stdout = stdout.trim();

@@ -17,7 +17,7 @@ import {
 	loadSessionTree,
 	upsertSessionTreeEntry,
 } from "./process-manager.js";
-import { killProcessTree } from "./process-utils.js";
+import { killProcessTree, sampleProcessRssBytes } from "./process-utils.js";
 import { shouldCountTurn, canonicalHarnessName } from "./session-policy.js";
 import { getSessionKey, extractNativeSessionId } from "./session-ids.js";
 import { extractCleanSummary } from "./summary.js";
@@ -32,6 +32,7 @@ import {
 	registerSession,
 	releaseClaim,
 } from "./ecosystem/registry.js";
+import { recordProfileFootprint } from "./ecosystem/admission.js";
 
 const ECOSYSTEM_HEARTBEAT_INTERVAL_MS = 60_000;
 
@@ -245,6 +246,14 @@ async function runDaemon(): Promise<void> {
 		lastKnownLogSize = statSync(spec.logPath).size;
 	} catch {}
 
+	// Child RSS footprint sampling rides the 3 s watchdog at every fifth tick
+	// (~15 s). It is deliberately sparse and fully best-effort: a failed OS
+	// probe must never alter, delay, or fail the run.
+	let watchdogTicks = 0;
+	let rssSamples = 0;
+	let rssPeakBytes = 0;
+	let rssSumBytes = 0;
+
 	let isCompleted = false;
 	let watchdogTimer: NodeJS.Timeout | null = null;
 	let fallbackTimer: NodeJS.Timeout | null = null;
@@ -340,6 +349,27 @@ async function runDaemon(): Promise<void> {
 			// best effort
 		}
 
+		if (rssSamples > 0) {
+			const avgRssBytes = Math.round(rssSumBytes / rssSamples);
+			record.resourceFootprint = {
+				peakRssBytes: rssPeakBytes,
+				avgRssBytes,
+				samples: rssSamples,
+			};
+			// Feed the empirical per-profile memory cost back into the ecosystem
+			// ledger so admission and `idu-pi optimize` can read it later.
+			try {
+				recordProfileFootprint({
+					profile: ecosystemProfile,
+					peakRssBytes: rssPeakBytes,
+					avgRssBytes,
+					samples: rssSamples,
+				});
+			} catch {
+				/* footprint persistence is advisory */
+			}
+		}
+
 		writeJsonAtomic(spec.sessionPath, record);
 
 		releaseEcosystem();
@@ -408,6 +438,24 @@ async function runDaemon(): Promise<void> {
 				heartbeatSession(spec.sessionId);
 			} catch {
 				/* registry unavailable: worker execution proceeds */
+			}
+		}
+
+		// Sample the child's RSS every fifth 3 s tick (~15 s). Cheap, bounded,
+		// and wrapped so a platform probe failure never disrupts the run.
+		if (childPid) {
+			watchdogTicks += 1;
+			if (watchdogTicks % 5 === 0) {
+				try {
+					const rss = sampleProcessRssBytes(childPid);
+					if (rss !== null && rss > 0) {
+						rssSamples += 1;
+						rssSumBytes += rss;
+						if (rss > rssPeakBytes) rssPeakBytes = rss;
+					}
+				} catch {
+					/* best effort */
+				}
 			}
 		}
 

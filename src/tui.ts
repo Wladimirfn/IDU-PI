@@ -14,6 +14,7 @@ import {
 	resolveEffectiveFleet,
 } from "./fleets.js";
 import { CrossCliProcessManager } from "./process-manager.js";
+import { buildMachineStatusSnapshot, type MachineStatusSnapshot } from "./ecosystem/status.js";
 import { canonicalHarnessName } from "./session-policy.js";
 import {
 	runCreateAgentAction,
@@ -95,12 +96,17 @@ export interface AgentTuiSnapshot {
 	roles: Array<{ role: string; count: number }>;
 	agents: AgentEntry[];
 	rawProfiles?: Record<string, IduProfile>;
+	/** Machine-ecosystem snapshot shared by the TUI Machine view and `--json`. */
+	machine?: MachineStatusSnapshot | null;
 }
+
+export type AgentTuiView = "agents" | "machine";
 
 export interface AgentTuiState {
 	roleIndex: number;
 	selectedIndex: number;
 	scrollOffset: number;
+	view: AgentTuiView;
 	lastReloadedAt?: string;
 }
 
@@ -324,7 +330,7 @@ export async function loadAgentTuiSnapshot(options: { fleet?: string; workingDir
 		}),
 		Promise.resolve(loadIduConfig()),
 	]);
-	return buildAgentTuiSnapshot({
+	const snapshot = buildAgentTuiSnapshot({
 		capabilities,
 		config,
 		replaceDefaults: Boolean(effective.config.replaceDefaults),
@@ -334,6 +340,15 @@ export async function loadAgentTuiSnapshot(options: { fleet?: string; workingDir
 		fleetSource: effective.source,
 		availableFleets: listFleets().map((f) => f.name),
 	});
+
+	// Best-effort machine snapshot so the Machine view and `--json` share the
+	// exact same data. A failed probe degrades to an explicit null, never a throw.
+	try {
+		snapshot.machine = await buildMachineStatusSnapshot({ fresh: false });
+	} catch {
+		snapshot.machine = null;
+	}
+	return snapshot;
 }
 
 export function getFilteredAgents(snapshot: AgentTuiSnapshot, state: AgentTuiState): AgentEntry[] {
@@ -343,7 +358,7 @@ export function getFilteredAgents(snapshot: AgentTuiSnapshot, state: AgentTuiSta
 }
 
 export function createTuiState(): AgentTuiState {
-	return { roleIndex: 0, selectedIndex: 0, scrollOffset: 0 };
+	return { roleIndex: 0, selectedIndex: 0, scrollOffset: 0, view: "agents" };
 }
 
 export type TuiReducerOutcome =
@@ -384,7 +399,14 @@ export function reduceTuiState(
 	if (key.name === "u" || seq === "u" || seq === "U") {
 		return { action: "migrate-slots", state };
 	}
-	if (key.name === "return" || key.name === "enter" || key.name === "m" || seq === "m" || seq === "M") {
+	// Pure view toggle: "m" flips between the agents browser and the machine view.
+	if (key.name === "m" || seq === "m" || seq === "M") {
+		return {
+			action: "stay",
+			state: { ...state, view: state.view === "machine" ? "agents" : "machine" },
+		};
+	}
+	if (key.name === "return" || key.name === "enter") {
 		return { action: "edit-model", state };
 	}
 	if (key.name === "e" || seq === "e" || seq === "E") {
@@ -477,6 +499,9 @@ export function renderAgentTui(
 	const useColor = options.useColor ?? false;
 
 	const c = (code: string, text: string) => (useColor ? `${code}${text}${ANSI_RESET}` : text);
+	if (state.view === "machine") {
+		return renderMachineTui(snapshot, width, useColor);
+	}
 	const homeShort = snapshot.profilesPath.replace(homedir(), "~");
 
 	const out: string[] = [];
@@ -554,11 +579,146 @@ export function renderAgentTui(
 	const migrateHint = snapshot.hasLegacyNames ? "  · u Migrar" : "";
 	out.push(
 		truncateVisible(
-			c(ANSI_DIM, `↑/↓ Mover · ←/→ Tab Rol · Enter/m Modelo · e Esfuerzo · t Test · c Terminal · f Perfiles · n Nuevo · x Borrar${migrateHint} · r Recargar · q Salir${reloadTag}`),
+			c(ANSI_DIM, `↑/↓ Mover · ←/→ Tab Rol · Enter Modelo · m Machine · e Esfuerzo · t Test · c Terminal · f Perfiles · n Nuevo · x Borrar${migrateHint} · r Recargar · q Salir${reloadTag}`),
 			width,
 		),
 	);
 
+	return out.join("\n");
+}
+
+function formatBytesShort(bytes: number): string {
+	const GiB = 1024 ** 3;
+	const MiB = 1024 ** 2;
+	if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+	if (bytes >= GiB) return `${(bytes / GiB).toFixed(1)} GiB`;
+	if (bytes >= MiB) return `${Math.round(bytes / MiB)} MiB`;
+	return `${Math.round(bytes / 1024)} KiB`;
+}
+
+/** Renders the read-only Machine view from the shared snapshot. */
+function renderMachineTui(
+	snapshot: AgentTuiSnapshot,
+	width: number,
+	useColor: boolean,
+): string {
+	const c = (code: string, text: string) => (useColor ? `${code}${text}${ANSI_RESET}` : text);
+	const out: string[] = [];
+
+	out.push(
+		truncateVisible(
+			`${c(ANSI_BOLD + ANSI_BRIGHT_PURPLE, "IDU-PI Machine")} ${c(ANSI_DIM, `v${snapshot.version}`)}  ·  ${c(ANSI_CYAN, "Agents view")} ${c(ANSI_DIM, "[m]")}`,
+			width,
+		),
+	);
+
+	const machine = snapshot.machine;
+	if (!machine) {
+		out.push(c(ANSI_YELLOW, "Machine snapshot unavailable. Press r to reload."));
+		out.push(c(ANSI_DIM, "─".repeat(width)));
+		out.push(truncateVisible(c(ANSI_DIM, "m Volver · r Recargar · q Salir"), width));
+		return out.join("\n");
+	}
+
+	out.push(
+		truncateVisible(
+			`${c(ANSI_DIM, "Platform:")} ${machine.platform} · bootId=${machine.bootId || "unknown"} · ${machine.capturedAt}`,
+			width,
+		),
+	);
+
+	const hardware = machine.hardware;
+	if (hardware) {
+		const temp = hardware.cpu.temperatureC !== null ? ` · ${hardware.cpu.temperatureC}°C` : "";
+		out.push(
+			truncateVisible(
+				`${c(ANSI_DIM, "CPU:")} ${hardware.cpu.model} [${hardware.cpu.vendor}] · ${hardware.cpu.physicalCores ?? "?"}C/${hardware.cpu.logicalCores}T${temp}`,
+				width,
+			),
+		);
+	} else {
+		out.push(`${c(ANSI_DIM, "CPU:")} hardware probe unavailable`);
+	}
+
+	const memory = machine.live?.memory ?? hardware?.memory ?? null;
+	if (memory) {
+		out.push(
+			truncateVisible(
+				`${c(ANSI_DIM, "RAM:")} ${formatBytesShort(memory.availableBytes)} free / ${formatBytesShort(memory.totalBytes)} (${Math.round(memory.usedPercent)}% used)`,
+				width,
+			),
+		);
+	} else {
+		out.push(`${c(ANSI_DIM, "RAM:")} live metric unavailable`);
+	}
+
+	const gpus = machine.live?.gpus ?? hardware?.gpus ?? [];
+	for (const gpu of gpus) {
+		const vram =
+			gpu.vramTotalMb !== null ? `${(gpu.vramTotalMb / 1024).toFixed(1)} GiB VRAM` : "VRAM n/a";
+		const util = gpu.utilizationPct !== null ? ` · ${gpu.utilizationPct}% util` : "";
+		const temp = gpu.temperatureC !== null ? ` · ${gpu.temperatureC}°C` : "";
+		out.push(truncateVisible(`${c(ANSI_DIM, "GPU:")} ${gpu.model} · ${vram}${util}${temp}`, width));
+	}
+
+	const sessionIds = machine.activeSessions.map((session) => session.sessionId);
+	out.push(
+		truncateVisible(
+			`${c(ANSI_DIM, "Sessions:")} ${sessionIds.length} active${sessionIds.length > 0 ? ` (${sessionIds.join(", ")})` : ""} · ${machine.unreleasedClaimsCount} unreleased claim(s)`,
+			width,
+		),
+	);
+
+	const counts = machine.counts;
+	out.push(
+		truncateVisible(
+			`${c(ANSI_DIM, "Processes:")} ${machine.processes.length} · owned-live ${counts["owned-live"]} · owned-residual ${counts["owned-residual"]} · user-active-heavy ${counts["user-active-heavy"]} · suspicious-anomaly ${counts["suspicious-anomaly"]} · third-party ${counts["third-party"]}`,
+			width,
+		),
+	);
+
+	out.push(
+		truncateVisible(
+			`${c(ANSI_DIM, "Residuals:")} ${machine.residuals.length} process(es) · ${machine.residualClaims.length} claim(s)`,
+			width,
+		),
+	);
+	for (const process of machine.residuals.slice(0, 6)) {
+		const liveness = process.liveness ? ` (${process.liveness})` : "";
+		out.push(truncateVisible(`  pid ${process.pid} ${process.name}${liveness} — ${process.reason}`, width));
+	}
+
+	out.push(c(ANSI_DIM, "Residual claims:"));
+	if (machine.residualClaims.length === 0) {
+		out.push(c(ANSI_DIM, "  none"));
+	} else {
+		for (const claim of machine.residualClaims.slice(0, 6)) {
+			out.push(
+				truncateVisible(
+					`  claim ${claim.claimId} (session ${claim.sessionId}, pid ${claim.pid ?? "?"}) — ${claim.liveness}: ${claim.reason}`,
+					width,
+				),
+			);
+		}
+	}
+
+	const heavy = machine.flags.userActiveHeavy;
+	const suspicious = machine.flags.suspiciousAnomalies;
+	if (heavy.length > 0 || suspicious.length > 0) {
+		const parts: string[] = [];
+		if (heavy.length > 0) parts.push(`${heavy.length} heavy foreground`);
+		if (suspicious.length > 0) parts.push(`${suspicious.length} suspicious advisory`);
+		out.push(truncateVisible(`${c(ANSI_YELLOW, "Attention:")} ${parts.join(" · ")}`, width));
+	} else {
+		out.push(truncateVisible(`${c(ANSI_DIM, "Attention:")} none`, width));
+	}
+
+	for (const warning of machine.warnings) {
+		out.push(truncateVisible(c(ANSI_YELLOW, `Warning: ${warning}`), width));
+	}
+
+	out.push(c(ANSI_DIM, "─".repeat(width)));
+	out.push(truncateVisible(c(ANSI_DIM, "m Volver al listado de agentes · r Recargar · q Salir"), width));
 	return out.join("\n");
 }
 
