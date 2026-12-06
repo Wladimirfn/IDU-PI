@@ -57,6 +57,7 @@ const ROLE_ORDER = [
 	"Iconografía",
 	"Voz",
 	"Música",
+	"Ecosistema",
 	"Otros",
 ] as const;
 

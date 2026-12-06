@@ -66,7 +66,7 @@ corepack enable
 pnpm install
 pnpm build
 
-# 3. Instalar: dependencias, build, MCP de Pi, flota (25 agentes), skills y shims
+# 3. Instalar: dependencias, build, MCP de Pi, flota (26 agentes), skills y shims
 node scripts/install.mjs
 
 # 4. Verificar qué detectó
@@ -75,9 +75,9 @@ pnpm run cli status
 
 `scripts/install.mjs` instala dependencias, compila, agrega `idu-pi` al MCP de Pi
 (`~/.pi/agent/mcp.json`, con backup y sin pisar otros servidores; `--no-mcp` lo omite), inicializa
-`~/.idu/profiles.json` con la flota calibrada de 25 agentes si todavía no existe (`setup profiles-init`,
+`~/.idu/profiles.json` con la flota calibrada de 26 agentes si todavía no existe (`setup profiles-init`,
 sin pisar tu configuración previa salvo `--force`; `--no-profiles` lo omite), instala y sincroniza
-las 22 skills del repositorio —incluida `security-audit-practice`— en los harnesses detectados
+las 25 skills del repositorio —incluida `security-audit-practice` y `ecosystem-citizen`— en los harnesses detectados
 (`scripts/install-protocol-skill.mjs`; `--no-skills` lo omite), y crea el shim `idu-pi`. En Windows
 el shim son `idu-pi.cmd` e `idu-pi.ps1` en `%LOCALAPPDATA%\idu-pi\bin`; en Linux y macOS es un script
 `idu-pi` con permiso de ejecución en `~/.local/bin`. En POSIX el instalador **no** edita tu shell rc:
@@ -204,6 +204,7 @@ lanzar agentes en paralelo o cambiar de modelo según la tarea y la cuota.
 | **Iconografía** | `icon-1` · `icon-2` | Sí (assets) |
 | **Voz** | `voice-1` | Sí (assets) |
 | **Música** | `music-1` | Sí (assets) |
+| **Ecosistema** | `eco-1` | No |
 | **Auditoría** | `audit-1` · `audit-2` · `audit-3` · `audit-4` · `audit-5` | No |
 | **Trabajo** | `work-1` · `work-2` · `work-3` | Sí (código) |
 
@@ -247,7 +248,7 @@ consumo de contexto:
 ## Perfiles de Ejecución
 
 Los perfiles por defecto del código (`DEFAULT_PROFILES`) ya traen calibrada la **flota completa de
-25 agentes por rol** (`replaceDefaults: true`), y `scripts/install.mjs` la copia a
+26 agentes por rol** (`replaceDefaults: true`), y `scripts/install.mjs` la copia a
 `~/.idu/profiles.json` cuando ese archivo todavía no existe (`idu-pi setup profiles-init`). Para ver
 los efectivos de tu máquina, con sus timeouts y esfuerzos reales:
 
@@ -260,7 +261,7 @@ autoritativo y refleja exactamente los agentes configurados sin mezclar presets 
 añadir slots propios encima de `DEFAULT_PROFILES`, omití `replaceDefaults` o editá directamente la
 flota desde `idupi`.
 
-### Flota calibrada por rol (25)
+### Flota calibrada por rol (26)
 
 | Perfil | Rol | CLI | Modelo | Esfuerzo | Permisos | Trabajo | Inactividad | Techo máximo |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -289,6 +290,7 @@ flota desde `idupi`.
 | `icon-2` | Iconografía (2º) | OpenCode | `nan/mimo-v2.6-flash#max` | slug `#max` | `workspace` | 30 min | 10 min | 120 min |
 | `voice-1` | Voz (1º) | Command Code (`cmdc`) | `nan/deepseek-v4-flash` | CLI default | `workspace` | 60 min | 10 min | 240 min |
 | `music-1` | Música (1º) | Command Code (`cmdc`) | `nan/deepseek-v4-flash` | CLI default | `workspace` | 60 min | 10 min | 240 min |
+| `eco-1` | Ecosistema (1º) | Pi CLI | `nan/deepseek-v4-flash` | CLI default | `read-only` | 30 min | 5 min | 120 min |
 
 **El identificador de modelo es un pass-through opaco.** El arnés no lo valida ni normaliza: lo
 reenvía al CLI, que acepta lo que entienda. Por eso conviven formas distintas
@@ -544,14 +546,14 @@ código vive en el tag `legacy-archive-pre-purge` y ya no ocupa el árbol de tra
 <details>
 <summary><strong>Novedades v2.3.0</strong></summary>
 
-1. **Flota por roles**: perfiles agrupados en nueve roles con alternativas por rol.
+1. **Flota por roles**: perfiles agrupados en diez roles con alternativas por rol.
 2. **`replaceDefaults`**: `~/.idu/profiles.json` puede declararse como la lista completa.
 3. **cmdc `--yolo` siempre**: en modo print, Command Code bloquea `shell_command` sin ese flag y
    abortaba el run con `permission_denied` incluso en perfiles read-only.
 4. **Protocolo v2.3.0**: skill reescrita tras auditoría cruzada de cuatro modelos — fronteras de
    rol explícitas, gobernanza inequívoca y orden real del arbitraje.
 5. **Instalación en Antigravity**: el instalador cubre `~/.gemini/antigravity-cli/skills`.
-6. **Perfiles curados y calibrados**: `DEFAULT_PROFILES` incorpora la flota completa de 25 agentes por rol (`replaceDefaults: true`), e `idu-pi setup profiles-init` (ejecutado por `scripts/install.mjs` si falta `~/.idu/profiles.json`) más `scripts/install-protocol-skill.mjs` dejan configurados los 25 agentes y las 22 skills (incluida `security-audit-practice`) en un clon fresco.
+6. **Perfiles curados y calibrados**: `DEFAULT_PROFILES` incorpora la flota completa de 26 agentes por rol (`replaceDefaults: true`), e `idu-pi setup profiles-init` (ejecutado por `scripts/install.mjs` si falta `~/.idu/profiles.json`) más `scripts/install-protocol-skill.mjs` dejan configurados los 26 agentes y las 25 skills (incluidas `security-audit-practice` y `ecosystem-citizen`) en un clon fresco.
 7. **Visor TUI `idupi`**: tablero interactivo de agentes configurados por rol (`--plain` / `--json` fuera de TTY).
 8. **Auto-Optimizador `idu-pi optimize` (3 etapas)**: descubrimiento seguro de CLIs/keys/cuotas + catálogo Artificial Analysis (`propose`), mini-benchmark aislado (`--run-bench`) con guarda anti-duplicados/cuotas y aplicación con backup (`--apply`).
 9. **Validador de voz y puerta STT (`idu-pi video validate-audio`)**: síntesis española por oración con normalización fonética y recorte de bordes verificado por Whisper (`tts_es.py`), detección acústica y STT contra `guion.md` (`voz_validator.py`) y registro trazable en `audit/audio-qa.json` conectado al gate de `idu-pi video render`.

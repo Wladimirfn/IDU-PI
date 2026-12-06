@@ -339,8 +339,8 @@ function buildPlan(detection) {
 			skipReason: "MCP Pi: omitido por --no-mcp",
 		},
 		{
-			name: "Inicializar perfiles por rol (25 agentes)",
-			// Seeds ~/.idu/profiles.json with the 25-agent fleet only if absent.
+			name: "Inicializar perfiles por rol (26 agentes)",
+			// Seeds ~/.idu/profiles.json with the 26-agent fleet only if absent.
 			command: ["node", [cliPath, "--", "setup", "profiles-init"]],
 			touches: [detection.profilesPath],
 			enabled: !args.noProfiles,
