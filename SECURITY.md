@@ -32,6 +32,10 @@ difference. Measured on 2026-10-01 against the shipped binary:
 | `false` | **14 tools** | **passes** | **passes** |
 | unset | **14 tools** | **passes** | **passes** |
 
+> The counts are from that 2026-10-01 build. The surface has since grown to 17
+> tools; the invariant this table measures — a worker sees zero idu-pi tools and
+> the orchestrator sees all of them — is unchanged.
+
 So this is not one strong defence and one weak one. It is a single cooperative
 identity contract, implemented in two places.
 

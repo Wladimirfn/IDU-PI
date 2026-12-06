@@ -154,9 +154,9 @@ idu-pi security-scan --diff
 
 ## Skills incluidas y skills externas
 
-`node scripts/install.mjs` (vía [scripts/install-protocol-skill.mjs](scripts/install-protocol-skill.mjs)) sincroniza e instala automáticamente las **24 skills incluidas en el repositorio** (`skills-bundle/`, espejadas byte-a-byte en `.agents/skills/` y `.pi/skills/`) en los 9 harnesses detectados (`opencode`, `claude`, `pi`, `gemini`, `antigravity-cli`, `antigravity`, `codex`, `qwen`, `agents`):
+`node scripts/install.mjs` (vía [scripts/install-protocol-skill.mjs](scripts/install-protocol-skill.mjs)) sincroniza e instala automáticamente las **25 skills incluidas en el repositorio** (`skills-bundle/`, espejadas byte-a-byte en `.agents/skills/` y `.pi/skills/`) en los 9 harnesses detectados (`opencode`, `claude`, `pi`, `gemini`, `antigravity-cli`, `antigravity`, `codex`, `qwen`, `agents`):
 
-- **Orquestación, calidad y desarrollo (10):** `idu-pi-parent-protocol`, `security-audit-practice`, `codebase-audit-pre-push`, `bug-hunter`, `mcp-work-discipline`, `performance-optimizer`, `project-understanding`, `technical-change-tracker`, `jq`, `skill-check`.
+- **Orquestación, calidad y desarrollo (11):** `idu-pi-parent-protocol`, `ecosystem-citizen`, `security-audit-practice`, `codebase-audit-pre-push`, `bug-hunter`, `mcp-work-discipline`, `performance-optimizer`, `project-understanding`, `technical-change-tracker`, `jq`, `skill-check`.
 - **Web, diseño, 3D, video y audio (14):** `web-craft`, `kanagawa-html`, `soul-icons`, `shader-fx`, `video-production`, `blender-cinematic`, `remotion-engine`, `conversational-explainer`, `youtube-thumbnail`, `python-manim`, `story-continuity`, `higgsfield-scene`, `voice-narration`, `music-composition`.
 
 ### Skills externas (no incluidas en este repositorio)
@@ -219,7 +219,7 @@ definido, el arnés hereda la configuración por defecto del CLI o el sufijo del
 
 ## Herramientas MCP
 
-El servidor de `dist/src/mcp-server.js` expone **14 herramientas** optimizadas para mínimo
+El servidor de `dist/src/mcp-server.js` expone **17 herramientas** optimizadas para mínimo
 consumo de contexto:
 
 | Herramienta | Qué hace |
@@ -238,6 +238,9 @@ consumo de contexto:
 | `idu_session_list` | Sesiones con su CLI, timestamp y bloqueo |
 | `idu_capabilities` | Perfiles disponibles y CLIs detectados (+ cuota con `include_quota`) |
 | `idu_arbitrate` | Arbitraje autónomo: Kev GPU → Jev nube → fallback determinista |
+| `idu_machine_status` | Ecosistema de la máquina: hardware, RAM/GPU, sesiones, clasificación en 8 niveles y residuales |
+| `idu_machine_claim` | Check-in de sesión y leases de proceso/puerto/artefacto |
+| `idu_machine_reap` | Plan efímero y reclamación segura con revalidación de identidad y escalera de kill |
 
 ---
 
@@ -472,9 +475,9 @@ pnpm run verify         # suite + guardas de deriva e higiene
 
 | Script | Qué comprueba |
 | :--- | :--- |
-| `pnpm test` | Suite completa contra un `IDU_HOME` temporal: arnés cross-cli, ciclo de vida, locks, watchdog, arbitraje, contrato de las 14 herramientas y capa de cuota |
+| `pnpm test` | Suite completa contra un `IDU_HOME` temporal: arnés cross-cli, ciclo de vida, locks, watchdog, arbitraje, contrato de las 17 herramientas y capa de cuota |
 | `pnpm run test:guarded` | La misma suite, fallando si los tests dejan archivos en el temp |
-| `pnpm run test:protocol-drift` | Que el SKILL.md documente exactamente las 14 herramientas canónicas |
+| `pnpm run test:protocol-drift` | Que el SKILL.md documente exactamente las 17 herramientas canónicas |
 | `pnpm run test:protocol-params` | Que los parámetros documentados existan en el código |
 | `pnpm run test:protocol-install` | Que el instalador de la skill esté correcto |
 | `pnpm run test:repo-hygiene` | Que las pruebas no filtren estado a la raíz del repo |

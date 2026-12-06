@@ -1,6 +1,6 @@
 # MCP Server — IDU Cross-CLI
 
-El servidor expone **14 herramientas** por stdio. Es la superficie que usan los orquestadores
+El servidor expone **17 herramientas** por stdio. Es la superficie que usan los orquestadores
 para delegar trabajo y para pasar por los gates de calidad.
 
 > Este documento antes listaba ~52 herramientas (`idu_master_plan_*`, `idu_source_*`,
@@ -24,6 +24,9 @@ para delegar trabajo y para pasar por los gates de calidad.
 | `idu_session_list` | Árbol de sesiones con padre, perfil, turnos y última actividad. |
 | `idu_capabilities` | Perfiles cargados, CLIs detectados y estado de la ONE ORCHESTRATOR RULE. |
 | `idu_arbitrate` | Decisión autónoma entre opciones: Kev local (GPU) -> Jev cloud -> fallback determinista. `options` (req), `state_summary`/`stateSummary`, `threshold`, `working_dir`/`cwd`. Devuelve `selectedOptionId`, `confidence`, `source` y `requiresHumanReview`. |
+| `idu_machine_status` | Ecosistema de la máquina: hardware, métricas en vivo, sesiones, clasificación de procesos en 8 niveles, residuales y puertos. `include` (secciones), `project_path`, `fresh`. La tabla completa de procesos es opt-in. |
+| `idu_machine_claim` | Check-in de sesión y leases de recursos. `action` (req: register/heartbeat/claim/release), `session_id`, `kind`, `claim_id`, `pid`, `port`, `path`, `purpose`, `regenerable`, `ttl_ms`, `stop_hint`. |
+| `idu_machine_reap` | Reclamación segura en dos fases. `mode` (req: plan/apply), `plan_token`, `include`, `scope`. `plan` devuelve un token efímero; `apply` revalida identidad y clasificación antes de la escalera de kill. |
 
 ## `idu_delegate`
 

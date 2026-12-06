@@ -37,6 +37,10 @@ const skills = [
 		files: ["SKILL.md"],
 	},
 	{
+		name: "ecosystem-citizen",
+		files: ["SKILL.md"],
+	},
+	{
 		name: "security-audit-practice",
 		files: ["SKILL.md", "fragments/hunter.md", "fragments/verifier.md"],
 	},

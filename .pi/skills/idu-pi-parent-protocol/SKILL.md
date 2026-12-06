@@ -2,7 +2,7 @@
 name: idu-pi-parent-protocol
 description: |
   Defines the IDU-PI orchestrator protocol: workspace status, preflight/postflight,
-  consultative delegation across a role-based agent fleet, quota checks, and the 14
+  consultative delegation across a role-based agent fleet, quota checks, and the 17
   MCP tools. Use whenever the user mentions idu-pi, supervisor, preflight, postflight,
   worker delegation, or asks the orchestrator (Claude Code, OpenCode, Pi, Codex,
   Antigravity, Command Code) to manage tasks with the IDU Cross-CLI harness.
@@ -51,7 +51,7 @@ The IDU-PI MCP server exposes the same tool surface per harness. The table lists
 | OpenCode | `idu-pi_` | `idu-pi_idu_status` |
 | Antigravity | `mcp_idu-pi_` (eager) or `call_mcp_tool(server:"idu-pi", tool:"<base>")` (lazy) | `mcp_idu-pi_idu_status` |
 
-## Canonical Tool Catalog (14 Tools)
+## Canonical Tool Catalog (17 Tools)
 
 | Base Tool | Purpose | Required | Key optional |
 |---|---|---|---|
@@ -69,6 +69,9 @@ The IDU-PI MCP server exposes the same tool surface per harness. The table lists
 | `idu_session_list` | Tracked cross-cli sessions (id, parent, timestamps). | none | — |
 | `idu_capabilities` | Detected CLIs + resolved fleet profiles (default, active, project-bound, or explicit `fleet`). | none | `fleet`, `project_path`, `only_quota`, `include_quota`, `fresh_quota` |
 | `idu_arbitrate` | Decision arbitration: Kev local → Jev cloud (SOM) → deterministic fallback. | `options` | `state_summary`, `threshold`, `offline` |
+| `idu_machine_status` | Machine ecosystem: hardware, live RAM/GPU, sessions, 8-tier process classification, residuals, ports. | none | `include`, `project_path`, `fresh` |
+| `idu_machine_claim` | Session check-in and process/port/artifact leases so other agents see ownership. | `action` | `session_id`, `kind`, `claim_id`, `pid`, `port`, `path`, `purpose`, `regenerable`, `ttl_ms`, `stop_hint` |
+| `idu_machine_reap` | Expiring reap plan and identity-revalidated safe reclamation of residual processes. | `mode` | `plan_token`, `include`, `scope` |
 
 Parameter names are exact and the schema rejects unknown ones. `request` is not `task`;
 `profile` is not `--profile`. The worker id is `runId` (camelCase) from `idu_delegate` but
@@ -189,7 +192,7 @@ architecture choices, rejected approaches, and the reason a workaround exists.
      ```bash
      idu-pi status     # the CLI works; if this fails the install itself is broken
      ```
-     For OpenCode specifically, `opencode mcp list` is **not** authoritative: it can report "No MCP servers configured" while all servers are connected. The truth is in `~/.local/share/opencode/log/opencode.log`, lines `mcp connected server=<name> tools=<n>` and `mcp connect failed`. For another harness, read its own MCP log. Until the 14 tools are connected, none of this protocol applies: tell the user, stop any write, and use `idu-pi status` as the only verification.
+     For OpenCode specifically, `opencode mcp list` is **not** authoritative: it can report "No MCP servers configured" while all servers are connected. The truth is in `~/.local/share/opencode/log/opencode.log`, lines `mcp connected server=<name> tools=<n>` and `mcp connect failed`. For another harness, read its own MCP log. Until the 17 tools are connected, none of this protocol applies: tell the user, stop any write, and use `idu-pi status` as the only verification.
 
 2. **Preflight**: Run `idu_preflight` with `request` and `expected_files` (repo-relative
    paths; add `change_mode: "destructive"` when deleting or replacing behavior).
