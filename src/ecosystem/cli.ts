@@ -1,3 +1,4 @@
+import { getIduHome } from "../config-defaults.js";
 import { captureProcessIdentity } from "./handshake.js";
 import { runHousekeeping, type HousekeepingMode } from "./housekeeping.js";
 import { getHardwareProfile } from "./probe.js";
@@ -20,6 +21,14 @@ import {
 	queryToolCaches,
 } from "./disk/query.js";
 import { buildDiskOrganizeReport, buildPlacementProposals } from "./disk/organize.js";
+import { loadDiskExclusions, removeDiskExclusion } from "./disk/exclusions.js";
+import {
+	buildDiskMapPayload,
+	DISK_MAP_FOCUSES,
+	startDiskMapServer,
+	type DiskMapFocus,
+} from "./disk/map.js";
+import { applyDiskPlan } from "./disk/plan.js";
 import { getDefaultPrioritySections, refreshSection, scanSection } from "./disk/scan.js";
 import {
 	auditStartupEntries,
@@ -80,6 +89,12 @@ function printMachineUsage(): void {
 			"                                                       Advisory L1/L2/L3 disk report (never deletes files)",
 			"  idu-pi machine disk organize [--cold-days <n>] [--json]",
 			"                                                       Advisory organize report with placement proposals",
+			"  idu-pi machine disk map [--focus ambiguous|all|duplicates|cold|caches] [--cold-days <n>]",
+			"                          [--nodes <id1,id2>] [--no-open] [--export-json] [--timeout-ms <n>] [--json]",
+			"                                                       Ephemeral RAM-only Floorplan HTML disk map (127.0.0.1)",
+			"  idu-pi machine disk apply <planToken> [--json]       Revalidate & apply a 2-phase disk plan (reversible quarantine)",
+			"  idu-pi machine disk exclusions [--remove <path>] [--json]",
+			"                                                       List or remove Tier-1 disk exclusions (exclusions.json)",
 			"  idu-pi machine startup audit [--json]     Read-only third-party background startup audit",
 			"  idu-pi machine startup disable <id> [--dry-run] [--apply] [--json]",
 			"                                            Reversible user-scope disable (rollback.json; dry-run by default)",
@@ -821,6 +836,7 @@ async function runMachineDiskCli(args: string[], asJson: boolean): Promise<void>
 				db: handle.db,
 				coldDays: coldDays.value,
 				includeDuplicates: args.includes("--include-duplicates"),
+				iduHome: getIduHome(),
 			});
 			if (action === "organize") {
 				const profile = await getHardwareProfile({});
@@ -842,6 +858,148 @@ async function runMachineDiskCli(args: string[], asJson: boolean): Promise<void>
 		} finally {
 			handle.close();
 		}
+	}
+
+	if (action === "map") {
+		const focusRaw = flagValue(args, "--focus") ?? "ambiguous";
+		if (!DISK_MAP_FOCUSES.includes(focusRaw as DiskMapFocus)) {
+			console.error(
+				`Invalid --focus '${focusRaw}'. Expected one of: ${DISK_MAP_FOCUSES.join(", ")}.`,
+			);
+			process.exit(1);
+		}
+		const coldDays = parseOptionalInt(args, "--cold-days");
+		if (!coldDays.ok) {
+			console.error(coldDays.message);
+			process.exit(1);
+		}
+		const timeoutMs = parseOptionalInt(args, "--timeout-ms");
+		if (!timeoutMs.ok) {
+			console.error(timeoutMs.message);
+			process.exit(1);
+		}
+		const nodesRaw = flagValue(args, "--nodes");
+		const nodeIds = nodesRaw
+			? nodesRaw
+					.split(",")
+					.map((s) => s.trim())
+					.filter(Boolean)
+			: undefined;
+		const exportOnly = args.includes("--export-json");
+
+		if (exportOnly) {
+			const payload = await buildDiskMapPayload({
+				focus: focusRaw as DiskMapFocus,
+				coldDays: coldDays.value,
+				nodeIds,
+			});
+			console.log(JSON.stringify(payload, null, 2));
+			return;
+		}
+
+		const running = await startDiskMapServer({
+			focus: focusRaw as DiskMapFocus,
+			coldDays: coldDays.value,
+			nodeIds,
+			idleTimeoutMs: timeoutMs.value,
+			openBrowser: !args.includes("--no-open"),
+			source: "cli",
+		});
+
+		if (!asJson) {
+			console.log(
+				`Floorplan map listening in RAM at ${running.url} (${running.payload.nodes.length} nodes · ${formatBytes(running.payload.totalBytes)})`,
+			);
+			console.log(
+				running.browserOpened
+					? "Browser opened. Server auto-closes on Confirm or after idle timeout (Ctrl+C to cancel)."
+					: "Open the URL above in your browser. Server auto-closes on Confirm or after idle timeout (Ctrl+C to cancel).",
+			);
+		}
+
+		const onSig = () => {
+			void running.close();
+		};
+		process.once("SIGINT", onSig);
+		process.once("SIGTERM", onSig);
+		try {
+			const outcome = await running.done;
+			if (asJson) {
+				console.log(
+					JSON.stringify(
+						{
+							ok: true,
+							reason: outcome.reason,
+							url: running.url,
+							nodeCount: running.payload.nodes.length,
+							result: outcome.result ?? null,
+						},
+						null,
+						2,
+					),
+				);
+			} else if (outcome.reason === "decided" && outcome.result) {
+				const r = outcome.result;
+				console.log(
+					`Decisions recorded: keep=${r.exclusionsAdded.length} · cloud=${r.cloudStaged.length} · planned=${r.plan?.items.length ?? 0} · skipped=${r.skipped.length}`,
+				);
+				if (r.plan) {
+					console.log(`  2-phase plan token: ${r.plan.planToken} (expires ${r.plan.expiresAt})`);
+					console.log(`  Apply safely with: idu-pi machine disk apply ${r.plan.planToken}`);
+				}
+			} else {
+				console.log(`Floorplan server closed (${outcome.reason}).`);
+			}
+		} finally {
+			process.off("SIGINT", onSig);
+			process.off("SIGTERM", onSig);
+		}
+		return;
+	}
+
+	if (action === "apply") {
+		const token = args[1];
+		if (!token || token.startsWith("--")) {
+			console.error("Usage: idu-pi machine disk apply <planToken> [--json]");
+			process.exit(1);
+		}
+		const result = applyDiskPlan({ planToken: token });
+		if (asJson) {
+			console.log(JSON.stringify(result, null, 2));
+		} else if (!result.ok && result.error) {
+			console.error(`Disk plan refused: ${result.error}`);
+		} else {
+			console.log(
+				`Disk plan ${result.planToken}: applied=${result.applied.length} · skipped=${result.skipped.length} · failed=${result.failed.length}`,
+			);
+			if (result.quarantineDir) {
+				console.log(`  Reversible quarantine: ${result.quarantineDir}`);
+			}
+			for (const s of result.skipped) console.log(`  [skip] ${s.sourcePath}: ${s.reason}`);
+			for (const f of result.failed) console.error(`  [fail] ${f.sourcePath}: ${f.reason}`);
+		}
+		if (!result.ok) process.exit(1);
+		return;
+	}
+
+	if (action === "exclusions") {
+		const removePath = flagValue(args, "--remove");
+		if (removePath) {
+			const res = removeDiskExclusion(removePath);
+			if (asJson) console.log(JSON.stringify(res, null, 2));
+			else console.log(res.removed ? `Removed exclusion: ${removePath}` : `Not excluded: ${removePath}`);
+			return;
+		}
+		const list = loadDiskExclusions();
+		if (asJson) {
+			console.log(JSON.stringify({ exclusions: list }, null, 2));
+			return;
+		}
+		console.log(`Disk exclusions (${list.length}):`);
+		for (const item of list) {
+			console.log(`  [${item.kind}] ${item.path} — ${item.reason}`);
+		}
+		return;
 	}
 
 	console.error(`Unknown machine disk subcommand: ${action}`);

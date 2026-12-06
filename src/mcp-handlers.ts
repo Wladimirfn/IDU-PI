@@ -17,6 +17,12 @@ import {
 	releaseAllSessionClaims,
 	releaseClaim,
 } from "./ecosystem/registry.js";
+import {
+	buildDiskMapPayload,
+	DISK_MAP_FOCUSES,
+	startDiskMapServer,
+	type DiskMapFocus,
+} from "./ecosystem/disk/map.js";
 import { buildMachineStatusSnapshot } from "./ecosystem/status.js";
 import type { EcosystemClaimKind } from "./ecosystem/types.js";
 import { listFleets, resolveEffectiveFleet } from "./fleets.js";
@@ -633,6 +639,67 @@ export async function handleMachineReap(args: HandlerArgs): Promise<unknown> {
 	}
 }
 
+export async function handleMachineDiskMap(args: HandlerArgs): Promise<unknown> {
+	const iduHome = getIduHome();
+	const focusRaw = args.focus ? String(args.focus) : "ambiguous";
+	if (!DISK_MAP_FOCUSES.includes(focusRaw as DiskMapFocus)) {
+		return toolError(
+			`Unknown focus '${focusRaw}'. Expected one of: ${DISK_MAP_FOCUSES.join(", ")}.`,
+		);
+	}
+	const nodeIds = Array.isArray(args.node_ids) ? args.node_ids.map(String) : undefined;
+	const coldDays = typeof args.cold_days === "number" ? args.cold_days : undefined;
+	if (coldDays !== undefined && (!Number.isInteger(coldDays) || coldDays <= 0)) {
+		return toolError("idu_machine_disk_map cold_days must be a positive integer.");
+	}
+	const idleTimeoutMs = typeof args.idle_timeout_ms === "number" ? args.idle_timeout_ms : undefined;
+	if (idleTimeoutMs !== undefined && (!Number.isInteger(idleTimeoutMs) || idleTimeoutMs < 1_000)) {
+		return toolError("idu_machine_disk_map idle_timeout_ms must be an integer >= 1000.");
+	}
+	const exportOnly = args.export_only === true;
+	const openBrowser = args.open_browser !== false;
+
+	try {
+		if (exportOnly) {
+			const payload = await buildDiskMapPayload({
+				iduHome,
+				focus: focusRaw as DiskMapFocus,
+				nodeIds,
+				coldDays,
+			});
+			return toolText({ ok: true, mode: "export", payload });
+		}
+
+		const running = await startDiskMapServer({
+			iduHome,
+			focus: focusRaw as DiskMapFocus,
+			nodeIds,
+			coldDays,
+			idleTimeoutMs,
+			openBrowser,
+			unref: true,
+			source: "mcp",
+		});
+
+		return toolText({
+			ok: true,
+			mode: "server",
+			url: running.url,
+			port: running.port,
+			expiresAt: running.expiresAt,
+			browserOpened: running.browserOpened,
+			nodeCount: running.payload.nodes.length,
+			totalBytes: running.payload.totalBytes,
+			coldVaultMount: running.payload.coldVaultMount,
+			excludedCount: running.payload.excludedCount,
+		});
+	} catch (err) {
+		return toolError(
+			`idu_machine_disk_map failed: ${err instanceof Error ? err.message : String(err)}`,
+		);
+	}
+}
+
 export const TOOL_HANDLERS: Record<string, (args: HandlerArgs) => Promise<unknown>> = {
 	idu_status: handleStatus,
 	idu_project_status: handleStatus,
@@ -651,4 +718,5 @@ export const TOOL_HANDLERS: Record<string, (args: HandlerArgs) => Promise<unknow
 	idu_machine_status: handleMachineStatus,
 	idu_machine_claim: handleMachineClaim,
 	idu_machine_reap: handleMachineReap,
+	idu_machine_disk_map: handleMachineDiskMap,
 };

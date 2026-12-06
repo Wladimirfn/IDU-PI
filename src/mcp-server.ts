@@ -551,6 +551,42 @@ export const TOOLS = [
 			required: ["mode"],
 		},
 	},
+	{
+		name: "idu_machine_disk_map",
+		description:
+			"Serves the RAM-only Floorplan HTML disk map (127.0.0.1, zero temp files, 3m auto-close) for ambiguous disk nodes, or exports the compact JSON payload.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				focus: {
+					type: "string",
+					enum: ["ambiguous", "all", "duplicates", "cold", "caches"],
+					description: "Node focus filter (default 'ambiguous').",
+				},
+				node_ids: {
+					type: "array",
+					items: { type: "string" },
+					description: "Optional node IDs to isolate.",
+				},
+				cold_days: {
+					type: "number",
+					description: "Coldness mtime threshold in days (default 180).",
+				},
+				open_browser: {
+					type: "boolean",
+					description: "Open default browser automatically (default true).",
+				},
+				export_only: {
+					type: "boolean",
+					description: "Return compact JSON payload without binding a port.",
+				},
+				idle_timeout_ms: {
+					type: "number",
+					description: "Auto-shutdown idle timeout in ms (default 180000).",
+				},
+			},
+		},
+	},
 ];
 
 export function validateToolInput(

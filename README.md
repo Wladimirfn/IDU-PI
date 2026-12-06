@@ -220,7 +220,7 @@ definido, el arnés hereda la configuración por defecto del CLI o el sufijo del
 
 ## Herramientas MCP
 
-El servidor de `dist/src/mcp-server.js` expone **17 herramientas** optimizadas para mínimo
+El servidor de `dist/src/mcp-server.js` expone **18 herramientas** optimizadas para mínimo
 consumo de contexto:
 
 | Herramienta | Qué hace |
@@ -242,6 +242,7 @@ consumo de contexto:
 | `idu_machine_status` | Ecosistema de la máquina: hardware, RAM/GPU, sesiones, clasificación en 8 niveles y residuales |
 | `idu_machine_claim` | Check-in de sesión y leases de proceso/puerto/artefacto |
 | `idu_machine_reap` | Plan efímero y reclamación segura con revalidación de identidad y escalera de kill |
+| `idu_machine_disk_map` | Mapa HTML Floorplan en RAM (`127.0.0.1`, cero temporales, autocierre 3m) para nodos ambiguos del disco |
 
 ---
 

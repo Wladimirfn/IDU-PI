@@ -15,6 +15,7 @@ import {
 } from "./fleets.js";
 import { CrossCliProcessManager } from "./process-manager.js";
 import { buildMachineStatusSnapshot, type MachineStatusSnapshot } from "./ecosystem/status.js";
+import { startDiskMapServer, type RunningDiskMapServer } from "./ecosystem/disk/map.js";
 import { canonicalHarnessName } from "./session-policy.js";
 import {
 	runCreateAgentAction,
@@ -109,6 +110,7 @@ export interface AgentTuiState {
 	scrollOffset: number;
 	view: AgentTuiView;
 	lastReloadedAt?: string;
+	diskMapBanner?: string;
 }
 
 export interface TuiKeyEvent {
@@ -373,7 +375,8 @@ export type TuiReducerOutcome =
 	| { action: "manage-fleets"; state: AgentTuiState }
 	| { action: "create-agent"; state: AgentTuiState }
 	| { action: "delete-agent"; state: AgentTuiState }
-	| { action: "migrate-slots"; state: AgentTuiState };
+	| { action: "migrate-slots"; state: AgentTuiState }
+	| { action: "open-disk-map"; state: AgentTuiState };
 
 export function reduceTuiState(
 	state: AgentTuiState,
@@ -406,6 +409,9 @@ export function reduceTuiState(
 			action: "stay",
 			state: { ...state, view: state.view === "machine" ? "agents" : "machine" },
 		};
+	}
+	if (state.view === "machine" && (key.name === "d" || seq === "d" || seq === "D")) {
+		return { action: "open-disk-map", state };
 	}
 	if (key.name === "return" || key.name === "enter") {
 		return { action: "edit-model", state };
@@ -501,7 +507,7 @@ export function renderAgentTui(
 
 	const c = (code: string, text: string) => (useColor ? `${code}${text}${ANSI_RESET}` : text);
 	if (state.view === "machine") {
-		return renderMachineTui(snapshot, width, useColor);
+		return renderMachineTui(snapshot, width, useColor, state.diskMapBanner);
 	}
 	const homeShort = snapshot.profilesPath.replace(homedir(), "~");
 
@@ -602,6 +608,7 @@ function renderMachineTui(
 	snapshot: AgentTuiSnapshot,
 	width: number,
 	useColor: boolean,
+	diskMapBanner?: string,
 ): string {
 	const c = (code: string, text: string) => (useColor ? `${code}${text}${ANSI_RESET}` : text);
 	const out: string[] = [];
@@ -616,8 +623,11 @@ function renderMachineTui(
 	const machine = snapshot.machine;
 	if (!machine) {
 		out.push(c(ANSI_YELLOW, "Machine snapshot unavailable. Press r to reload."));
+		if (diskMapBanner) {
+			out.push(truncateVisible(c(ANSI_CYAN, `Floorplan: ${diskMapBanner}`), width));
+		}
 		out.push(c(ANSI_DIM, "─".repeat(width)));
-		out.push(truncateVisible(c(ANSI_DIM, "m Volver · r Recargar · q Salir"), width));
+		out.push(truncateVisible(c(ANSI_DIM, "m Volver · d Mapa disco · r Recargar · q Salir"), width));
 		return out.join("\n");
 	}
 
@@ -718,8 +728,17 @@ function renderMachineTui(
 		out.push(truncateVisible(c(ANSI_YELLOW, `Warning: ${warning}`), width));
 	}
 
+	if (diskMapBanner) {
+		out.push(truncateVisible(c(ANSI_CYAN, `Floorplan: ${diskMapBanner}`), width));
+	}
+
 	out.push(c(ANSI_DIM, "─".repeat(width)));
-	out.push(truncateVisible(c(ANSI_DIM, "m Volver al listado de agentes · r Recargar · q Salir"), width));
+	out.push(
+		truncateVisible(
+			c(ANSI_DIM, "m Volver al listado de agentes · d Mapa de disco (Floorplan) · r Recargar · q Salir"),
+			width,
+		),
+	);
 	return out.join("\n");
 }
 
@@ -813,6 +832,7 @@ export async function runAgentsTui(options: { plain?: boolean; json?: boolean; f
 	let state = createTuiState();
 	let cleanupDone = false;
 	let modalBusy = false;
+	let activeDiskMap: RunningDiskMapServer | null = null;
 
 	const draw = () => {
 		const width = stdout.columns || 100;
@@ -850,6 +870,56 @@ export async function runAgentsTui(options: { plain?: boolean; json?: boolean; f
 			}
 			if (outcome.action === "stay") {
 				draw();
+				return;
+			}
+			if (outcome.action === "open-disk-map") {
+				if (activeDiskMap) {
+					state = {
+						...state,
+						diskMapBanner: `activo en ${activeDiskMap.url} (auto-cierra al confirmar o en 3m)`,
+					};
+					draw();
+					return;
+				}
+				state = { ...state, diskMapBanner: "levantando mapa Floorplan en RAM..." };
+				draw();
+				try {
+					const running = await startDiskMapServer({
+						focus: "ambiguous",
+						openBrowser: true,
+						unref: true,
+						source: "floorplan-ui",
+					});
+					activeDiskMap = running;
+					state = {
+						...state,
+						diskMapBanner: running.browserOpened
+							? `abierto en ${running.url} (${running.payload.nodes.length} nodos · auto-cierra 3m)`
+							: `listo en ${running.url} (${running.payload.nodes.length} nodos · abrí en navegador)`,
+					};
+					draw();
+					void running.done.then((doneOutcome) => {
+						if (activeDiskMap === running) activeDiskMap = null;
+						if (cleanupDone) return;
+						if (doneOutcome.reason === "decided" && doneOutcome.result) {
+							const r = doneOutcome.result;
+							const planNote = r.plan ? ` · plan ${r.plan.planToken}` : "";
+							state = {
+								...state,
+								diskMapBanner: `guardado (keep=${r.exclusionsAdded.length}, plan=${r.plan?.items.length ?? 0}${planNote}) · servidor cerrado`,
+							};
+						} else {
+							state = { ...state, diskMapBanner: `servidor cerrado (${doneOutcome.reason})` };
+						}
+						draw();
+					});
+				} catch (err) {
+					state = {
+						...state,
+						diskMapBanner: `error al abrir mapa: ${err instanceof Error ? err.message : String(err)}`,
+					};
+					draw();
+				}
 				return;
 			}
 
@@ -915,6 +985,11 @@ export async function runAgentsTui(options: { plain?: boolean; json?: boolean; f
 		const finish = () => {
 			if (cleanupDone) return;
 			cleanupDone = true;
+			if (activeDiskMap) {
+				const toClose = activeDiskMap;
+				activeDiskMap = null;
+				void toClose.close();
+			}
 			stdin.off("keypress", onKeypress);
 			stdout.off("resize", onResize);
 			process.off("SIGINT", onSignal);
