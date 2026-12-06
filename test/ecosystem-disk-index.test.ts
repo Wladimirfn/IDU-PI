@@ -380,3 +380,67 @@ test("a circular symlink is recorded but never followed", async (t) => {
 	assert.equal(link?.entry_type, "symlink");
 	assert.ok(dirs <= 3, "the cycle must not be traversed repeatedly");
 });
+
+// --- Stale-entry pruning on a completed full scan ---
+
+test("a completed scan prunes index rows for files deleted since the previous scan", async () => {
+	const home = makeTemp("idu-disk-prune-");
+	const dbPath = dbPathFor(home);
+	const root = join(home, "prune");
+	mkdirSync(root, { recursive: true });
+
+	const keepPath = join(root, "keep.txt");
+	const removedPath = join(root, "removed.txt");
+	writeFileSync(keepPath, "keep");
+	writeFileSync(removedPath, "remove");
+
+	const first = await scanSection({ rootPath: root, volId: "TEST", dbPath });
+	assert.equal(first.status, "complete");
+
+	// Ensure the second scan's start timestamp is strictly newer than the rows
+	// written by the first scan, so `last_seen_ms < scanStartedAt` is stable.
+	await delay(15);
+	rmSync(removedPath);
+
+	const second = await scanSection({ rootPath: root, volId: "TEST", dbPath });
+	assert.equal(second.status, "complete");
+
+	const handle = openDiskIndex({ dbPath });
+	const paths = (
+		handle.db.prepare("SELECT path FROM entries").all() as Array<{ path: string }>
+	).map((row) => row.path);
+	handle.close();
+
+	assert.ok(paths.includes(resolve(keepPath)), "unchanged file stays indexed");
+	assert.ok(!paths.includes(resolve(removedPath)), "deleted file is pruned from the index");
+});
+
+// --- Admission-driven pause ---
+
+test("scanPaused in pressure-state.json cleanly cancels the scan with cancelled status", async () => {
+	const home = makeTemp("idu-disk-paused-");
+	const dbPath = dbPathFor(home);
+	const root = join(home, "paused");
+	mkdirSync(join(root, "sub"), { recursive: true });
+	writeFileSync(join(root, "sub", "a.txt"), "a");
+
+	mkdirSync(join(home, "ecosystem"), { recursive: true });
+	writeFileSync(
+		join(home, "ecosystem", "pressure-state.json"),
+		JSON.stringify({
+			ramHighSinceMs: null,
+			gpuHotSinceMs: null,
+			lastEvaluatedAt: Date.now(),
+			scanPaused: true,
+		}),
+		"utf8",
+	);
+
+	const result = await scanSection({ rootPath: root, volId: "TEST", dbPath, iduHome: home });
+	assert.equal(result.status, "cancelled");
+
+	const handle = openDiskIndex({ dbPath });
+	const state = getScanStates(handle.db).find((s) => s.sectionPath === resolve(root));
+	handle.close();
+	assert.equal(state?.status, "cancelled");
+});

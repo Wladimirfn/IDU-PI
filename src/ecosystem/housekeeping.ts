@@ -34,9 +34,23 @@ import { getIduHome } from "../config-defaults.js";
 import { errorCode, errorMessage } from "../errors.js";
 import { readJsonFile, writeJsonAtomic } from "../json-file.js";
 import { reclaimStaleLock } from "../session-lock.js";
+import { compactRegistry } from "./registry.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
 const MI_B = 1024 * 1024;
+
+/**
+ * A declared running/pending run is treated as active while it started within
+ * this window and its PID is alive. Past it, a live PID may be a recycled one.
+ */
+const RUNNING_GRACE_MS = 4 * HOUR_MS;
+
+/** Hard cap: a declared run older than this with no closed-log marker is stale. */
+const RUNNING_HARD_CAP_MS = 24 * HOUR_MS;
+
+/** A run with no PID at all is only trustworthy while it is this fresh. */
+const MISSING_PID_FRESH_MS = 5 * 60 * 1000;
 
 export interface HousekeepingPolicy {
 	/** Prune logs whose completed run is older than this. */
@@ -80,6 +94,8 @@ export interface HousekeepingOptions extends Partial<HousekeepingPolicy> {
 	/** Nested form; takes precedence over policy fields set directly. */
 	policy?: Partial<HousekeepingPolicy>;
 	now?: () => number;
+	/** Grace window for treating a freshly declared run as active (default 4 h). */
+	maxRunningGraceMs?: number;
 	/** Injectable PID liveness probe (defaults to `process.kill(pid, 0)`). */
 	isPidAlive?: (pid: number) => boolean;
 	/**
@@ -270,28 +286,84 @@ function loadSessions(
 	return sessions;
 }
 
-function collectPids(record: Record<string, unknown>, into: Set<number>): void {
-	for (const key of ["pid", "runnerPid"]) {
-		const pid = parsePid(record[key]);
-		if (pid !== null) into.add(pid);
+function recordStartMs(record: Record<string, unknown>): number | null {
+	for (const key of ["startedAt", "createdAt", "updatedAt"]) {
+		const value = record[key];
+		if (typeof value !== "string") continue;
+		const parsed = Date.parse(value);
+		if (Number.isFinite(parsed)) return parsed;
+	}
+	return null;
+}
+
+/** True only when the run's own log tail ends with the closed-process marker. */
+function runLogClosed(
+	record: Record<string, unknown>,
+	home: string,
+	runId: string,
+): boolean {
+	const logPath =
+		typeof record.logPath === "string" && record.logPath.length > 0
+			? record.logPath
+			: join(home, "logs", `${runId}.log`);
+	if (!existsSync(logPath)) return false;
+	try {
+		const tail = readFileTail(logPath, 1024);
+		const lines = tail
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.filter((line) => line.length > 0);
+		const last = lines[lines.length - 1] ?? "";
+		return /PROCESS CLOSED WITH CODE/i.test(last);
+	} catch {
+		return false;
 	}
 }
 
-function recordHasLivePid(
+/**
+ * Decides whether a *declared* running/pending run may still be active.
+ *
+ * Terminal runs are never passed here: they already finished, so any live PID
+ * at their old number is a recycled PID. For declared runs:
+ * - fresh (<= grace) with a live PID, or with no PID at all and only minutes old;
+ * - a live PID, no closed-log marker, and younger than the hard cap.
+ *
+ * Only when this returns true are the run and its live PIDs protected. Old
+ * crashed runs therefore stop inflating `skippedActive` and stop protecting
+ * locks or runtime files forever.
+ */
+function declaredRunIsActive(
 	record: Record<string, unknown>,
+	runId: string,
+	home: string,
+	nowMs: number,
 	isPidAlive: (pid: number) => boolean,
-	into: Set<number>,
-): boolean {
-	let alive = false;
+	graceMs: number,
+): { active: boolean; alivePids: number[] } {
+	const startMs = recordStartMs(record);
+	const alivePids: number[] = [];
+	let hasPid = false;
 	for (const key of ["pid", "runnerPid"]) {
 		const pid = parsePid(record[key]);
 		if (pid === null) continue;
-		if (isPidAlive(pid)) {
-			alive = true;
-			into.add(pid);
-		}
+		hasPid = true;
+		if (isPidAlive(pid)) alivePids.push(pid);
 	}
-	return alive;
+	if (startMs === null) return { active: false, alivePids };
+	const ageMs = nowMs - startMs;
+
+	if (ageMs <= graceMs) {
+		if (alivePids.length > 0) return { active: true, alivePids };
+		if (!hasPid && ageMs <= MISSING_PID_FRESH_MS) return { active: true, alivePids };
+	}
+	if (
+		alivePids.length > 0 &&
+		ageMs < RUNNING_HARD_CAP_MS &&
+		!runLogClosed(record, home, runId)
+	) {
+		return { active: true, alivePids };
+	}
+	return { active: false, alivePids };
 }
 
 function runtimeRunId(name: string): { runId: string; kind: string } | null {
@@ -494,6 +566,7 @@ function pruneLogsAndRuntime(
 	dryRun: boolean,
 	sessions: Map<string, SessionInfo>,
 	protectedRunIds: Set<string>,
+	crashedRunIds: Set<string>,
 	report: HousekeepingReport,
 ): void {
 	const logsDir = join(home, "logs");
@@ -520,7 +593,10 @@ function pruneLogsAndRuntime(
 			const info = sessions.get(entry.runId);
 			if (!info) return false;
 			const status = typeof info.record.status === "string" ? info.record.status : "";
-			return TERMINAL_STATUSES.has(status);
+			if (TERMINAL_STATUSES.has(status)) return true;
+			// A declared run that failed the activity check is a crashed run:
+			// its log is no longer protected and becomes eligible for retention.
+			return crashedRunIds.has(entry.runId);
 		})
 		.map((entry) => {
 			const info = sessions.get(entry.runId);
@@ -634,6 +710,12 @@ export interface JsonlCompactionContext {
 export interface CompactJsonlOptions {
 	filePath: string;
 	shouldKeep: (record: JsonlRecord, context: JsonlCompactionContext) => boolean;
+	/**
+	 * Identity of a record for last-wins replay. Defaults to `claimId` then
+	 * `sessionId`, the append-only registry keys. Records without a key are
+	 * never collapsed.
+	 */
+	keyOf?: (record: JsonlRecord) => string | null;
 	/** Compact only when the file is larger than this. 0 forces compaction. */
 	maxBytes?: number;
 	nowMs?: number;
@@ -648,6 +730,18 @@ export interface JsonlCompactionResult {
 	keptRecords: number;
 	droppedRecords: number;
 	bytesFreed: number;
+}
+
+/**
+ * Default append-only identity: claims replay by `claimId`, sessions by
+ * `sessionId`. Compaction must replay last-wins on this key before filtering,
+ * otherwise an older "open" line survives after its "released" line is dropped
+ * and the released claim is resurrected in `loadRegistryState`.
+ */
+function defaultJsonlRecordKey(record: JsonlRecord): string | null {
+	if (typeof record.claimId === "string") return `claim:${record.claimId}`;
+	if (typeof record.sessionId === "string") return `session:${record.sessionId}`;
+	return null;
 }
 
 function timestampOf(record: JsonlRecord, keys: string[]): number | null {
@@ -790,8 +884,12 @@ export function compactJsonlFile(
 	}
 
 	const trailingNewline = raw.endsWith("\n");
-	const keptLines: string[] = [];
-	let droppedRecords = 0;
+	// Replay last-wins on the record identity BEFORE filtering. A claim log can
+	// hold `open` then `released` lines for the same claimId; filtering line by
+	// line would drop `released` and keep `open`, resurrecting the claim after
+	// compaction. Unparseable/unique lines are preserved verbatim.
+	const replay = new Map<string, { line: string; record: JsonlRecord | null }>();
+	let uniqueSeq = 0;
 	for (const line of raw.split(/\r?\n/)) {
 		if (line.trim().length === 0) continue;
 		let record: JsonlRecord | null = null;
@@ -803,8 +901,21 @@ export function compactJsonlFile(
 		} catch {
 			record = null;
 		}
-		if (record === null || options.shouldKeep(record, context)) {
-			keptLines.push(line);
+		if (record === null) {
+			replay.set(`\u0000raw:${uniqueSeq++}`, { line, record: null });
+			continue;
+		}
+		const key = options.keyOf
+			? options.keyOf(record)
+			: defaultJsonlRecordKey(record);
+		replay.set(key ?? `\u0000seq:${uniqueSeq++}`, { line, record });
+	}
+
+	const keptLines: string[] = [];
+	let droppedRecords = 0;
+	for (const entry of replay.values()) {
+		if (entry.record === null || options.shouldKeep(entry.record, context)) {
+			keptLines.push(entry.line);
 		} else {
 			droppedRecords += 1;
 		}
@@ -896,25 +1007,45 @@ export async function runHousekeeping(
 
 	const sessions = loadSessions(home, report);
 	const protectedRunIds = new Set<string>();
+	const crashedRunIds = new Set<string>();
 	const protectedPids = new Set<number>();
+	const graceMs = options.maxRunningGraceMs ?? RUNNING_GRACE_MS;
 
 	for (const [runId, info] of sessions) {
 		const status = typeof info.record.status === "string" ? info.record.status : "";
-		const declaredActive = status === "running" || status === "pending";
-		const livePid = recordHasLivePid(info.record, isPidAlive, protectedPids);
-		if (declaredActive || livePid) {
+		// Terminal/ended runs are never active: a live PID at their old number
+		// is a recycled PID and must not protect logs, runtime files or locks.
+		if (status !== "running" && status !== "pending") continue;
+		const { active, alivePids } = declaredRunIsActive(
+			info.record,
+			runId,
+			home,
+			nowMs,
+			isPidAlive,
+			graceMs,
+		);
+		if (active) {
 			protectedRunIds.add(runId);
-			collectPids(info.record, protectedPids);
+			for (const pid of alivePids) protectedPids.add(pid);
+		} else {
+			// Declared but not active: a crashed/stale run. Its log becomes
+			// eligible for retention instead of inflating `skippedActive`.
+			crashedRunIds.add(runId);
 		}
 	}
 
 	// A live runtime pid file protects a run even when its session record is
-	// missing or was never written.
+	// missing or was never written. A run already known to be terminal is
+	// exempt: the pid file is stale and its PID may have been recycled.
 	const runtimeDir = join(home, "runtime");
 	for (const name of readdirSafe(runtimeDir)) {
 		const parsed = runtimeRunId(name);
 		if (!parsed) continue;
 		if (parsed.kind !== "pid" && parsed.kind !== "runner.pid") continue;
+		const session = sessions.get(parsed.runId);
+		const sessionStatus =
+			session && typeof session.record.status === "string" ? session.record.status : "";
+		if (TERMINAL_STATUSES.has(sessionStatus)) continue;
 		let pid: number | null = null;
 		try {
 			pid = parsePid(Number(readFileSync(join(runtimeDir, name), "utf8").trim()));
@@ -931,31 +1062,69 @@ export async function runHousekeeping(
 
 	pruneLocks(home, policy, nowMs, dryRun, isPidAlive, protectedPids, report);
 	pruneProfileBackups(home, policy, dryRun, report);
-	pruneLogsAndRuntime(home, policy, nowMs, dryRun, sessions, protectedRunIds, report);
+	pruneLogsAndRuntime(
+		home,
+		policy,
+		nowMs,
+		dryRun,
+		sessions,
+		protectedRunIds,
+		crashedRunIds,
+		report,
+	);
 
 	const ecosystemDir = join(home, "ecosystem");
-	const jsonlFiles: Array<{ filePath: string; shouldKeep: CompactJsonlOptions["shouldKeep"] }> = [
-		{ filePath: join(ecosystemDir, "sessions.jsonl"), shouldKeep: shouldKeepSessionRecord },
-		{ filePath: join(ecosystemDir, "claims.jsonl"), shouldKeep: (record) => shouldKeepClaimRecord(record) },
+	const sessionsLog = join(ecosystemDir, "sessions.jsonl");
+	const claimsLog = join(ecosystemDir, "claims.jsonl");
+	const jsonlTargets: Array<{ filePath: string; shouldKeep: CompactJsonlOptions["shouldKeep"] }> = [
+		{ filePath: sessionsLog, shouldKeep: shouldKeepSessionRecord },
+		{ filePath: claimsLog, shouldKeep: (record) => shouldKeepClaimRecord(record) },
 	];
-	for (const file of jsonlFiles) {
-		if (!existsSync(file.filePath)) continue;
+	const oversized = jsonlTargets.filter(
+		(file) => existsSync(file.filePath) && sizeOf(file.filePath) > policy.jsonlMaxBytes,
+	);
+
+	if (oversized.length > 0) {
 		try {
-			const result = compactJsonlFile({
-				filePath: file.filePath,
-				shouldKeep: file.shouldKeep,
-				maxBytes: policy.jsonlMaxBytes,
-				nowMs,
-				maxRecordAgeMs: policy.maxLogAgeDays * DAY_MS,
-				dryRun,
-				staleLockMaxAgeMs: policy.staleLockMaxAgeMs,
-			});
-			if (result.compacted) {
-				report.jsonlCompacted += 1;
-				report.reclaimedBytes += result.bytesFreed;
+			if (dryRun) {
+				// Preview only: replay-and-filter in memory so the reported bytes
+				// are accurate and neither JSONL file is rewritten.
+				for (const file of oversized) {
+					const result = compactJsonlFile({
+						filePath: file.filePath,
+						shouldKeep: file.shouldKeep,
+						maxBytes: policy.jsonlMaxBytes,
+						nowMs,
+						maxRecordAgeMs: policy.maxLogAgeDays * DAY_MS,
+						dryRun: true,
+						staleLockMaxAgeMs: policy.staleLockMaxAgeMs,
+					});
+					if (result.compacted) {
+						report.jsonlCompacted += 1;
+						report.reclaimedBytes += result.bytesFreed;
+					}
+				}
+			} else {
+				// The canonical registry compactor replays last-wins per key and
+				// holds the single-writer lock, so a released claim can never be
+				// resurrected by dropping only its `releasedAt` line.
+				const before = new Map(
+					oversized.map((file) => [file.filePath, sizeOf(file.filePath)]),
+				);
+				const result = compactRegistry({ iduHome: home, now: nowFn });
+				if (result.reason !== "locked") {
+					for (const file of oversized) {
+						const previous = before.get(file.filePath) ?? 0;
+						const next = existsSync(file.filePath) ? sizeOf(file.filePath) : 0;
+						if (next < previous) {
+							report.jsonlCompacted += 1;
+							report.reclaimedBytes += previous - next;
+						}
+					}
+				}
 			}
 		} catch (err) {
-			report.errors.push(`jsonl ${file.filePath}: ${errorMessage(err)}`);
+			report.errors.push(`jsonl compaction: ${errorMessage(err)}`);
 		}
 	}
 

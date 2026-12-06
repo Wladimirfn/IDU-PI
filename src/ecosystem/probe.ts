@@ -85,6 +85,39 @@ function volumeSetKey(ids: string[]): string {
 	return [...ids].sort().join("|");
 }
 
+interface EcosystemConfigFile {
+	ecosystem?: {
+		roleOverrides?: VolumeRoleOverrides;
+		thresholdOverrides?: ThresholdOverrides;
+	};
+}
+
+/**
+ * Explicit call arguments win. When a caller does not pass them, read the
+ * optional `ecosystem.roleOverrides` / `ecosystem.thresholdOverrides` from
+ * `<iduHome>/config.json` so machine owners can pin roles and thresholds
+ * without editing every call site. Purely best-effort.
+ */
+function resolveProbeOverrides(options: HardwareProfileOptions): {
+	roleOverrides?: VolumeRoleOverrides;
+	thresholdOverrides?: ThresholdOverrides;
+} {
+	let roleOverrides = options.roleOverrides;
+	let thresholdOverrides = options.thresholdOverrides;
+	if (roleOverrides && thresholdOverrides) return { roleOverrides, thresholdOverrides };
+
+	const config = readJsonFile<EcosystemConfigFile>(
+		join(options.iduHome ?? getIduHome(), "config.json"),
+	);
+	if (!roleOverrides && config?.ecosystem?.roleOverrides) {
+		roleOverrides = config.ecosystem.roleOverrides;
+	}
+	if (!thresholdOverrides && config?.ecosystem?.thresholdOverrides) {
+		thresholdOverrides = config.ecosystem.thresholdOverrides;
+	}
+	return { roleOverrides, thresholdOverrides };
+}
+
 /**
  * Returns the machine's HardwareProfile (persisted in hardware_profile.json) merged
  * with fresh live metrics. Automatically re-probes static hardware when:
@@ -100,6 +133,7 @@ export async function getHardwareProfile(
 	const nowFn = options.now ?? Date.now;
 	const nowMs = nowFn();
 	const profilePath = getHardwareProfilePath(options.iduHome);
+	const overrides = resolveProbeOverrides(options);
 
 	const live = await getLiveSnapshot({
 		adapter,
@@ -133,8 +167,8 @@ export async function getHardwareProfile(
 					memory: live.memory,
 					gpus: live.gpus.length > 0 ? live.gpus : cached.gpus,
 					volumes: mergedVolumes,
-					volumeRoles: assignVolumeRoles(mergedVolumes, options.roleOverrides),
-					thresholds: computeRelativeThresholds(options.thresholdOverrides),
+					volumeRoles: assignVolumeRoles(mergedVolumes, overrides.roleOverrides),
+					thresholds: computeRelativeThresholds(overrides.thresholdOverrides),
 				};
 			}
 		}
@@ -151,8 +185,8 @@ export async function getHardwareProfile(
 		memory: live.memory,
 		gpus: live.gpus.length > 0 ? live.gpus : raw.gpus,
 		volumes: raw.volumes,
-		volumeRoles: assignVolumeRoles(raw.volumes, options.roleOverrides),
-		thresholds: computeRelativeThresholds(options.thresholdOverrides),
+		volumeRoles: assignVolumeRoles(raw.volumes, overrides.roleOverrides),
+		thresholds: computeRelativeThresholds(overrides.thresholdOverrides),
 	};
 
 	writeJsonAtomic(profilePath, profile);
