@@ -154,10 +154,10 @@ idu-pi security-scan --diff
 
 ## Skills incluidas y skills externas
 
-`node scripts/install.mjs` (vía [scripts/install-protocol-skill.mjs](scripts/install-protocol-skill.mjs)) sincroniza e instala automáticamente las **22 skills incluidas en el repositorio** (`skills-bundle/`, espejadas byte-a-byte en `.agents/skills/` y `.pi/skills/`) en los 9 harnesses detectados (`opencode`, `claude`, `pi`, `gemini`, `antigravity-cli`, `antigravity`, `codex`, `qwen`, `agents`):
+`node scripts/install.mjs` (vía [scripts/install-protocol-skill.mjs](scripts/install-protocol-skill.mjs)) sincroniza e instala automáticamente las **24 skills incluidas en el repositorio** (`skills-bundle/`, espejadas byte-a-byte en `.agents/skills/` y `.pi/skills/`) en los 9 harnesses detectados (`opencode`, `claude`, `pi`, `gemini`, `antigravity-cli`, `antigravity`, `codex`, `qwen`, `agents`):
 
 - **Orquestación, calidad y desarrollo (10):** `idu-pi-parent-protocol`, `security-audit-practice`, `codebase-audit-pre-push`, `bug-hunter`, `mcp-work-discipline`, `performance-optimizer`, `project-understanding`, `technical-change-tracker`, `jq`, `skill-check`.
-- **Web, diseño, 3D, video y audio (12):** `web-craft`, `kanagawa-html`, `soul-icons`, `shader-fx`, `video-production`, `blender-cinematic`, `remotion-engine`, `python-manim`, `story-continuity`, `higgsfield-scene`, `voice-narration`, `music-composition`.
+- **Web, diseño, 3D, video y audio (14):** `web-craft`, `kanagawa-html`, `soul-icons`, `shader-fx`, `video-production`, `blender-cinematic`, `remotion-engine`, `conversational-explainer`, `youtube-thumbnail`, `python-manim`, `story-continuity`, `higgsfield-scene`, `voice-narration`, `music-composition`.
 
 ### Skills externas (no incluidas en este repositorio)
 
