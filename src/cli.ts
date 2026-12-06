@@ -1120,6 +1120,9 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi machine heartbeat --session <id>    Refresh a session heartbeat");
 	out("  idu-pi machine release --session <id> [--claim-id <id> | --all]");
 	out("  idu-pi machine disk <scan|refresh|status>  Metadata-only disk index scanner & section refresh");
+	out("  idu-pi machine disk query [--top-heavy|--duplicates|--caches|--stale-repos] [--cold-days <n>] AI-first disk queries");
+	out("  idu-pi machine disk report [--cold-days <n>] [--include-duplicates]  Advisory L1/L2/L3 disk report");
+	out("  idu-pi machine disk organize [--cold-days <n>]  Advisory organize report with placement proposals");
 	out("  idu-pi machine startup audit [--json]      Read-only third-party background startup audit");
 	out("  idu-pi machine startup disable <id> [--dry-run|--apply] Reversible user-scope disable (dry-run by default)");
 	out("  idu-pi machine startup restore <id|all>    Restore disabled startup entries from rollback.json");

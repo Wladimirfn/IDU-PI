@@ -12,6 +12,14 @@ import {
 } from "./registry.js";
 import { evaluateDiskAlert } from "./roles.js";
 import { getScanStates, openDiskIndex, resolveDiskIndexPath } from "./disk/index.js";
+import {
+	queryColdCandidates,
+	queryDuplicatedKnownFolders,
+	queryLargestDirectories,
+	queryStaleGitRepos,
+	queryToolCaches,
+} from "./disk/query.js";
+import { buildDiskOrganizeReport, buildPlacementProposals } from "./disk/organize.js";
 import { getDefaultPrioritySections, refreshSection, scanSection } from "./disk/scan.js";
 import {
 	auditStartupEntries,
@@ -66,6 +74,12 @@ function printMachineUsage(): void {
 			"  idu-pi machine disk scan [--path <dir>] [--json]     Index a directory section (metadata only)",
 			"  idu-pi machine disk refresh --path <dir> [--json]    Incrementally refresh an indexed section",
 			"  idu-pi machine disk status [--json]                  Show indexed sections and totals",
+			"  idu-pi machine disk query [--top-heavy] [--duplicates] [--cold-days <n>] [--caches] [--stale-repos] [--json]",
+			"                                                       AI-first structured queries over the disk index",
+			"  idu-pi machine disk report [--cold-days <n>] [--include-duplicates] [--json]",
+			"                                                       Advisory L1/L2/L3 disk report (never deletes files)",
+			"  idu-pi machine disk organize [--cold-days <n>] [--json]",
+			"                                                       Advisory organize report with placement proposals",
 			"  idu-pi machine startup audit [--json]     Read-only third-party background startup audit",
 			"  idu-pi machine startup disable <id> [--dry-run] [--apply] [--json]",
 			"                                            Reversible user-scope disable (rollback.json; dry-run by default)",
@@ -752,7 +766,157 @@ async function runMachineDiskCli(args: string[], asJson: boolean): Promise<void>
 		return;
 	}
 
+	if (action === "query") {
+		const handle = openDiskIndex({});
+		try {
+			const coldDays = parseOptionalInt(args, "--cold-days");
+			if (!coldDays.ok) {
+				console.error(coldDays.message);
+				process.exit(1);
+			}
+			const wantTopHeavy = args.includes("--top-heavy");
+			const wantDuplicates = args.includes("--duplicates");
+			const wantCaches = args.includes("--caches");
+			const wantStaleRepos = args.includes("--stale-repos");
+			const showAll =
+				!wantTopHeavy && !wantDuplicates && !wantCaches && !wantStaleRepos && coldDays.value === undefined;
+
+			const payload: Record<string, unknown> = { dbPath: handle.dbPath };
+			if (showAll || wantTopHeavy) {
+				payload.largestDirectories = queryLargestDirectories(handle.db, { limit: 20, minBytes: 1 });
+			}
+			if (showAll || wantDuplicates) {
+				payload.duplicatedKnownFolders = queryDuplicatedKnownFolders(handle.db);
+			}
+			if (showAll || wantCaches) {
+				payload.toolCaches = queryToolCaches(handle.db);
+			}
+			if (showAll || wantStaleRepos) {
+				payload.staleGitRepos = await queryStaleGitRepos(handle.db, {});
+			}
+			if (coldDays.value !== undefined) {
+				payload.coldCandidates = queryColdCandidates(handle.db, { olderThanDays: coldDays.value });
+			}
+
+			if (asJson) {
+				console.log(JSON.stringify(payload, null, 2));
+				return;
+			}
+			printDiskQuerySummary(payload);
+			return;
+		} finally {
+			handle.close();
+		}
+	}
+
+	if (action === "report" || action === "organize") {
+		const coldDays = parseOptionalInt(args, "--cold-days");
+		if (!coldDays.ok) {
+			console.error(coldDays.message);
+			process.exit(1);
+		}
+		const handle = openDiskIndex({});
+		try {
+			const report = await buildDiskOrganizeReport({
+				db: handle.db,
+				coldDays: coldDays.value,
+				includeDuplicates: args.includes("--include-duplicates"),
+			});
+			if (action === "organize") {
+				const profile = await getHardwareProfile({});
+				report.placementProposals = buildPlacementProposals({
+					caches: report.toolCaches,
+					volumes: profile.volumes,
+					volumeRoles: profile.volumeRoles,
+					projectVolumeIds: profile.volumeRoles.primaryOs ? [profile.volumeRoles.primaryOs] : [],
+					platform: profile.platform,
+				}).proposals;
+			}
+
+			if (asJson) {
+				console.log(JSON.stringify(report, null, 2));
+				return;
+			}
+			printDiskReportSummary(report, action);
+			return;
+		} finally {
+			handle.close();
+		}
+	}
+
 	console.error(`Unknown machine disk subcommand: ${action}`);
 	printMachineUsage();
 	process.exit(1);
+}
+
+function printDiskQuerySummary(payload: Record<string, unknown>): void {
+	console.log(`Disk query · db=${payload.dbPath as string}`);
+	const largest = payload.largestDirectories as
+		| { scannedAt: string | null; directories: Array<{ path: string; sizeBytes: number }> }
+		| undefined;
+	if (largest) {
+		console.log(`  Largest directories (scanned ${largest.scannedAt ?? "unknown"}):`);
+		for (const dir of largest.directories) {
+			console.log(`    ${formatBytes(dir.sizeBytes).padStart(10)}  ${dir.path}`);
+		}
+	}
+	const dupes = payload.duplicatedKnownFolders as
+		| Array<{ kind: string; copyCount: number }>
+		| undefined;
+	if (dupes) {
+		console.log(`  Duplicated known folders: ${dupes.length}`);
+		for (const group of dupes) {
+			console.log(`    ${group.kind}: ${group.copyCount} copies`);
+		}
+	}
+	const caches = payload.toolCaches as
+		| Array<{ tool: string; cacheKind: string; sizeBytes: number; rootPath: string }>
+		| undefined;
+	if (caches) {
+		console.log(`  Tool caches: ${caches.length}`);
+		for (const cache of caches) {
+			console.log(
+				`    ${formatBytes(cache.sizeBytes).padStart(10)}  ${cache.tool} [${cache.cacheKind}] ${cache.rootPath}`,
+			);
+		}
+	}
+	const stale = payload.staleGitRepos as
+		| { repos: Array<{ repoPath: string }> }
+		| undefined;
+	if (stale) {
+		console.log(`  Stale git repos: ${stale.repos.length}`);
+		for (const repo of stale.repos) console.log(`    ${repo.repoPath}`);
+	}
+	const cold = payload.coldCandidates as
+		| { olderThanDays: number; totalBytes: number; candidates: Array<unknown> }
+		| undefined;
+	if (cold) {
+		console.log(
+			`  Cold candidates (≥${cold.olderThanDays}d by mtime): ${cold.candidates.length} · ${formatBytes(cold.totalBytes)}`,
+		);
+	}
+}
+
+function printDiskReportSummary(
+	report: Awaited<ReturnType<typeof buildDiskOrganizeReport>>,
+	action: string,
+): void {
+	console.log(`Disk ${action} report (advisory only — no files are deleted)`);
+	console.log(
+		`  L1: ${report.l1.eligibleCount} auto-clean eligible · ${report.l1.advisoryCount} advisory · ${report.l1.deadSessionClaims.length} dead-session claim(s)`,
+	);
+	console.log(
+		`  L2: ${report.l2.enabled ? `${report.l2.duplicateGroups.length} duplicate group(s) · ${formatBytes(report.l2.wastedBytes)}` : "skipped"}`,
+	);
+	console.log(
+		`  L3: ${report.l3.candidates.length} cold candidate(s) · ${formatBytes(report.l3.totalBytes)} · coldVault=${report.l3.coldVault ?? "none"}`,
+	);
+	console.log(`  Duplicated known folders: ${report.duplicatedKnownFolders.length}`);
+	console.log(`  Stale git repos: ${report.staleGitRepos.length}`);
+	console.log(`  Placement proposals: ${report.placementProposals.length}`);
+	for (const proposal of report.placementProposals) {
+		const target = proposal.toPath ?? "in place";
+		const warning = proposal.crossVolumeHardlinkWarning ? " [hardlink warning]" : "";
+		console.log(`    ${proposal.tool}: ${target}${warning}`);
+	}
 }
