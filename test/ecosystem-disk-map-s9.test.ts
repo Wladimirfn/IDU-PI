@@ -1,0 +1,518 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { getLiveSnapshot } from "../src/ecosystem/probe.js";
+import { resolveEcosystemEnvOverrides } from "../src/ecosystem/env-overrides.js";
+import {
+	addDiskExclusions,
+	isPathExcluded,
+	loadDiskExclusions,
+	removeDiskExclusion,
+} from "../src/ecosystem/disk/exclusions.js";
+import { openDiskIndex, upsertEntriesBatch, upsertScanState } from "../src/ecosystem/disk/index.js";
+import { buildDiskOrganizeReport } from "../src/ecosystem/disk/organize.js";
+import { applyDiskPlan, processDiskDecisions, type DiskMapNodeRef } from "../src/ecosystem/disk/plan.js";
+import { buildDiskMapPayload, startDiskMapServer } from "../src/ecosystem/disk/map.js";
+import type { LiveSnapshot, OsAdapter } from "../src/ecosystem/types.js";
+import { buildWorkerSpawnEnv } from "../src/runner.js";
+import { createTuiState, reduceTuiState, renderAgentTui, type AgentTuiSnapshot } from "../src/tui.js";
+import { handleMcpMethod } from "../src/mcp-server.js";
+
+function makeTempHome(prefix = "idu-s9-"): string {
+	return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function sha256(text: string): string {
+	return createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
+}
+
+test("probe.ts deduplicates concurrent expired live snapshot probes into a single OS call", async () => {
+	const home = makeTempHome("idu-s9-probe-");
+	try {
+		let probeCalls = 0;
+		const adapter: OsAdapter = {
+			platform: "win32",
+			async probeStatic() {
+				throw new Error("not used");
+			},
+			async probeLive(): Promise<LiveSnapshot> {
+				probeCalls += 1;
+				await new Promise((r) => setTimeout(r, 40));
+				return {
+					schemaVersion: 1,
+					capturedAt: new Date().toISOString(),
+					bootId: "boot-1",
+					memory: { totalBytes: 16e9, availableBytes: 8e9, usedPercent: 50 },
+					cpuLoadPct: 12,
+					gpus: [],
+					volumes: [],
+				};
+			},
+			async inspectProcess() {
+				return null;
+			},
+			async listProcesses() {
+				return [];
+			},
+			async listListeningPorts() {
+				return [];
+			},
+		};
+
+		const [a, b, c] = await Promise.all([
+			getLiveSnapshot({ adapter, iduHome: home }),
+			getLiveSnapshot({ adapter, iduHome: home }),
+			getLiveSnapshot({ adapter, iduHome: home }),
+		]);
+		assert.equal(probeCalls, 1, "concurrent cold callers must share one in-flight probe");
+		assert.equal(a.bootId, "boot-1");
+		assert.equal(b.bootId, "boot-1");
+		assert.equal(c.bootId, "boot-1");
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("env-overrides injects copy-safe vars, blocks hardlink/security vars, checks mounted root, and respects explicit env", () => {
+	const home = makeTempHome("idu-s9-env-");
+	const scratchPath = join(home, "gradle-cache");
+	try {
+		writeFileSync(
+			join(home, "config.json"),
+			JSON.stringify({
+				ecosystem: {
+					envOverrides: {
+						GRADLE_USER_HOME: scratchPath,
+						PIP_CACHE_DIR: join(home, "pip-cache"),
+						PNPM_STORE_DIR: join(home, "pnpm-store"),
+						NODE_OPTIONS: "--require=/evil.js",
+						PATH: "/evil/bin",
+						HF_HOME: { value: join(home, "hf-cache"), enabled: false },
+						CARGO_HOME: "/unmounted-root-missing/cargo",
+					},
+				},
+			}),
+			"utf8",
+		);
+
+		const res = resolveEcosystemEnvOverrides({
+			iduHome: home,
+			existingEnv: { PIP_CACHE_DIR: "/already/set/by/project" },
+			isRootMounted: (root) => !root.startsWith("/unmounted-root-missing"),
+		});
+
+		assert.equal(res.applied.GRADLE_USER_HOME, scratchPath);
+		assert.equal(res.applied.PIP_CACHE_DIR, undefined);
+		assert.equal(res.applied.PNPM_STORE_DIR, undefined);
+		assert.equal(res.applied.NODE_OPTIONS, undefined);
+		assert.equal(res.applied.PATH, undefined);
+		assert.equal(res.applied.HF_HOME, undefined);
+
+		const byKey = new Map(res.skipped.map((s) => [s.key, s.reason]));
+		assert.equal(byKey.get("PIP_CACHE_DIR"), "already-set");
+		assert.equal(byKey.get("PNPM_STORE_DIR"), "hardlink-sensitive-blocked");
+		assert.equal(byKey.get("NODE_OPTIONS"), "security-blocked");
+		assert.equal(byKey.get("PATH"), "security-blocked");
+		assert.equal(byKey.get("HF_HOME"), "disabled");
+
+		// Runner integration: buildWorkerSpawnEnv merges copy-safe override without clobbering spec.env
+		const spawned = buildWorkerSpawnEnv(
+			{ harness: "pi", args: [], env: { PIP_CACHE_DIR: "/spec-wins" } },
+			{},
+			home,
+			home,
+		);
+		assert.equal(spawned.GRADLE_USER_HOME, scratchPath);
+		assert.equal(spawned.PIP_CACHE_DIR, "/spec-wins");
+		assert.equal(spawned.NODE_OPTIONS, undefined);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("disk exclusions store enforces path-separator boundaries and filters organize/map output", async () => {
+	const home = makeTempHome("idu-s9-excl-");
+	try {
+		const res = addDiskExclusions(
+			[{ path: "C:\\Users\\demo\\Data", kind: "cold-candidate", reason: "Keep forever" }],
+			{ iduHome: home, platform: "win32" },
+		);
+		assert.equal(res.added.length, 1);
+
+		const loaded = loadDiskExclusions({ iduHome: home, platform: "win32" });
+		assert.equal(isPathExcluded("c:\\users\\demo\\data", loaded, "win32"), true);
+		assert.equal(isPathExcluded("C:\\Users\\demo\\Data\\nested\\file.bin", loaded, "win32"), true);
+		assert.equal(isPathExcluded("C:\\Users\\demo\\DataArchive", loaded, "win32"), false);
+
+		// Verify organize filters out excluded cold candidate
+		const handle = openDiskIndex({ iduHome: home });
+		const oldMs = Date.now() - 250 * 24 * 60 * 60 * 1000;
+		try {
+			upsertEntriesBatch(handle.db, [
+				{
+					volId: "C:",
+					path: "C:\\Users\\demo\\Data\\old.zip",
+					parentPath: "C:\\Users\\demo\\Data",
+					name: "old.zip",
+					entryType: "file",
+					sizeBytes: 50_000,
+					allocBytes: 50_000,
+					mtimeMs: oldMs,
+					atimeMs: oldMs,
+					birthtimeMs: oldMs,
+					nlink: 1,
+					ino: "1",
+					lastSeenMs: Date.now(),
+				},
+				{
+					volId: "C:",
+					path: "C:\\Users\\demo\\DataArchive\\keep-cold.zip",
+					parentPath: "C:\\Users\\demo\\DataArchive",
+					name: "keep-cold.zip",
+					entryType: "file",
+					sizeBytes: 60_000,
+					allocBytes: 60_000,
+					mtimeMs: oldMs,
+					atimeMs: oldMs,
+					birthtimeMs: oldMs,
+					nlink: 1,
+					ino: "2",
+					lastSeenMs: Date.now(),
+				},
+			]);
+			const report = await buildDiskOrganizeReport({
+				db: handle.db,
+				coldDays: 180,
+				iduHome: home,
+				platform: "win32",
+			});
+			assert.equal(report.l3.candidates.length, 1);
+			assert.equal(report.l3.candidates[0]?.path, "C:\\Users\\demo\\DataArchive\\keep-cold.zip");
+		} finally {
+			handle.close();
+		}
+
+		const removed = removeDiskExclusion("C:\\Users\\demo\\Data", {
+			iduHome: home,
+			platform: "win32",
+		});
+		assert.equal(removed.removed, true);
+		assert.equal(removed.total, 0);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("2-phase disk plan validates duplicates, protects last copy, quarantines reversibly, and blocks token replay", () => {
+	const home = makeTempHome("idu-s9-plan-");
+	try {
+		const workDir = join(home, "files");
+		mkdirSync(workDir, { recursive: true });
+		const keepFile = join(workDir, "original.bin");
+		const dupeFile = join(workDir, "copy.bin");
+		const content = "identical-payload-for-duplicate-test";
+		writeFileSync(keepFile, content, "utf8");
+		writeFileSync(dupeFile, content, "utf8");
+
+		const nodes: DiskMapNodeRef[] = [
+			{
+				id: "node-keep",
+				label: "Important Folder",
+				path: join(workDir, "important"),
+				volId: "C:",
+				sizeBytes: 1000,
+				mtimeMs: Date.now(),
+				category: "cold-dir",
+				copyCount: 1,
+			},
+			{
+				id: "node-dupe",
+				label: "copy.bin (2 copies)",
+				path: dupeFile,
+				volId: "C:",
+				sizeBytes: Buffer.byteLength(content),
+				mtimeMs: Date.now(),
+				category: "duplicate-group",
+				copyCount: 2,
+				keepPath: keepFile,
+				duplicatePaths: [dupeFile],
+				sha256: sha256(content),
+				isDirectory: false,
+			},
+			{
+				id: "node-pnpm",
+				label: "pnpm cache",
+				path: join(workDir, "pnpm-store"),
+				volId: "C:",
+				sizeBytes: 5000,
+				mtimeMs: Date.now(),
+				category: "tool-cache",
+				copyCount: 1,
+				hardlinkSensitive: true,
+			},
+		];
+
+		const processed = processDiskDecisions({
+			decisions: [
+				{ nodeId: "node-keep", action: "keep" },
+				{ nodeId: "node-dupe", action: "clean_duplicate" },
+				{ nodeId: "node-pnpm", action: "move_cold" },
+			],
+			nodes,
+			coldVaultMount: join(home, "cold-vault"),
+			iduHome: home,
+		});
+
+		assert.equal(processed.exclusionsAdded.length, 1);
+		assert.equal(processed.skipped.length, 1, "hardlink-sensitive cross-volume move must be blocked");
+		assert.ok(processed.plan, "duplicate cleanup must emit a 2-phase plan");
+		assert.equal(processed.plan!.items.length, 1);
+		assert.equal(existsSync(dupeFile), true, "phase 1 planning must never touch files");
+
+		// Apply Phase 2: quarantines duplicate reversibly while leaving surviving copy intact
+		const applied = applyDiskPlan({ planToken: processed.plan!.planToken, iduHome: home });
+		assert.equal(applied.ok, true);
+		assert.equal(applied.applied.length, 1);
+		assert.equal(existsSync(keepFile), true, "surviving copy must remain untouched");
+		assert.equal(existsSync(dupeFile), false, "duplicate moved into quarantine");
+		assert.ok(applied.applied[0]?.destinationPath && existsSync(applied.applied[0].destinationPath));
+
+		// Replay must fail (token consumed)
+		const replay = applyDiskPlan({ planToken: processed.plan!.planToken, iduHome: home });
+		assert.equal(replay.ok, false);
+		assert.match(replay.error ?? "", /Unknown or already consumed/);
+
+		// Guardrail: if surviving copy disappears before apply, refuse to remove the remaining copy
+		const onlyA = join(workDir, "a.bin");
+		const onlyB = join(workDir, "b.bin");
+		writeFileSync(onlyA, content, "utf8");
+		writeFileSync(onlyB, content, "utf8");
+		const plan2 = processDiskDecisions({
+			decisions: [{ nodeId: "node-last", action: "clean_duplicate" }],
+			nodes: [
+				{
+					id: "node-last",
+					label: "b.bin",
+					path: onlyB,
+					volId: "C:",
+					sizeBytes: Buffer.byteLength(content),
+					mtimeMs: Date.now(),
+					category: "duplicate-group",
+					copyCount: 2,
+					keepPath: onlyA,
+					duplicatePaths: [onlyB],
+					sha256: sha256(content),
+					isDirectory: false,
+				},
+			],
+			iduHome: home,
+		});
+		rmSync(onlyA); // Surviving copy vanished before apply!
+		const refused = applyDiskPlan({ planToken: plan2.plan!.planToken, iduHome: home });
+		assert.equal(refused.applied.length, 0);
+		assert.equal(refused.skipped.length, 1);
+		assert.match(refused.skipped[0]?.reason ?? "", /Surviving copy no longer exists/);
+		assert.equal(existsSync(onlyB), true, "last copy must never be removed");
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("Floorplan RAM server enforces bootToken, CSP, CSRF, single-use POST /decide, zero temp files, and auto-closes", async () => {
+	const home = makeTempHome("idu-s9-server-");
+	try {
+		const payload = await buildDiskMapPayload({
+			iduHome: home,
+			hardware: null,
+			focus: "ambiguous",
+		});
+		// Inject one synthetic node so we test a real decision end-to-end
+		payload.nodes = [
+			{
+				id: "node-demo-1",
+				label: "Old Downloads",
+				path: join(home, "OldDownloads"),
+				volId: "C:",
+				sizeBytes: 25_000_000,
+				mtimeMs: Date.now() - 220 * 24 * 60 * 60 * 1000,
+				ageDays: 220,
+				ageBand: "cold",
+				category: "cold-dir",
+				copyCount: 1,
+				onPrimaryOs: true,
+				isDirectory: true,
+			},
+		];
+		payload.totalBytes = 25_000_000;
+
+		const running = await startDiskMapServer({
+			iduHome: home,
+			payload,
+			openBrowser: false,
+			idleTimeoutMs: 30_000,
+		});
+
+		try {
+			// 1. Missing/wrong boot token -> 403
+			const badGet = await fetch(`http://127.0.0.1:${running.port}/?t=wrong`);
+			assert.equal(badGet.status, 403);
+
+			// 2. Valid boot token -> 200 HTML from RAM with strict CSP
+			const okGet = await fetch(running.url);
+			assert.equal(okGet.status, 200);
+			assert.match(okGet.headers.get("content-security-policy") ?? "", /default-src 'none'/);
+			const html = await okGet.text();
+			assert.match(html, /IDU-PI Disk Floorplan/);
+			const tokenMatch = html.match(/const ACTION_TOKEN = "([a-f0-9]+)"/);
+			assert.ok(tokenMatch?.[1], "HTML must embed actionToken");
+			const actionToken = tokenMatch![1];
+
+			// Verify zero .html files were written to iduHome
+			const ecoDir = join(home, "ecosystem");
+			if (existsSync(ecoDir)) {
+				const htmlFiles = readdirSync(ecoDir).filter((f) => f.endsWith(".html"));
+				assert.equal(htmlFiles.length, 0, "Floorplan must never write .html files to disk");
+			}
+
+			// 3. Cross-origin POST -> 403
+			const crossOrigin = await fetch(`http://127.0.0.1:${running.port}/decide`, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Origin: "http://evil.example",
+					"X-Idu-Action-Token": actionToken,
+				},
+				body: JSON.stringify({ decisions: [{ nodeId: "node-demo-1", action: "keep" }] }),
+			});
+			assert.equal(crossOrigin.status, 403);
+
+			// 4. Missing actionToken -> 403
+			const noToken = await fetch(`http://127.0.0.1:${running.port}/decide`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ decisions: [{ nodeId: "node-demo-1", action: "keep" }] }),
+			});
+			assert.equal(noToken.status, 403);
+
+			// 5. Valid POST /decide -> 200, persists exclusion, auto-closes server
+			const okPost = await fetch(`http://127.0.0.1:${running.port}/decide`, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Origin: `http://127.0.0.1:${running.port}`,
+					"X-Idu-Action-Token": actionToken,
+				},
+				body: JSON.stringify({ decisions: [{ nodeId: "node-demo-1", action: "keep" }] }),
+			});
+			assert.equal(okPost.status, 200);
+			const body = (await okPost.json()) as { ok: boolean; exclusionsAdded: unknown[] };
+			assert.equal(body.ok, true);
+			assert.equal(body.exclusionsAdded.length, 1);
+
+			const done = await running.done;
+			assert.equal(done.reason, "decided");
+			assert.equal(loadDiskExclusions({ iduHome: home }).length, 1);
+		} finally {
+			await running.close();
+		}
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("TUI Machine view supports 'd' hotkey for open-disk-map and renders banner cleanly", () => {
+	const snapshot: AgentTuiSnapshot = {
+		version: "2.3.0",
+		iduHome: "/tmp/.idu",
+		activeFleet: "default",
+		fleetSource: "default",
+		availableFleets: ["default"],
+		hasLegacyNames: false,
+		profilesPath: "/tmp/.idu/profiles.json",
+		replaceDefaults: true,
+		installedClis: [],
+		roles: [{ role: "Todos", count: 0 }],
+		agents: [],
+		machine: null,
+	};
+
+	const agentsState = createTuiState();
+	assert.equal(reduceTuiState(agentsState, snapshot, { name: "d", sequence: "d" }).action, "stay");
+
+	const machineState = reduceTuiState(agentsState, snapshot, { name: "m", sequence: "m" }).state;
+	assert.equal(machineState.view, "machine");
+	const diskOutcome = reduceTuiState(machineState, snapshot, { name: "d", sequence: "d" });
+	assert.equal(diskOutcome.action, "open-disk-map");
+
+	const rendered = renderAgentTui(
+		snapshot,
+		{ ...machineState, diskMapBanner: "abierto en http://127.0.0.1:4242/?t=abc" },
+		{ width: 100, height: 30, useColor: false },
+	);
+	assert.match(rendered, /Floorplan: abierto en http:\/\/127\.0\.0\.1:4242/);
+	assert.match(rendered, /d Mapa disco/);
+});
+
+test("MCP tool #18 idu_machine_disk_map exports compact JSON payload in export_only mode", async () => {
+	const home = makeTempHome("idu-s9-mcp-");
+	const prevHome = process.env.IDU_HOME;
+	process.env.IDU_HOME = home;
+	try {
+		const handle = openDiskIndex({ iduHome: home });
+		try {
+			const now = Date.now();
+			upsertScanState(handle.db, {
+				sectionPath: home,
+				volId: "C:",
+				status: "complete",
+				scannedAt: new Date(now).toISOString(),
+				dirsScanned: 1,
+				filesScanned: 1,
+				totalBytes: 4096,
+				errorMessage: null,
+			});
+			upsertEntriesBatch(handle.db, [
+				{
+					volId: "C:",
+					path: join(home, "archive.tar"),
+					parentPath: home,
+					name: "archive.tar",
+					entryType: "file",
+					sizeBytes: 4096,
+					allocBytes: 4096,
+					mtimeMs: now - 250 * 24 * 60 * 60 * 1000,
+					atimeMs: now - 250 * 24 * 60 * 60 * 1000,
+					birthtimeMs: now - 250 * 24 * 60 * 60 * 1000,
+					nlink: 1,
+					ino: "42",
+					lastSeenMs: now,
+				},
+			]);
+		} finally {
+			handle.close();
+		}
+
+		const res = (await handleMcpMethod("tools/call", {
+			name: "idu_machine_disk_map",
+			arguments: { focus: "cold", cold_days: 180, export_only: true },
+		})) as { isError?: boolean; content: Array<{ text: string }> };
+
+		assert.notEqual(res.isError, true, res.content[0]?.text);
+		const parsed = JSON.parse(res.content[0]!.text) as {
+			ok: boolean;
+			mode: string;
+			payload: { nodes: Array<{ label: string }> };
+		};
+		assert.equal(parsed.ok, true);
+		assert.equal(parsed.mode, "export");
+		assert.ok(parsed.payload.nodes.some((n) => n.label === "archive.tar"));
+	} finally {
+		if (prevHome === undefined) delete process.env.IDU_HOME;
+		else process.env.IDU_HOME = prevHome;
+		rmSync(home, { recursive: true, force: true });
+	}
+});

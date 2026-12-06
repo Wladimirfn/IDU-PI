@@ -33,6 +33,7 @@ import {
 	releaseClaim,
 } from "./ecosystem/registry.js";
 import { recordProfileFootprint } from "./ecosystem/admission.js";
+import { resolveEcosystemEnvOverrides } from "./ecosystem/env-overrides.js";
 
 const ECOSYSTEM_HEARTBEAT_INTERVAL_MS = 60_000;
 
@@ -45,11 +46,23 @@ export function buildWorkerSpawnEnv(
 	spec: Pick<RunnerSpec, "harness" | "args" | "env">,
 	baseEnv: NodeJS.ProcessEnv = process.env,
 	homeDir?: string,
+	iduHome?: string,
 ): NodeJS.ProcessEnv {
 	const merged: NodeJS.ProcessEnv = {
 		...baseEnv,
 		...spec.env,
 	};
+	try {
+		const envOverrides = resolveEcosystemEnvOverrides({
+			iduHome,
+			existingEnv: merged,
+		});
+		for (const [key, value] of Object.entries(envOverrides.applied)) {
+			merged[key] = value;
+		}
+	} catch {
+		// Copy-safe env overrides are best-effort and must never prevent spawning a worker.
+	}
 	const harness = canonicalHarnessName(spec.harness.trim().toLowerCase());
 	if (harness === "qwen" && spec.args.includes(NAN_BASE_URL) && !merged.OPENAI_API_KEY?.trim()) {
 		const nanKey = resolveNanApiKey({ env: merged, homeDir });

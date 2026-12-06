@@ -15,6 +15,13 @@ import type {
 export const STATIC_PROFILE_TTL_MS = 24 * 60 * 60 * 1000;
 export const LIVE_SNAPSHOT_TTL_MS = 8_000;
 
+/**
+ * Deduplicates concurrent cold/expired live probes per cache file path so
+ * parallel calls (e.g. `idu_delegate_parallel` or simultaneous MCP calls)
+ * spawn only one OS probe instead of a stampede of PowerShell/ps processes.
+ */
+const inFlightLiveProbes = new Map<string, Promise<LiveSnapshot>>();
+
 export function getEcosystemDir(iduHome?: string): string {
 	return join(iduHome ?? getIduHome(), "ecosystem");
 }
@@ -58,16 +65,31 @@ export async function getLiveSnapshot(
 				return cached;
 			}
 		}
+		const pending = inFlightLiveProbes.get(cachePath);
+		if (pending) return pending;
 	}
 
-	const live = await adapter.probeLive();
-	// Stamp capturedAt at completion so a slow OS probe never writes an already-expired cache entry.
-	const normalized: LiveSnapshot = {
-		...live,
-		capturedAt: new Date(nowFn()).toISOString(),
-	};
-	writeJsonAtomic(cachePath, normalized);
-	return normalized;
+	const probePromise = (async (): Promise<LiveSnapshot> => {
+		const live = await adapter.probeLive();
+		// Stamp capturedAt at completion so a slow OS probe never writes an already-expired cache entry.
+		const normalized: LiveSnapshot = {
+			...live,
+			capturedAt: new Date(nowFn()).toISOString(),
+		};
+		writeJsonAtomic(cachePath, normalized);
+		return normalized;
+	})();
+
+	if (!options.fresh) {
+		inFlightLiveProbes.set(cachePath, probePromise);
+	}
+	try {
+		return await probePromise;
+	} finally {
+		if (inFlightLiveProbes.get(cachePath) === probePromise) {
+			inFlightLiveProbes.delete(cachePath);
+		}
+	}
 }
 
 export interface HardwareProfileOptions {

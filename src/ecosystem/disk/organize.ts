@@ -7,6 +7,11 @@ import type {
 	VolumeRoles,
 } from "../types.js";
 import {
+	isPathExcluded,
+	loadDiskExclusions,
+	type DiskExclusionEntry,
+} from "./exclusions.js";
+import {
 	findExactDuplicates,
 	queryColdCandidates,
 	queryDuplicatedKnownFolders,
@@ -278,7 +283,7 @@ function normalizeWindowsPath(value: string): string {
  * Windows extended-length (`\\?\`) form so paths longer than 260 characters do
  * not fail. UNC paths become `\\?\UNC\...`.
  */
-function toExtendedLengthPath(winPath: string): string {
+export function toExtendedLengthPath(winPath: string): string {
 	const normalized = normalizeWindowsPath(winPath);
 	if (normalized.startsWith("\\\\?\\")) return normalized;
 	if (normalized.startsWith("\\\\")) {
@@ -336,6 +341,9 @@ export interface BuildDiskOrganizeReportInput {
 	gitInspector?: GitInspector;
 	staleDays?: number;
 	platform?: SupportedPlatform;
+	/** Optional Tier-1 exclusions list; when omitted and `iduHome` is given, loaded from `exclusions.json`. */
+	exclusions?: DiskExclusionEntry[];
+	iduHome?: string;
 }
 
 export interface DiskOrganizeL1Summary {
@@ -383,6 +391,8 @@ export async function buildDiskOrganizeReport(
 	const coldDays = input.coldDays ?? 180;
 	const platform = input.platform ?? (process.platform as SupportedPlatform);
 	const db = input.db;
+	const exclusions =
+		input.exclusions ?? (input.iduHome ? loadDiskExclusions({ iduHome: input.iduHome, platform }) : []);
 
 	const claims = input.claims ?? [];
 	const items: DiskOrganizeL1Summary["items"] = [];
@@ -435,21 +445,41 @@ export async function buildDiskOrganizeReport(
 		minBytes: input.coldMinBytes ?? 0,
 		nowMs,
 	});
+	const filteredColdCandidates = cold.candidates.filter(
+		(c) => !isPathExcluded(c.path, exclusions, platform),
+	);
 	const l3: DiskOrganizeL3Summary = {
 		coldVault: input.volumeRoles?.coldVault ?? null,
 		olderThanDays: cold.olderThanDays,
-		totalBytes: cold.totalBytes,
-		candidates: cold.candidates,
+		totalBytes: filteredColdCandidates.reduce((acc, c) => acc + c.sizeBytes, 0),
+		candidates: filteredColdCandidates,
 	};
 
-	const duplicatedKnownFolders = queryDuplicatedKnownFolders(db);
-	const toolCaches = queryToolCaches(db);
+	const duplicatedKnownFolders = queryDuplicatedKnownFolders(db)
+		.map((group) => {
+			const copies = group.copies.filter((c) => !isPathExcluded(c.path, exclusions, platform));
+			const volumeIds = [...new Set(copies.map((c) => c.volId))];
+			return {
+				...group,
+				copies,
+				copyCount: copies.length,
+				volumeIds,
+				acrossVolumes: volumeIds.length > 1,
+			};
+		})
+		.filter((group) => group.copies.length > 1);
+	const toolCaches = queryToolCaches(db).filter(
+		(cache) => !isPathExcluded(cache.rootPath, exclusions, platform),
+	);
 
 	const stale = await queryStaleGitRepos(db, {
 		staleDays: input.staleDays ?? 90,
 		nowMs,
 		gitInspector: input.gitInspector,
 	});
+	const filteredStaleRepos = stale.repos.filter(
+		(repo) => !isPathExcluded(repo.repoPath, exclusions, platform),
+	);
 
 	let placementProposals: PlacementProposal[] = [];
 	if (input.volumes && input.volumeRoles) {
@@ -470,7 +500,7 @@ export async function buildDiskOrganizeReport(
 		l3,
 		duplicatedKnownFolders,
 		toolCaches,
-		staleGitRepos: stale.repos,
+		staleGitRepos: filteredStaleRepos,
 		placementProposals,
 		summary: {
 			advisoryOnly: true,

@@ -988,10 +988,10 @@ test("the default terminator only executes bare canonical stop hints with shell 
 	assert.equal(calls[0]?.shell, false, "stop hints must never be executed through a shell");
 });
 
-test("MCP exposes 17 tools including the machine-ecosystem trio, hidden from workers", async () => {
-	assert.equal(TOOLS.length, 17);
+test("MCP exposes 18 tools including the machine-ecosystem quartet, hidden from workers", async () => {
+	assert.equal(TOOLS.length, 18);
 	const names = TOOLS.map((tool) => tool.name);
-	for (const name of ["idu_machine_status", "idu_machine_claim", "idu_machine_reap"]) {
+	for (const name of ["idu_machine_status", "idu_machine_claim", "idu_machine_reap", "idu_machine_disk_map"]) {
 		assert.ok(names.includes(name), `${name} must be registered`);
 	}
 
@@ -1000,7 +1000,7 @@ test("MCP exposes 17 tools including the machine-ecosystem trio, hidden from wor
 		const listed = (await handleMcpMethod("tools/list", undefined)) as { tools: unknown[] };
 		assert.deepEqual(listed.tools, []);
 
-		for (const name of ["idu_machine_status", "idu_machine_claim", "idu_machine_reap"]) {
+		for (const name of ["idu_machine_status", "idu_machine_claim", "idu_machine_reap", "idu_machine_disk_map"]) {
 			const refused = (await handleMcpMethod("tools/call", {
 				name,
 				arguments: {},

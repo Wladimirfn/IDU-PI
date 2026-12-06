@@ -1123,6 +1123,8 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi machine disk query [--top-heavy|--duplicates|--caches|--stale-repos] [--cold-days <n>] AI-first disk queries");
 	out("  idu-pi machine disk report [--cold-days <n>] [--include-duplicates]  Advisory L1/L2/L3 disk report");
 	out("  idu-pi machine disk organize [--cold-days <n>]  Advisory organize report with placement proposals");
+	out("  idu-pi machine disk map [--focus ambiguous|all|duplicates|cold|caches] [--export-json]  RAM-only Floorplan HTML map");
+	out("  idu-pi machine disk apply <planToken>      Revalidate & apply a 2-phase disk plan (reversible quarantine)");
 	out("  idu-pi machine startup audit [--json]      Read-only third-party background startup audit");
 	out("  idu-pi machine startup disable <id> [--dry-run|--apply] Reversible user-scope disable (dry-run by default)");
 	out("  idu-pi machine startup restore <id|all>    Restore disabled startup entries from rollback.json");
