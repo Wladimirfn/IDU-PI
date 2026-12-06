@@ -145,7 +145,7 @@ export interface ProfilesInitResult {
 	summary: string;
 }
 
-/** Seeds `profiles.json` with the calibrated 25-agent default fleet when absent (or `--force`). */
+/** Seeds `profiles.json` with the calibrated 26-agent default fleet when absent (or `--force`). */
 export function installProfilesConfig(options: ProfilesInitOptions = {}): ProfilesInitResult {
 	const profilesPath = resolve(options.profilesPath ?? getIduProfilesPath());
 	const hadFile = existsSync(profilesPath);

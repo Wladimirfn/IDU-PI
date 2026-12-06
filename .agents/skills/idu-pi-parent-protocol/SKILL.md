@@ -92,10 +92,11 @@ Profiles are organized by **role** using model-agnostic slot IDs (`work-1..3`, `
 | Iconografía (workspace assets, parallel) | `icon-1` (mcode · custom_provider:nan/kimi-k3.1-pro) · `icon-2` (opencode · nan/mimo-v2.6-flash#max) |
 | Voz (workspace assets) | `voice-1` (cmdc · nan/deepseek-v4-flash) — narra guiones con voicebox |
 | Música (workspace assets) | `music-1` (cmdc · nan/deepseek-v4-flash) — compone con Lofi Live AI |
+| Ecosistema (read-only, on-demand) | `eco-1` (pi · deepseek-v4-flash nan) — análisis de máquina, índice de disco y procesos en segundo plano |
 | Auditoría (read-only, cross) | `audit-1` (agy · gemini-4-argon-high) · `audit-2` (agy · claude-opus-5-5-high) · `audit-3` (cmdc · xiaomi/mimo-v2.6-pro) · `audit-4` (pi · hy4 nan) · `audit-5` (pi · kimi-k3.1-pro nan) |
 | **Trabajo / implementación** (workspace) | `work-1` (opencode · opencode-go/deepseek-v4.1-flash · effort max) · `work-2` (cmdc · command-code/deepseek/deepseek-v4.1-flash · effort high) · `work-3` (opencode · opencode-go/deepseek-v4.1-flash · effort high) |
 
-`DEFAULT_PROFILES` ships this exact 25-agent fleet (`replaceDefaults: true`), and `idu-pi setup profiles-init` (called by `scripts/install.mjs`) seeds `~/.idu/profiles.json` when absent. `effort` is an optional profile field (`off | low | medium | high | xhigh | max`), translated per CLI or falling back to CLI config/slug variants.
+`DEFAULT_PROFILES` ships this exact 26-agent fleet (`replaceDefaults: true`), and `idu-pi setup profiles-init` (called by `scripts/install.mjs`) seeds `~/.idu/profiles.json` when absent. `effort` is an optional profile field (`off | low | medium | high | xhigh | max`), translated per CLI or falling back to CLI config/slug variants.
 
 **Arbitration is a tool, not a role.** Call `idu_arbitrate` to choose among options you
 already formulated, without spawning a CLI:
@@ -108,6 +109,7 @@ Role boundaries:
 - **Consultas** answers a specific technical question. No edits, no artifact.
 - **Arquitectura** reviews design, interfaces and blast radius. No edits.
 - **Auditoría** produces an adversarial review of existing work. No edits.
+- **Ecosistema** analyzes machine status, disk index reports, and third-party background processes on demand to propose cleanup/organization plans. Read-only; never runs as a background watcher and never mutates directly (the orchestrator or human applies approved plans via `idu-pi machine` / `idu_machine_reap`).
 - **Diseño / Iconografía / Voz / Música** produce bounded visual, SVG or audio artifacts
   (workspace). These are the only roles allowed to write, and only inside their asset
   scope. Core code is never delegated. Voz and Música drive local engines (voicebox on

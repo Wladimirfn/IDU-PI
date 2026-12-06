@@ -109,6 +109,17 @@ export const ROLE_OBJECTIVES: Record<string, RoleObjectiveSpec> = {
 		estBenchDurationSecPerCell: 0,
 		notes: "Rol de orquestación local; rankeado por velocidad + costo + tool-calling.",
 	},
+	Ecosistema: {
+		role: "Ecosistema",
+		concept: "Análisis bajo demanda de recursos de máquina, índice de disco y terceros en segundo plano (solo lectura; nunca vigila en background ni muta directamente).",
+		permissions: "read-only",
+		benchmarkTaskId: null,
+		benchmarkCategory: null,
+		weights: { intelligence: 0.25, coding: 0.15, speed: 0.3, costEfficiency: 0.3, visual3d: 0 },
+		estBenchTokensPerCell: 0,
+		estBenchDurationSecPerCell: 0,
+		notes: "Rol analítico ligero read-only bajo demanda; prioriza bajo footprint, velocidad y eficiencia de costo sin quemar cuota de plan.",
+	},
 };
 
 function clampScore(v: number): number {
@@ -194,7 +205,7 @@ function normalizeCostEfficiencyScore(
 		if (quotaRemaining !== null && quotaRemaining < 25) {
 			return { costEfficiency: 70, estCostPer1MTokensUsd: 0, headroomPenalty: 6 };
 		}
-		// Lightweight high-volume roles (Exploración, Voz, Música) avoid burning limited plan quota
+		// Lightweight high-volume roles (Exploración, Voz, Música, Ecosistema) avoid burning limited plan quota
 		// on tasks an ultra-cheap Flash API handles for fractions of a cent.
 		return { costEfficiency: conservePlanQuota ? 70 : 92, estCostPer1MTokensUsd: 0, headroomPenalty: 0 };
 	}
@@ -298,7 +309,11 @@ export function scoreCandidatesForRole(params: {
 				: coding * 0.8;
 		const speed = normalizeSpeedScore(aa);
 		const quotaRemaining = getQuotaRemainingForCandidate(cand, quotas);
-		const conservePlanQuota = roleSpec.role === "Exploración" || roleSpec.role === "Voz" || roleSpec.role === "Música";
+		const conservePlanQuota =
+			roleSpec.role === "Exploración" ||
+			roleSpec.role === "Voz" ||
+			roleSpec.role === "Música" ||
+			roleSpec.role === "Ecosistema";
 		const { costEfficiency, estCostPer1MTokensUsd, headroomPenalty } = normalizeCostEfficiencyScore(
 			cand,
 			aa,
@@ -369,7 +384,11 @@ export function scoreCandidatesForRole(params: {
 		});
 	}
 
-	const speedFirst = roleSpec.role === "Exploración" || roleSpec.role === "Voz" || roleSpec.role === "Música";
+	const speedFirst =
+		roleSpec.role === "Exploración" ||
+		roleSpec.role === "Voz" ||
+		roleSpec.role === "Música" ||
+		roleSpec.role === "Ecosistema";
 	const preferredSet = params.preferredIncumbents ?? new Set<string>();
 	scored.sort((a, b) => {
 		const scoreDiff = b.compositeScore - a.compositeScore;
@@ -403,6 +422,7 @@ const ROLE_FILTER_ALIASES: Record<string, string[]> = {
 	iconografia: ["icon", "iconographer"],
 	voz: ["voice"],
 	musica: ["music"],
+	ecosistema: ["eco", "ecosystem", "machine"],
 };
 
 function stripDiacriticsLower(value: string): string {

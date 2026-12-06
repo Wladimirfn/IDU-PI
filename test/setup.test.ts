@@ -125,7 +125,7 @@ test("cli: setup without a known subcommand exits 1", () => {
 	assert.equal(r.status, 1);
 });
 
-test("profiles-init writes all 25 calibrated profiles when absent and respects existing unless --force", () => {
+test("profiles-init writes all 26 calibrated profiles when absent and respects existing unless --force", () => {
 	withAgentDir((dir) => {
 		const profilesPath = join(dir, "profiles.json");
 		const first = installProfilesConfig({ profilesPath, now: FIXED_NOW });
@@ -145,7 +145,8 @@ test("profiles-init writes all 25 calibrated profiles when absent and respects e
 		assert.equal(forced.status, "updated");
 		assert.equal(forced.backupPath, join(dir, "profiles.backup-20261104-123000.json"));
 		assert.deepEqual(readJson(forced.backupPath!), custom);
-		assert.equal(Object.keys(readJson(profilesPath).profiles).length, 25);
+		assert.equal(Object.keys(readJson(profilesPath).profiles).length, 26);
+		assert.equal(readJson(profilesPath).profiles["eco-1"]?.permissions, "read-only");
 	});
 });
 
@@ -160,6 +161,7 @@ test("profiles-init --dry-run writes nothing and CLI `-- setup profiles-init` ho
 		assert.equal(cliRes.status, 0, cliRes.stderr);
 		const written = readJson(join(dir, "profiles.json"));
 		assert.equal(written.replaceDefaults, true);
-		assert.equal(Object.keys(written.profiles).length, 25);
+		assert.equal(Object.keys(written.profiles).length, 26);
+		assert.equal(written.profiles["eco-1"]?.harness, "pi");
 	});
 });

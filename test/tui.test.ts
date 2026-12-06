@@ -67,6 +67,8 @@ function makeSampleFixtures(): { capabilities: CapabilitiesResult; config: IduCo
 test("inferProfileRole, extractRoleRank, and buildAgentTuiSnapshot sort roles and priorities accurately", () => {
 	assert.equal(inferProfileRole("x", { description: "ROL DISEÑO VISUAL (principal): UI" }), "Diseño");
 	assert.equal(inferProfileRole("work-abc", {}), "Trabajo");
+	assert.equal(inferProfileRole("eco-1", {}), "Ecosistema");
+	assert.equal(inferProfileRole("x", { description: "ROL ECOSISTEMA (1º): diagnóstico" }), "Ecosistema");
 	assert.equal(extractRoleRank("ROL TRABAJO (3º): impl"), 3);
 	assert.equal(extractRoleRank("ROL DISEÑO VISUAL (principal): foo"), 1);
 	assert.equal(extractRoleRank("ROL ICONOGRAFÍA: sets SVG"), 1);

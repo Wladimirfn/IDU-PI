@@ -1132,7 +1132,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi preflight <r> --expected-files <a,b>  Declare expected blast radius");
 	out("  idu-pi arbitrate --option <id:desc> ...    Autonomous task decision via Kev/Jev");
 	out("  idu-pi setup mcp-init [--force] [--dry-run]  Write idu-pi into Pi's ~/.pi/agent/mcp.json");
-	out("  idu-pi setup profiles-init [--force] [--dry-run] Seed ~/.idu/profiles.json with default 25-agent fleet");
+	out("  idu-pi setup profiles-init [--force] [--dry-run] Seed ~/.idu/profiles.json with default 26-agent fleet");
 	out("  idu-pi delegate <task> --profile <p>       Directly delegate to a worker");
 	out("  idu-pi delegate <task> --session <id>      Resume an existing session");
 	out("  idu-pi delegate <task> --session <id> --fork Branch a child session");

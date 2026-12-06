@@ -44,6 +44,7 @@ export const CANONICAL_ROLES = [
 	"Iconografía",
 	"Voz",
 	"Música",
+	"Ecosistema",
 ] as const;
 
 export interface RoleSlotDefaults {
@@ -137,6 +138,15 @@ export const ROLE_SLOT_DEFAULTS: Record<string, RoleSlotDefaults> = {
 		timeoutMs: 3600000,
 		idleTimeoutMs: 600000,
 		hardCapMs: 14400000,
+	},
+	Ecosistema: {
+		role: "Ecosistema",
+		prefix: "eco",
+		permissions: "read-only",
+		concept: "diagnóstico, optimización y organización de recursos de máquina, disco y procesos en segundo plano bajo demanda",
+		timeoutMs: 1800000,
+		idleTimeoutMs: 300000,
+		hardCapMs: 7200000,
 	},
 };
 
@@ -240,6 +250,7 @@ export function normalizeRoleLabel(raw: string): string {
 	if (key.startsWith("icon")) return "Iconografía";
 	if (key.startsWith("voz") || key.startsWith("voice")) return "Voz";
 	if (key.startsWith("musica") || key.startsWith("music")) return "Música";
+	if (key.startsWith("eco")) return "Ecosistema";
 	return raw.trim() || "Otros";
 }
 
@@ -260,6 +271,7 @@ export function inferProfileRole(name: string, profile: Pick<IduProfile, "descri
 	if (lower.startsWith("icon")) return "Iconografía";
 	if (lower.startsWith("voice")) return "Voz";
 	if (lower.startsWith("music")) return "Música";
+	if (lower.startsWith("eco")) return "Ecosistema";
 	return "Otros";
 }
 

@@ -310,6 +310,17 @@ export const DEFAULT_PROFILES: ProfilesConfig = {
 			idleTimeoutMs: 600000,
 			hardCapMs: 14400000,
 		},
+		"eco-1": {
+			harness: "pi",
+			provider: "nan",
+			model: "deepseek-v4-flash",
+			permissions: "read-only",
+			description: "ROL ECOSISTEMA (1º): diagnóstico, optimización y organización de recursos de máquina, disco y procesos en segundo plano bajo demanda (solo lectura, slot desacoplado de modelo). pi + deepseek-v4-flash (nan).",
+			streams: false,
+			timeoutMs: 1800000,
+			idleTimeoutMs: 300000,
+			hardCapMs: 7200000,
+		},
 	},
 };
 
