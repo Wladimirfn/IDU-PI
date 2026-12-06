@@ -1,6 +1,16 @@
+import { captureProcessIdentity } from "./handshake.js";
 import { runHousekeeping, type HousekeepingMode } from "./housekeeping.js";
 import { getHardwareProfile } from "./probe.js";
+import {
+	addClaim,
+	heartbeatSession,
+	loadRegistryState,
+	registerSession,
+	releaseAllSessionClaims,
+	releaseClaim,
+} from "./registry.js";
 import { evaluateDiskAlert } from "./roles.js";
+import type { EcosystemClaimKind, ProcessIdentity } from "./types.js";
 
 const GiB = 1024 ** 3;
 
@@ -25,9 +35,187 @@ function printMachineUsage(): void {
 			"  idu-pi machine probe [--json] [--fresh]   Detect CPU, RAM, GPU, volumes & dynamic roles",
 			"  idu-pi machine housekeeping [--dry-run] [--apply] [--json]",
 			"                                            Retention, stale locks, backups & JSONL compaction",
+			"  idu-pi machine claim --session <id> --kind <process|port|artifact> --purpose <text>",
+			"                         [--pid <n>] [--port <n>] [--path <p>] [--regenerable]",
+			"                         [--stop-hint <cmd>] [--json]",
+			"  idu-pi machine heartbeat --session <id> [--json]",
+			"  idu-pi machine release --session <id> [--claim-id <id> | --all] [--json]",
 			"  idu-pi machine help                       Show this help text",
+			"",
+			"claim/heartbeat/release also work from a delegated worker (IDU_WORKER=true).",
 		].join("\n"),
 	);
+}
+
+function flagValue(args: string[], name: string): string | undefined {
+	const index = args.indexOf(name);
+	if (index === -1) return undefined;
+	const value = args[index + 1];
+	if (!value || value.startsWith("--")) return undefined;
+	return value;
+}
+
+function parseOptionalInt(
+	args: string[],
+	name: string,
+): { ok: true; value?: number } | { ok: false; message: string } {
+	const raw = flagValue(args, name);
+	if (raw === undefined) return { ok: true };
+	const value = Number(raw);
+	if (!Number.isInteger(value) || value <= 0) {
+		return { ok: false, message: `${name} expects a positive integer, got "${raw}".` };
+	}
+	return { ok: true, value };
+}
+
+function printJson(value: unknown): void {
+	console.log(JSON.stringify(value, null, 2));
+}
+
+function ensureSession(sessionId: string): void {
+	try {
+		if (loadRegistryState().sessions.has(sessionId)) return;
+		registerSession({
+			sessionId,
+			harness: process.env.IDU_HARNESS ?? "cli",
+			projectPath: process.cwd(),
+		});
+	} catch {
+		/* claim itself reports the real registry failure */
+	}
+}
+
+async function runClaim(args: string[], asJson: boolean): Promise<void> {
+	const sessionId = flagValue(args, "--session");
+	if (!sessionId) {
+		console.error("machine claim requires --session <id>.");
+		process.exitCode = 1;
+		return;
+	}
+	const kindRaw = flagValue(args, "--kind");
+	if (kindRaw !== "process" && kindRaw !== "port" && kindRaw !== "artifact") {
+		console.error("machine claim requires --kind <process|port|artifact>.");
+		process.exitCode = 1;
+		return;
+	}
+	const kind: EcosystemClaimKind = kindRaw;
+	const purpose = flagValue(args, "--purpose");
+	if (!purpose) {
+		console.error("machine claim requires --purpose <text>.");
+		process.exitCode = 1;
+		return;
+	}
+	const pid = parseOptionalInt(args, "--pid");
+	if (!pid.ok) {
+		console.error(pid.message);
+		process.exitCode = 1;
+		return;
+	}
+	const port = parseOptionalInt(args, "--port");
+	if (!port.ok) {
+		console.error(port.message);
+		process.exitCode = 1;
+		return;
+	}
+
+	let identity: ProcessIdentity | undefined;
+	if (pid.value !== undefined) {
+		const inspected = await captureProcessIdentity(pid.value);
+		// Even when inspection fails, keeping the pid gives the audit a cheap
+		// liveness fallback through process.kill(pid, 0).
+		identity =
+			inspected ?? {
+				bootId: "unknown",
+				pid: pid.value,
+				startTime: "",
+				exePath: "",
+			};
+	}
+
+	ensureSession(sessionId);
+	try {
+		const claim = addClaim({
+			sessionId,
+			kind,
+			purpose,
+			identity,
+			port: port.value,
+			path: flagValue(args, "--path"),
+			regenerable: args.includes("--regenerable") ? true : undefined,
+			stopHint: flagValue(args, "--stop-hint"),
+		});
+		if (asJson) {
+			printJson({ ok: true, claim });
+		} else {
+			console.log(`Claimed ${claim.claimId} (${claim.kind}) for session ${claim.sessionId}.`);
+		}
+	} catch (err) {
+		console.error(`Could not record claim: ${err instanceof Error ? err.message : String(err)}`);
+		process.exitCode = 1;
+	}
+}
+
+function runHeartbeat(args: string[], asJson: boolean): void {
+	const sessionId = flagValue(args, "--session");
+	if (!sessionId) {
+		console.error("machine heartbeat requires --session <id>.");
+		process.exitCode = 1;
+		return;
+	}
+	try {
+		const record =
+			heartbeatSession(sessionId) ??
+			registerSession({
+				sessionId,
+				harness: process.env.IDU_HARNESS ?? "cli",
+				projectPath: process.cwd(),
+			});
+		if (asJson) {
+			printJson({ ok: true, session: record });
+		} else {
+			console.log(`Heartbeat recorded for session ${sessionId}.`);
+		}
+	} catch (err) {
+		console.error(`Could not record heartbeat: ${err instanceof Error ? err.message : String(err)}`);
+		process.exitCode = 1;
+	}
+}
+
+function runRelease(args: string[], asJson: boolean): void {
+	const sessionId = flagValue(args, "--session");
+	if (!sessionId) {
+		console.error("machine release requires --session <id>.");
+		process.exitCode = 1;
+		return;
+	}
+	const claimId = flagValue(args, "--claim-id");
+	try {
+		if (claimId) {
+			const result = releaseClaim(claimId, sessionId);
+			if (asJson) printJson(result);
+			else if (result.ok) console.log(`Released claim ${claimId}.`);
+			if (!result.ok) {
+				if (!asJson) {
+					console.error(
+						result.reason === "not_owner"
+							? `Session ${sessionId} does not own claim ${claimId}.`
+							: result.reason === "already_released"
+								? `Claim ${claimId} was already released.`
+								: `Claim ${claimId} was not found.`,
+					);
+				}
+				process.exitCode = 1;
+			}
+			return;
+		}
+
+		const released = releaseAllSessionClaims(sessionId);
+		if (asJson) printJson({ ok: true, released });
+		else console.log(`Released ${released} claim(s) for session ${sessionId}.`);
+	} catch (err) {
+		console.error(`Could not release claims: ${err instanceof Error ? err.message : String(err)}`);
+		process.exitCode = 1;
+	}
 }
 
 export async function runMachineCli(args: string[]): Promise<void> {
@@ -71,6 +259,21 @@ export async function runMachineCli(args: string[]): Promise<void> {
 			console.error(`  ${report.errors.length} error(s):`);
 			for (const error of report.errors) console.error(`    - ${error}`);
 		}
+		return;
+	}
+
+	if (sub === "claim") {
+		await runClaim(args.slice(1), asJson);
+		return;
+	}
+
+	if (sub === "heartbeat") {
+		runHeartbeat(args.slice(1), asJson);
+		return;
+	}
+
+	if (sub === "release") {
+		runRelease(args.slice(1), asJson);
 		return;
 	}
 

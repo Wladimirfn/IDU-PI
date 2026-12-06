@@ -25,6 +25,15 @@ import { extractUsage } from "./usage.js";
 import { errorMessage } from "./errors.js";
 import { DISK_SYNC_INTERVAL_MS, STARTUP_GRACE_MS } from "./timeouts.js";
 import { NAN_BASE_URL, resolveNanApiKey } from "./nan-auth.js";
+import {
+	addClaim,
+	endSession,
+	heartbeatSession,
+	registerSession,
+	releaseClaim,
+} from "./ecosystem/registry.js";
+
+const ECOSYSTEM_HEARTBEAT_INTERVAL_MS = 60_000;
 
 /**
  * Builds the in-memory subprocess environment right before `spawn()` so host
@@ -109,6 +118,48 @@ async function runDaemon(): Promise<void> {
 	record.runnerPid = runnerPid;
 	writeJsonAtomic(spec.sessionPath, record);
 
+	// Machine-wide ecosystem registry is advisory. Every call is guarded: a
+	// registry failure (disk full, permissions, torn log) must never prevent
+	// the worker from running or from finishing.
+	const ecosystemClaimIds: string[] = [];
+	const ecosystemProfile = record.request?.profile || spec.harness;
+	const registerEcosystemSession = (): void => {
+		try {
+			registerSession({
+				sessionId: spec.sessionId,
+				harness: spec.harness,
+				projectPath: spec.workingDir,
+				parentSessionId: spec.parentSessionId,
+			});
+		} catch {
+			/* registry unavailable: worker execution proceeds */
+		}
+	};
+	const claimEcosystemProcess = (): void => {
+		try {
+			const claim = addClaim({
+				sessionId: spec.sessionId,
+				kind: "process",
+				purpose: `idu-worker:${ecosystemProfile}`,
+			});
+			ecosystemClaimIds.push(claim.claimId);
+		} catch {
+			/* registry unavailable: worker execution proceeds */
+		}
+	};
+	const releaseEcosystem = (): void => {
+		try {
+			for (const claimId of ecosystemClaimIds) {
+				releaseClaim(claimId, spec.sessionId);
+			}
+			endSession(spec.sessionId);
+		} catch {
+			/* best effort; a later audit releases leftovers */
+		}
+	};
+	registerEcosystemSession();
+	claimEcosystemProcess();
+
 	let logFd: number;
 	try {
 		logFd = openSync(spec.logPath, "a");
@@ -117,6 +168,7 @@ async function runDaemon(): Promise<void> {
 		record.error = `Failed to open log file: ${errorMessage(err)}`;
 		record.completedAt = new Date().toISOString();
 		writeJsonAtomic(spec.sessionPath, record);
+		releaseEcosystem();
 		process.exit(1);
 	}
 
@@ -159,6 +211,7 @@ async function runDaemon(): Promise<void> {
 		record.error = errorMessage(spawnErr);
 		record.completedAt = new Date().toISOString();
 		writeJsonAtomic(spec.sessionPath, record);
+		releaseEcosystem();
 		cleanupFiles(spec);
 		try {
 			closeSync(logFd);
@@ -167,6 +220,7 @@ async function runDaemon(): Promise<void> {
 	}
 
 	const childPid = child.pid;
+	if (childPid) claimEcosystemProcess();
 	record.pid = childPid;
 	record.status = "running";
 	writeJsonAtomic(spec.sessionPath, record);
@@ -288,6 +342,8 @@ async function runDaemon(): Promise<void> {
 
 		writeJsonAtomic(spec.sessionPath, record);
 
+		releaseEcosystem();
+
 		try {
 			const closeMsg = `\n\n=== PROCESS CLOSED WITH CODE ${exitCode} ===\n`;
 			writeSync(logFd, closeMsg);
@@ -318,6 +374,7 @@ async function runDaemon(): Promise<void> {
 	};
 
 	let lastDiskSync = Date.now();
+	let lastEcosystemHeartbeat = Date.now();
 
 	watchdogTimer = setInterval(() => {
 		if (isCompleted) return;
@@ -341,6 +398,17 @@ async function runDaemon(): Promise<void> {
 		if (now - lastDiskSync > DISK_SYNC_INTERVAL_MS) {
 			lastDiskSync = now;
 			writeJsonAtomic(spec.sessionPath, record);
+		}
+
+		// The registry heartbeat rides the watchdog at roughly one beat per
+		// minute; the 3 s tick itself stays as cheap as it was.
+		if (now - lastEcosystemHeartbeat >= ECOSYSTEM_HEARTBEAT_INTERVAL_MS) {
+			lastEcosystemHeartbeat = now;
+			try {
+				heartbeatSession(spec.sessionId);
+			} catch {
+				/* registry unavailable: worker execution proceeds */
+			}
 		}
 
 		if (spec.hardCapMs && spec.hardCapMs > 0 && elapsedTotal > spec.hardCapMs) {

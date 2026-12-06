@@ -4,6 +4,12 @@ import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { readBriefField } from "./video-audit.js";
 import {
+	addClaim,
+	endSession,
+	registerSession,
+	releaseClaim,
+} from "./ecosystem/registry.js";
+import {
 	buildVideoToolEnv,
 	resolveBlenderBin,
 	resolveFfmpegBin,
@@ -307,6 +313,68 @@ function readFileStatSafe(path: string): { mtimeMs: number } {
 	}
 }
 
+interface VideoStudioClaims {
+	sessionId: string;
+	claimIds: string[];
+}
+
+/**
+ * Best-effort machine claim for a launched studio. Registry failures are
+ * swallowed: opening a studio must never depend on the registry being healthy.
+ */
+function beginVideoStudioClaims(
+	engine: VideoEngineId,
+	projectRoot: string,
+	port?: string,
+): VideoStudioClaims {
+	const sessionId = `video-studio:${engine}:${process.pid}`;
+	const claimIds: string[] = [];
+	try {
+		registerSession({
+			sessionId,
+			harness: "video-engine",
+			projectPath: projectRoot,
+		});
+	} catch {
+		/* best effort */
+	}
+	const claim = (kind: "process" | "port", claimPort?: number): void => {
+		try {
+			const record = addClaim({
+				sessionId,
+				kind,
+				purpose: `video-studio:${engine}`,
+				port: claimPort,
+				path: projectRoot,
+				regenerable: false,
+				stopHint: `Stop the ${engine} studio process`,
+			});
+			claimIds.push(record.claimId);
+		} catch {
+			/* best effort */
+		}
+	};
+	claim("process");
+	const portNumber = port !== undefined ? Number(port) : NaN;
+	if (Number.isInteger(portNumber) && portNumber > 0) claim("port", portNumber);
+	return { sessionId, claimIds };
+}
+
+function releaseVideoStudioClaims(claims: VideoStudioClaims): void {
+	for (const claimId of claims.claimIds) {
+		try {
+			releaseClaim(claimId, claims.sessionId);
+		} catch {
+			/* best effort */
+		}
+	}
+	try {
+		endSession(claims.sessionId);
+	} catch {
+		/* best effort */
+	}
+}
+
 export function launchEngineStudio(
 	engine: VideoEngineId,
 	projectRoot: string,
@@ -325,8 +393,13 @@ export function launchEngineStudio(
 		const args = [cli, "studio"];
 		if (entry) args.push(entry);
 		if (options.port) args.push("--port", options.port);
-		const res = spawnSync(process.execPath, args, { stdio: "inherit", env, cwd: projectRoot });
-		return res.status ?? 1;
+		const claims = beginVideoStudioClaims("remotion", projectRoot, options.port);
+		try {
+			const res = spawnSync(process.execPath, args, { stdio: "inherit", env, cwd: projectRoot });
+			return res.status ?? 1;
+		} finally {
+			releaseVideoStudioClaims(claims);
+		}
 	}
 
 	if (engine === "blender") {
@@ -337,10 +410,19 @@ export function launchEngineStudio(
 		}
 		const { blendFile } = detectBlenderEntry(projectRoot, cfg);
 		const args = blendFile ? [blendFile] : [];
-		const child = spawn(blender, args, { detached: true, stdio: "ignore", env, cwd: projectRoot });
-		child.unref();
-		console.log(`Blender Studio abierto (${blender}${blendFile ? ` -> ${blendFile}` : ""}). Activá 'Start MCP Server' en el panel N -> MCP for Blender si querés editarlo por MCP.`);
-		return 0;
+		const claims = beginVideoStudioClaims("blender", projectRoot, options.port);
+		try {
+			const child = spawn(blender, args, { detached: true, stdio: "ignore", env, cwd: projectRoot });
+			child.unref();
+			console.log(`Blender Studio abierto (${blender}${blendFile ? ` -> ${blendFile}` : ""}). Activá 'Start MCP Server' en el panel N -> MCP for Blender si querés editarlo por MCP.`);
+			// Detached: the claim intentionally outlives this CLI process so a
+			// later audit can find the studio if it is never closed.
+			return 0;
+		} catch (err) {
+			releaseVideoStudioClaims(claims);
+			console.error(`Could not open Blender: ${err instanceof Error ? err.message : String(err)}`);
+			return 1;
+		}
 	}
 
 	if (engine === "manim") {
