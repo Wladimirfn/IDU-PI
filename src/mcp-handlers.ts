@@ -3,7 +3,22 @@ import { arbitrateAndRecord } from "./arbitration-run.js";
 import { looksLikeHighRiskMitigation, normalizeThreshold } from "./arbitration.js";
 import { getIduHome, IDU_HOME } from "./config.js";
 import { listDecisions, recordDecision } from "./decision-ledger.js";
-import { buildMachineAudit, buildMachineCheck } from "./ecosystem/handshake.js";
+import {
+	buildMachineAudit,
+	buildMachineCheck,
+	captureProcessIdentity,
+} from "./ecosystem/handshake.js";
+import { applyReap, planReap, REAP_SCOPES, type ReapScope } from "./ecosystem/reap.js";
+import {
+	addClaim,
+	heartbeatSession,
+	loadRegistryState,
+	registerSession,
+	releaseAllSessionClaims,
+	releaseClaim,
+} from "./ecosystem/registry.js";
+import { buildMachineStatusSnapshot } from "./ecosystem/status.js";
+import type { EcosystemClaimKind } from "./ecosystem/types.js";
 import { listFleets, resolveEffectiveFleet } from "./fleets.js";
 import { CrossCliProcessManager } from "./process-manager.js";
 import { runPostflight, runPreflight, type ChangeMode } from "./quality.js";
@@ -23,6 +38,14 @@ import { DEFAULT_DELEGATE_TIMEOUT_MS } from "./timeouts.js";
 const manager = CrossCliProcessManager.getInstance();
 
 type HandlerArgs = Record<string, unknown>;
+
+function toolError(text: string): unknown {
+	return { isError: true, content: [{ type: "text", text }] };
+}
+
+function toolText(payload: unknown): unknown {
+	return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }] };
+}
 
 function machineHandshakeDisabled(): boolean {
 	const value = process.env.IDU_SKIP_MACHINE_HANDSHAKE;
@@ -355,6 +378,244 @@ export async function handleArbitrate(args: HandlerArgs): Promise<unknown> {
 	};
 }
 
+const MACHINE_STATUS_SECTIONS = [
+	"summary",
+	"hardware",
+	"live",
+	"processes",
+	"residuals",
+	"sessions",
+	"ports",
+	"flags",
+	"warnings",
+] as const;
+
+type MachineStatusSection = (typeof MACHINE_STATUS_SECTIONS)[number];
+
+/**
+ * The full process table is the only expensive section, so it is opt-in. A
+ * status call from an orchestration turn should stay a few hundred bytes.
+ */
+const DEFAULT_MACHINE_STATUS_SECTIONS: readonly MachineStatusSection[] = [
+	"summary",
+	"hardware",
+	"live",
+	"residuals",
+	"sessions",
+	"ports",
+	"flags",
+	"warnings",
+];
+
+export async function handleMachineStatus(args: HandlerArgs): Promise<unknown> {
+	const requested = Array.isArray(args.include) ? args.include.map(String) : [];
+	const unknownSections = requested.filter(
+		(section) => !MACHINE_STATUS_SECTIONS.includes(section as MachineStatusSection),
+	);
+	if (unknownSections.length > 0) {
+		return toolError(
+			`Unknown machine status section(s): ${unknownSections.join(", ")}. ` +
+				`Valid sections: ${MACHINE_STATUS_SECTIONS.join(", ")}.`,
+		);
+	}
+	const sections =
+		requested.length > 0
+			? new Set(requested as MachineStatusSection[])
+			: new Set(DEFAULT_MACHINE_STATUS_SECTIONS);
+	const iduHome = getIduHome();
+	const projectPath = args.project_path ? String(args.project_path) : undefined;
+
+	const snapshot = await buildMachineStatusSnapshot({
+		iduHome,
+		fresh: args.fresh === true,
+	});
+
+	const payload: Record<string, unknown> = {
+		ok: true,
+		schemaVersion: snapshot.schemaVersion,
+		classifierVersion: snapshot.classifierVersion,
+		capturedAt: snapshot.capturedAt,
+		platform: snapshot.platform,
+		bootId: snapshot.bootId,
+		iduHome,
+		sections: [...sections],
+	};
+	if (projectPath) payload.projectPath = projectPath;
+
+	if (sections.has("summary")) {
+		payload.summary = {
+			currentUser: snapshot.currentUser,
+			counts: snapshot.counts,
+			activeSessions: snapshot.activeSessions.length,
+			unreleasedClaimsCount: snapshot.unreleasedClaimsCount,
+			residualProcesses: snapshot.residuals.length,
+			residualClaims: snapshot.residualClaims.length,
+			ramFreeBytes: snapshot.live?.memory.availableBytes ?? null,
+			ramUsedPercent: snapshot.live?.memory.usedPercent ?? null,
+			warningCount: snapshot.warnings.length,
+		};
+	}
+	if (sections.has("hardware")) payload.hardware = snapshot.hardware;
+	if (sections.has("live")) payload.live = snapshot.live;
+	if (sections.has("processes")) payload.processes = snapshot.processes;
+	if (sections.has("residuals")) {
+		payload.residuals = snapshot.residuals;
+		payload.residualClaims = snapshot.residualClaims;
+	}
+	if (sections.has("sessions")) payload.activeSessions = snapshot.activeSessions;
+	if (sections.has("ports")) payload.listeningPorts = snapshot.listeningPorts;
+	if (sections.has("flags")) payload.flags = snapshot.flags;
+	if (sections.has("warnings")) payload.warnings = snapshot.warnings;
+
+	return toolText(payload);
+}
+
+export async function handleMachineClaim(args: HandlerArgs): Promise<unknown> {
+	const action = String(args.action ?? "");
+	const iduHome = getIduHome();
+	const registryOptions = { iduHome };
+	const sessionId = args.session_id ? String(args.session_id) : undefined;
+
+	try {
+		if (action === "register" || action === "heartbeat") {
+			if (!sessionId) {
+				return toolError(`idu_machine_claim action '${action}' requires session_id.`);
+			}
+			const existing = action === "heartbeat" ? heartbeatSession(sessionId, registryOptions) : null;
+			const session =
+				existing ??
+				registerSession(
+					{
+						sessionId,
+						harness: process.env.IDU_HARNESS ?? "mcp",
+						projectPath: process.cwd(),
+					},
+					registryOptions,
+				);
+			return toolText({ ok: true, action, session });
+		}
+
+		if (action === "claim") {
+			if (!sessionId) {
+				return toolError("idu_machine_claim action 'claim' requires session_id.");
+			}
+			const kind = String(args.kind ?? "");
+			if (kind !== "process" && kind !== "port" && kind !== "artifact") {
+				return toolError(
+					"idu_machine_claim action 'claim' requires kind: process | port | artifact.",
+				);
+			}
+			const purpose = args.purpose ? String(args.purpose) : "";
+			if (!purpose) {
+				return toolError("idu_machine_claim action 'claim' requires purpose.");
+			}
+
+			const pid = typeof args.pid === "number" ? args.pid : undefined;
+			if (pid !== undefined && (!Number.isInteger(pid) || pid <= 0)) {
+				return toolError("idu_machine_claim pid must be a positive integer.");
+			}
+			const port = typeof args.port === "number" ? args.port : undefined;
+			if (port !== undefined && (!Number.isInteger(port) || port <= 0 || port > 65_535)) {
+				return toolError("idu_machine_claim port must be an integer between 1 and 65535.");
+			}
+			const ttlMs = typeof args.ttl_ms === "number" ? args.ttl_ms : undefined;
+			if (ttlMs !== undefined && (!Number.isInteger(ttlMs) || ttlMs <= 0)) {
+				return toolError("idu_machine_claim ttl_ms must be a positive integer.");
+			}
+			const identity =
+				pid !== undefined
+					? ((await captureProcessIdentity(pid)) ?? {
+							bootId: "unknown",
+							pid,
+							startTime: "",
+							exePath: "",
+						})
+					: undefined;
+
+			// The claim needs an owning session; check it in on demand, exactly
+			// like the CLI does, so a claim can never be orphaned by accident.
+			if (!loadRegistryState(registryOptions).sessions.has(sessionId)) {
+				registerSession(
+					{ sessionId, harness: process.env.IDU_HARNESS ?? "mcp", projectPath: process.cwd() },
+					registryOptions,
+				);
+			}
+
+			const claim = addClaim(
+				{
+					sessionId,
+					kind: kind as EcosystemClaimKind,
+					purpose,
+					identity,
+					port,
+					path: args.path ? String(args.path) : undefined,
+					regenerable: args.regenerable === true ? true : undefined,
+					stopHint: args.stop_hint ? String(args.stop_hint) : undefined,
+					ttlMs,
+				},
+				registryOptions,
+			);
+			return toolText({ ok: true, action, claim });
+		}
+
+		if (action === "release") {
+			if (!sessionId) {
+				return toolError("idu_machine_claim action 'release' requires session_id.");
+			}
+			const claimId = args.claim_id ? String(args.claim_id) : undefined;
+			if (claimId) {
+				const result = releaseClaim(claimId, sessionId, registryOptions);
+				return toolText({ ok: result.ok, action, result });
+			}
+			const released = releaseAllSessionClaims(sessionId, registryOptions);
+			return toolText({ ok: true, action, released });
+		}
+
+		return toolError(`Unknown idu_machine_claim action '${action}'.`);
+	} catch (err) {
+		return toolError(
+			`idu_machine_claim failed: ${err instanceof Error ? err.message : String(err)}`,
+		);
+	}
+}
+
+export async function handleMachineReap(args: HandlerArgs): Promise<unknown> {
+	const mode = String(args.mode ?? "");
+	const iduHome = getIduHome();
+	const include = Array.isArray(args.include) ? args.include.map(String) : [];
+
+	try {
+		if (mode === "plan") {
+			const scopeRaw = args.scope ? String(args.scope) : "residual";
+			if (!REAP_SCOPES.includes(scopeRaw as ReapScope)) {
+				return toolError(
+					`Unknown reap scope '${scopeRaw}'. Expected one of: ${REAP_SCOPES.join(", ")}.`,
+				);
+			}
+			const plan = await planReap({ iduHome, scope: scopeRaw as ReapScope });
+			return toolText({ ok: true, plan });
+		}
+
+		if (mode === "apply") {
+			const planToken = args.plan_token ? String(args.plan_token) : "";
+			if (!planToken) {
+				return toolError("idu_machine_reap mode 'apply' requires plan_token.");
+			}
+			const report = await applyReap({ planToken, include, iduHome });
+			// A refused plan returns the full report so the caller can see why
+			// nothing was touched, and never reads as a successful reap.
+			if (!report.ok) return toolError(JSON.stringify(report, null, 2));
+			return toolText(report);
+		}
+
+		return toolError(`Unknown idu_machine_reap mode '${mode}'.`);
+	} catch (err) {
+		return toolError(
+			`idu_machine_reap failed: ${err instanceof Error ? err.message : String(err)}`,
+		);
+	}
+}
+
 export const TOOL_HANDLERS: Record<string, (args: HandlerArgs) => Promise<unknown>> = {
 	idu_status: handleStatus,
 	idu_project_status: handleStatus,
@@ -370,4 +631,7 @@ export const TOOL_HANDLERS: Record<string, (args: HandlerArgs) => Promise<unknow
 	idu_worker_wait: handleWorkerWait,
 	idu_session_list: handleSessionList,
 	idu_arbitrate: handleArbitrate,
+	idu_machine_status: handleMachineStatus,
+	idu_machine_claim: handleMachineClaim,
+	idu_machine_reap: handleMachineReap,
 };

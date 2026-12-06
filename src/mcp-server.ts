@@ -422,6 +422,135 @@ export const TOOLS = [
 			required: ["options"],
 		},
 	},
+	{
+		name: "idu_machine_status",
+		description:
+			"Universal machine-ecosystem overview: hardware and live RAM/GPU metrics, active sessions and claims, the 8-tier process classification, residual processes, and listening ports. Reads the shared probe cache by default so it stays cheap; pass fresh to force an OS probe.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				include: {
+					type: "array",
+					items: {
+						type: "string",
+						enum: [
+							"summary",
+							"hardware",
+							"live",
+							"processes",
+							"residuals",
+							"sessions",
+							"ports",
+							"flags",
+							"warnings",
+						],
+					},
+					description:
+						"Sections to return. Defaults to every section except the full process table, which is large and must be requested explicitly.",
+				},
+				project_path: {
+					type: "string",
+					description: "Optional project path to echo in the report.",
+				},
+				fresh: {
+					type: "boolean",
+					description:
+						"When true, forces a fresh OS probe instead of the short-lived live snapshot cache.",
+				},
+			},
+		},
+	},
+	{
+		name: "idu_machine_claim",
+		description:
+			"Machine-ecosystem check-in and resource leases. Registers or heartbeats a session, claims a process/port/artifact so other agents see the ownership, or releases claims. Claiming before spawning, downloading, or binding a port is what keeps reclamation safe.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				action: {
+					type: "string",
+					enum: ["register", "heartbeat", "claim", "release"],
+					description:
+						"register: check a session in. heartbeat: refresh its liveness. claim: own a process/port/artifact lease. release: free one claim_id or every open claim of the session.",
+				},
+				session_id: {
+					type: "string",
+					description: "Session identifier that owns the claim. Required for every action.",
+				},
+				kind: {
+					type: "string",
+					enum: ["process", "port", "artifact"],
+					description: "Resource kind to claim. Required by action 'claim'.",
+				},
+				claim_id: {
+					type: "string",
+					description: "Claim to release. When omitted, action 'release' frees every open claim of the session.",
+				},
+				pid: {
+					type: "number",
+					description: "Process id to claim. Its full (bootId, pid, startTime, exePath) identity is captured when possible.",
+				},
+				port: {
+					type: "number",
+					description: "Listening port to claim.",
+				},
+				path: {
+					type: "string",
+					description: "Artifact path or directory to claim.",
+				},
+				purpose: {
+					type: "string",
+					description: "Why the resource is claimed. Required by action 'claim'.",
+				},
+				regenerable: {
+					type: "boolean",
+					description: "True when the artifact can be rebuilt from source, so reclaiming it is cheap.",
+				},
+				ttl_ms: {
+					type: "number",
+					description: "Claim TTL in milliseconds (default: 24 hours).",
+				},
+				stop_hint: {
+					type: "string",
+					description:
+						"Optional whitelisted stop command (for example 'gradlew --stop') that a reap may run before escalating.",
+				},
+			},
+			required: ["action"],
+		},
+	},
+	{
+		name: "idu_machine_reap",
+		description:
+			"Safe reclamation of machine resources. mode 'plan' returns an expiring plan token listing only plausible residual targets; mode 'apply' revalidates every target's identity and classification against the live machine, then walks a graceful kill ladder (whitelisted stop hint, graceful termination, force tree kill). Non-residual scopes require an explicit include list.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				mode: {
+					type: "string",
+					enum: ["plan", "apply"],
+					description: "plan: build and persist an expiring plan. apply: execute a plan token.",
+				},
+				plan_token: {
+					type: "string",
+					description: "Token returned by mode 'plan'. Required by mode 'apply'.",
+				},
+				include: {
+					type: "array",
+					items: { type: "string" },
+					description:
+						"Target IDs to act on. Required for non-residual scopes; narrows a residual plan when provided.",
+				},
+				scope: {
+					type: "string",
+					enum: ["residual", "unclaimed", "third-party", "anomaly"],
+					description:
+						"Planning scope. 'residual' (default) covers processes whose owner is gone; every other scope is opt-in per target.",
+				},
+			},
+			required: ["mode"],
+		},
+	},
 ];
 
 export function validateToolInput(

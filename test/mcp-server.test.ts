@@ -88,8 +88,8 @@ test("MCP tools/list is complete for the orchestrator", async () => {
 	assert.ok(listed.tools.some((t) => t.name === "idu_delegate"));
 });
 
-test("MCP server exposes exactly 14 tools", () => {
-	assert.equal(TOOLS.length, 14);
+test("MCP server exposes exactly 17 tools", () => {
+	assert.equal(TOOLS.length, 17);
 	const names = TOOLS.map((t) => t.name);
 	assert.ok(names.includes("idu_status"));
 	assert.ok(names.includes("idu_preflight"));
@@ -104,6 +104,9 @@ test("MCP server exposes exactly 14 tools", () => {
 	assert.ok(names.includes("idu_capabilities"));
 	assert.ok(names.includes("idu_session_list"));
 	assert.ok(names.includes("idu_arbitrate"));
+	assert.ok(names.includes("idu_machine_status"));
+	assert.ok(names.includes("idu_machine_claim"));
+	assert.ok(names.includes("idu_machine_reap"));
 });
 
 test("MCP initialize returns valid 2024-11-05 protocol", async () => {
@@ -251,7 +254,7 @@ test("buildWorkerArgs enforces fail-closed permissions", async () => {
 	assert.ok(res4.args.includes("bypassPermissions"), "Strict workspace must allow bypass");
 });
 
-test("Protocol Guard: SKILL.md documents exactly the 14 canonical tools with zero ghosts", async () => {
+test("Protocol Guard: SKILL.md documents exactly the 17 canonical tools with zero ghosts", async () => {
 	const { readFileSync } = await import("node:fs");
 	const { resolve } = await import("node:path");
 
@@ -273,7 +276,7 @@ test("Protocol Guard: SKILL.md documents exactly the 14 canonical tools with zer
 	const mentionedTools = Array.from(tableText.matchAll(/`idu_[a-z0-9_]+`/g)).map((m) => m[0].replace(/`/g, ""));
 	const uniqueMentioned = Array.from(new Set(mentionedTools));
 
-	assert.equal(uniqueMentioned.length, 14, `Expected exactly 14 unique tools in SKILL table, found: ${uniqueMentioned.length}`);
+	assert.equal(uniqueMentioned.length, 17, `Expected exactly 17 unique tools in SKILL table, found: ${uniqueMentioned.length}`);
 
 	// Verify byte identity across copies
 	const agentsSkillPath = resolve(".agents/skills/idu-pi-parent-protocol/SKILL.md");

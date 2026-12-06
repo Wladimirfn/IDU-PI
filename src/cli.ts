@@ -1115,6 +1115,8 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi machine status [--json] [--fresh]   Live process/port snapshot with 8-tier classification");
 	out("  idu-pi machine housekeeping [--dry-run|--apply] [--json] Retention, stale locks, backups & JSONL compaction");
 	out("  idu-pi machine claim --session <id> --kind <process|port|artifact> --purpose <text>");
+	out("  idu-pi machine reap --plan [--scope <residual|unclaimed|third-party|anomaly>] [--json]");
+	out("  idu-pi machine reap --apply <token> [--include <id1,id2>] [--json]");
 	out("  idu-pi machine heartbeat --session <id>    Refresh a session heartbeat");
 	out("  idu-pi machine release --session <id> [--claim-id <id> | --all]");
 	out("  idu-pi machine disk <scan|refresh|status>  Metadata-only disk index scanner & section refresh");

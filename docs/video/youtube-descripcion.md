@@ -18,7 +18,7 @@ Ningún modelo gana en todo, y el arnés pesa más que el modelo. IDU-PI asigna 
 • Arbitra: motor de tres capas: Kev (local en GPU), Jev (nube) y fallback determinista Risk-First a costo cero.
 • ONE ORCHESTRATOR RULE: un worker nunca vuelve a delegar.
 • Memoria compartida con Engram: un cerebro, muchos agentes.
-• 14 herramientas MCP para cualquier cliente compatible.
+• 17 herramientas MCP para cualquier cliente compatible.
 
 📊 Resultados medidos
 9 configuraciones · 3 pruebas con tests ocultos · 127/133 tests superados · 0 cortes de comunicación en ~70 runs.

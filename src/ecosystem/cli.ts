@@ -21,6 +21,7 @@ import {
 	restoreStartupEntry,
 } from "./startup.js";
 import { buildMachineStatusSnapshot, type MachineStatusSnapshot } from "./status.js";
+import { applyReap, planReap, REAP_SCOPES, type ReapScope } from "./reap.js";
 import type { EcosystemClaimKind, ProcessIdentity } from "./types.js";
 
 const GiB = 1024 ** 3;
@@ -56,6 +57,10 @@ function printMachineUsage(): void {
 			"  idu-pi machine claim --session <id> --kind <process|port|artifact> --purpose <text>",
 			"                         [--pid <n>] [--port <n>] [--path <p>] [--regenerable]",
 			"                         [--stop-hint <cmd>] [--json]",
+			"  idu-pi machine reap --plan [--scope <residual|unclaimed|third-party|anomaly>] [--json]",
+			"                                            Expiring reap plan for residual processes",
+			"  idu-pi machine reap --apply <token> [--include <id1,id2>] [--json]",
+			"                                            Revalidate & reclaim an approved plan",
 			"  idu-pi machine heartbeat --session <id> [--json]",
 			"  idu-pi machine release --session <id> [--claim-id <id> | --all] [--json]",
 			"  idu-pi machine disk scan [--path <dir>] [--json]     Index a directory section (metadata only)",
@@ -240,6 +245,111 @@ function runRelease(args: string[], asJson: boolean): void {
 		else console.log(`Released ${released} claim(s) for session ${sessionId}.`);
 	} catch (err) {
 		console.error(`Could not release claims: ${err instanceof Error ? err.message : String(err)}`);
+		process.exitCode = 1;
+	}
+}
+
+function parseIncludeList(args: string[]): string[] {
+	const raw = flagValue(args, "--include");
+	if (!raw) return [];
+	return raw
+		.split(",")
+		.map((value) => value.trim())
+		.filter(Boolean);
+}
+
+async function runReapCli(args: string[], asJson: boolean): Promise<void> {
+	const applyIndex = args.indexOf("--apply");
+	if (applyIndex !== -1) {
+		const token = args[applyIndex + 1];
+		if (!token || token.startsWith("--")) {
+			console.error("machine reap --apply requires a plan token.");
+			process.exitCode = 1;
+			return;
+		}
+		try {
+			const report = await applyReap({ planToken: token, include: parseIncludeList(args) });
+			if (asJson) {
+				printJson(report);
+			} else if (!report.ok) {
+				console.error(`Reap refused: ${report.reason ?? "unknown reason"}`);
+			} else {
+				console.log(`Reap applied ${report.planToken}`);
+				console.log(
+					`  RAM free: ${formatBytes(report.ramFreeBeforeBytes)} -> ${formatBytes(report.ramFreeAfterBytes)} (freed ${formatBytes(report.freedBytes)})`,
+				);
+				console.log(
+					`  terminated: ${report.terminated.length} · skipped: ${report.skipped.length}`,
+				);
+				for (const outcome of report.terminated) {
+					console.log(`    - ${outcome.targetId} pid ${outcome.pid}: ${outcome.reason}`);
+				}
+				for (const outcome of report.skipped) {
+					console.log(
+						`    - skipped ${outcome.targetId} pid ${outcome.pid}: ${outcome.reason}`,
+					);
+				}
+				for (const kept of report.keptAliveSummary) {
+					if (kept.count > 0) {
+						console.log(`  kept alive: ${kept.category} ${kept.count} — ${kept.reason}`);
+					}
+				}
+			}
+			if (!report.ok) process.exitCode = 1;
+		} catch (err) {
+			console.error(`Machine reap failed: ${err instanceof Error ? err.message : String(err)}`);
+			process.exitCode = 1;
+		}
+		return;
+	}
+
+	if (!args.includes("--plan")) {
+		console.error("machine reap requires --plan or --apply <token>.");
+		process.exitCode = 1;
+		return;
+	}
+
+	const scopeRaw = flagValue(args, "--scope") ?? "residual";
+	if (!REAP_SCOPES.includes(scopeRaw as ReapScope)) {
+		console.error(
+			`--scope expects one of: ${REAP_SCOPES.join(", ")}, got "${scopeRaw}".`,
+		);
+		process.exitCode = 1;
+		return;
+	}
+
+	try {
+		const plan = await planReap({ scope: scopeRaw as ReapScope });
+		if (asJson) {
+			printJson(plan);
+			return;
+		}
+		console.log(`Reap plan ${plan.planToken} (${plan.scope}) · expires ${plan.expiresAt}`);
+		console.log(
+			`  ${plan.targets.length} target(s)${plan.ramFreeBytes !== null ? ` · ${formatBytes(plan.ramFreeBytes)} RAM free` : ""}`,
+		);
+		for (const target of plan.targets) {
+			const hint = target.stopHint ? ` · stop hint: ${target.stopHint}` : "";
+			console.log(
+				`  ${target.targetId} pid ${target.pid} ${target.category} ${formatBytes(target.rssBytes)} — ${target.reason}${hint}`,
+			);
+		}
+		if (plan.targets.length === 0) {
+			console.log("  Nothing reclaimable in this scope.");
+		}
+		for (const kept of plan.neverTargeted) {
+			if (kept.count > 0) console.log(`  kept alive: ${kept.category} ${kept.count}`);
+		}
+		if (plan.targets.length > 0) {
+			const include =
+				plan.scope === "residual"
+					? ""
+					: ` --include ${plan.targets.slice(0, 2).map((target) => target.targetId).join(",")}`;
+			console.log("");
+			console.log(`Apply with: idu-pi machine reap --apply ${plan.planToken}${include}`);
+		}
+	} catch (err) {
+		console.error(`Machine reap failed: ${err instanceof Error ? err.message : String(err)}`);
 		process.exitCode = 1;
 	}
 }
@@ -512,6 +622,11 @@ export async function runMachineCli(args: string[]): Promise<void> {
 
 	if (sub === "startup") {
 		await runStartupCli(args.slice(1), asJson);
+		return;
+	}
+
+	if (sub === "reap") {
+		await runReapCli(args.slice(1), asJson);
 		return;
 	}
 
