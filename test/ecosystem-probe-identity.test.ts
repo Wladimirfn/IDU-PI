@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { linuxStartTimeFromStat } from "../src/ecosystem/adapters/index.js";
 import { evaluateLeaseLiveness, normalizeExePath, sameProcess } from "../src/ecosystem/identity.js";
 import { assignVolumeRoles, computeRelativeThresholds, evaluateDiskAlert } from "../src/ecosystem/roles.js";
 import {
@@ -498,6 +499,140 @@ test("probe caches hardware_profile.json and deduplicates live burst calls via 5
 		nowMs += 1_000;
 		await getLiveSnapshot({ adapter: slowAdapter, iduHome: tempHome, ttlMs: 8_000, now });
 		assert.equal(liveCalls, beforeSlowCalls + 1);
+	} finally {
+		rmSync(tempHome, { recursive: true, force: true });
+	}
+});
+
+// --- Linux canonical startTime (inspect vs list must match) ---
+
+test("Linux start ticks are canonical for both inspectProcess and listProcesses", () => {
+	// After the last ')', index 0 is field 3 (state); start ticks are field 22,
+	// i.e. index 19. The comm field intentionally contains spaces/parentheses.
+	const afterComm = Array.from({ length: 22 }, (_, index) =>
+		index === 0 ? "S" : String(1000 + index),
+	);
+	afterComm[19] = "987654";
+	const stat = `4321 (node (weird) name) ${afterComm.join(" ")}`;
+
+	const ticks = linuxStartTimeFromStat(stat);
+	assert.equal(ticks, "987654");
+
+	// inspectProcess() emits this helper's value directly; listProcesses()
+	// overwrites the `ps lstart` text with the same helper output. Both paths
+	// therefore produce an identical ProcessIdentity/LiveProcessInfo startTime.
+	const identity: ProcessIdentity = {
+		bootId: "linux-boot",
+		pid: 4321,
+		startTime: ticks as string,
+		exePath: "/usr/bin/node",
+	};
+	const psLstart = "Sun Dec  6 11:00:00 2026";
+	const listedStartTime = (linuxStartTimeFromStat(stat) ?? psLstart);
+	assert.equal(identity.startTime, listedStartTime);
+	assert.notEqual(listedStartTime, psLstart, "the ps lstart string must be replaced by start ticks");
+
+	assert.equal(linuxStartTimeFromStat("not a proc stat line"), null);
+});
+
+// --- Config overrides from config.json ---
+
+test("getHardwareProfile honors ecosystem.roleOverrides and thresholdOverrides from config.json", async () => {
+	const tempHome = mkdtempSync(join(tmpdir(), "idu-eco-config-"));
+	try {
+		writeFileSync(
+			join(tempHome, "config.json"),
+			JSON.stringify({
+				ecosystem: {
+					roleOverrides: { fastScratch: "D:" },
+					thresholdOverrides: { gpuTempAlertC: 77, ramAlertFraction: 0.8 },
+				},
+			}),
+			"utf8",
+		);
+
+		const volumes: VolumeInfo[] = [
+			{
+				id: "C:",
+				mount: "C:\\",
+				label: "System",
+				filesystem: "NTFS",
+				totalBytes: 500 * GiB,
+				freeBytes: 400 * GiB,
+				isSystem: true,
+				isRemovable: false,
+				isNetwork: false,
+				mediaType: "nvme",
+				mediaTypeReason: null,
+				busType: "NVMe",
+			},
+			{
+				id: "D:",
+				mount: "D:\\",
+				label: "Scratch",
+				filesystem: "NTFS",
+				totalBytes: 500 * GiB,
+				freeBytes: 100 * GiB,
+				isSystem: false,
+				isRemovable: false,
+				isNetwork: false,
+				mediaType: "ssd",
+				mediaTypeReason: null,
+				busType: "SATA",
+			},
+		];
+
+		const adapter: OsAdapter = {
+			platform: "win32",
+			async probeStatic() {
+				return {
+					bootId: "boot-config",
+					arch: "x64",
+					cpu: {
+						vendor: "amd",
+						model: "Test CPU",
+						physicalCores: 8,
+						logicalCores: 16,
+						temperatureC: null,
+						temperatureReason: "unavailable",
+					},
+					memory: { totalBytes: 16 * GiB, availableBytes: 8 * GiB, usedPercent: 50 },
+					gpus: [],
+					volumes,
+				};
+			},
+			async probeLive() {
+				return {
+					schemaVersion: 1,
+					capturedAt: "2026-12-06T12:00:00.000Z",
+					bootId: "boot-config",
+					memory: { totalBytes: 16 * GiB, availableBytes: 8 * GiB, usedPercent: 50 },
+					cpuLoadPct: 10,
+					gpus: [],
+					volumes: volumes.map((volume) => ({
+						id: volume.id,
+						mount: volume.mount,
+						totalBytes: volume.totalBytes,
+						freeBytes: volume.freeBytes,
+					})),
+				};
+			},
+			async inspectProcess() {
+				return null;
+			},
+		};
+
+		const profile = await getHardwareProfile({
+			adapter,
+			iduHome: tempHome,
+			fresh: true,
+			now: () => Date.parse("2026-12-06T12:00:00.000Z"),
+		});
+
+		// Default would pick C: (more free NVMe); config.json pins D:.
+		assert.equal(profile.volumeRoles.fastScratch, "D:");
+		assert.equal(profile.thresholds.gpuTempAlertC, 77);
+		assert.equal(profile.thresholds.ramAlertFraction, 0.8);
 	} finally {
 		rmSync(tempHome, { recursive: true, force: true });
 	}

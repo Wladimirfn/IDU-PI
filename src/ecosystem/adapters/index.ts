@@ -271,6 +271,24 @@ function readTextSafe(filePath: string): string | null {
 	}
 }
 
+/**
+ * Canonical Linux process start time: field 22 of `/proc/<pid>/stat` (start
+ * ticks since boot). Both `inspectProcess()` and `listProcesses()` must use
+ * this exact representation; `ps lstart` is a human date string and would make
+ * `sameProcess()` fail to match the same process on Linux.
+ *
+ * The parser splits after the last `)` because the comm field may contain
+ * spaces and parentheses. Index 19 of the post-comm fields is field 22.
+ */
+export function linuxStartTimeFromStat(stat: string): string | null {
+	const rparen = stat.lastIndexOf(")");
+	if (rparen === -1) return null;
+	const fields = stat.slice(rparen + 2).trim().split(/\s+/);
+	const startTicks = fields[19];
+	if (!startTicks || !/^\d+$/.test(startTicks)) return null;
+	return startTicks;
+}
+
 function readLinuxHwmonCpuTemp(): number | null {
 	const base = "/sys/class/hwmon";
 	if (!existsSync(base)) return null;
@@ -412,10 +430,7 @@ function createLinuxAdapter(): OsAdapter {
 			if (!Number.isInteger(pid) || pid <= 0) return null;
 			const stat = readTextSafe(`/proc/${pid}/stat`);
 			if (!stat) return null;
-			const rparen = stat.lastIndexOf(")");
-			if (rparen === -1) return null;
-			const fields = stat.slice(rparen + 2).trim().split(/\s+/);
-			const startTicks = fields[19];
+			const startTicks = linuxStartTimeFromStat(stat);
 			if (!startTicks) return null;
 			const exePath = (await runExec("readlink", ["-f", `/proc/${pid}/exe`], 2_000))?.trim();
 			if (!exePath) return null;
@@ -423,7 +438,17 @@ function createLinuxAdapter(): OsAdapter {
 			return { bootId, pid, startTime: startTicks, exePath };
 		},
 		async listProcesses(): Promise<LiveProcessInfo[]> {
-			return (await readProcessListing()).processes;
+			const listing = await readProcessListing();
+			// Replace the `ps lstart` text with the same canonical start ticks
+			// `inspectProcess()` returns, so identity comparisons actually match.
+			// Fall back to lstart only when /proc/<pid>/stat is unreadable.
+			for (const processInfo of listing.processes) {
+				const stat = readTextSafe(`/proc/${processInfo.pid}/stat`);
+				if (!stat) continue;
+				const startTicks = linuxStartTimeFromStat(stat);
+				if (startTicks) processInfo.startTime = startTicks;
+			}
+			return listing.processes;
 		},
 		async listListeningPorts(): Promise<ListeningPortInfo[]> {
 			return (await readProcessListing()).ports;

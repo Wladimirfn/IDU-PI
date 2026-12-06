@@ -164,20 +164,42 @@ function collectDiskAlerts(
 	snapshot: PressureSensorInput,
 	thresholds: RelativeThresholds,
 ): DiskAlertStatus[] {
-	const volumes =
-		snapshot.hardware?.volumes?.map((volume) => ({
+	const liveById = new Map(
+		(snapshot.live?.volumes ?? []).map((volume) => [volume.id, volume]),
+	);
+	const volumes: Array<{
+		id: string;
+		mount: string;
+		totalBytes: number;
+		freeBytes: number;
+	}> = [];
+
+	// Static hardware carries the stable volume identity; live metrics carry
+	// fresher free bytes. Prefer live freeBytes whenever the same volume id is
+	// present, otherwise the alert lags a filling disk by up to a day.
+	for (const volume of snapshot.hardware?.volumes ?? []) {
+		const liveVolume = liveById.get(volume.id);
+		volumes.push({
 			id: volume.id,
 			mount: volume.mount,
-			totalBytes: volume.totalBytes,
-			freeBytes: volume.freeBytes,
-		})) ??
-		snapshot.live?.volumes?.map((volume) => ({
-			id: volume.id,
-			mount: volume.mount,
-			totalBytes: volume.totalBytes,
-			freeBytes: volume.freeBytes,
-		})) ??
-		[];
+			totalBytes: liveVolume?.totalBytes ?? volume.totalBytes,
+			freeBytes: liveVolume?.freeBytes ?? volume.freeBytes,
+		});
+	}
+
+	// Volumes that exist only in the live snapshot still matter (e.g. a newly
+	// mounted drive), so include them rather than dropping the alert entirely.
+	const known = new Set(volumes.map((volume) => volume.id));
+	for (const liveVolume of snapshot.live?.volumes ?? []) {
+		if (known.has(liveVolume.id)) continue;
+		volumes.push({
+			id: liveVolume.id,
+			mount: liveVolume.mount,
+			totalBytes: liveVolume.totalBytes,
+			freeBytes: liveVolume.freeBytes,
+		});
+	}
+
 	return volumes.map((volume) => evaluateDiskAlert(volume, thresholds));
 }
 

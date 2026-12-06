@@ -18,6 +18,7 @@ import type {
 	HardwareProfile,
 	LiveSnapshot,
 	MemoryInfo,
+	VolumeInfo,
 } from "../src/ecosystem/types.js";
 import {
 	buildAgentTuiSnapshot,
@@ -231,6 +232,39 @@ test("high GPU temperature throttles cleanly without ever recommending a kill; n
 	assert.equal(noTemp.gpuHot, false);
 	assert.equal(noTemp.maxGpuTempC, null);
 	assert.equal(noTemp.ramAlert, false);
+});
+
+test("disk pressure prefers fresher live volume freeBytes over stale static hardware bytes", () => {
+	const staleDisk: VolumeInfo = {
+		id: "C:",
+		mount: "C:\\",
+		label: "OS",
+		filesystem: "NTFS",
+		totalBytes: 256 * GiB,
+		// Static scan says 100 GiB free (~39%): no alert on stale data.
+		freeBytes: 100 * GiB,
+		isSystem: true,
+		isRemovable: false,
+		isNetwork: false,
+		mediaType: "nvme",
+		mediaTypeReason: null,
+		busType: "NVMe",
+	};
+	const probe = snapshot({
+		hardware: { ...hardware(), volumes: [staleDisk] },
+		live: live({
+			volumes: [
+				// Live probe says only 10 GiB free: < 15% and < 40 GiB floor.
+				{ id: "C:", mount: "C:\\", totalBytes: 256 * GiB, freeBytes: 10 * GiB },
+			],
+		}),
+	});
+
+	const pressure = evaluatePressureSensor({ snapshot: probe, nowMs: 1_000 });
+	const alert = pressure.diskAlerts.find((entry) => entry.volumeId === "C:");
+	assert.ok(alert);
+	assert.equal(alert?.freeBytes, 10 * GiB, "live free bytes must override the static snapshot");
+	assert.equal(alert?.alert, true, "the fresher live pressure must raise the disk alert");
 });
 
 test("recordProfileFootprint and loadProfileFootprints persist rolling per-profile averages in an isolated iduHome", () => {

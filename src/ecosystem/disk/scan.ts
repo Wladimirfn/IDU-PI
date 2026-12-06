@@ -1,10 +1,11 @@
-import { constants as osConstants, homedir, setPriority } from "node:os";
+import { constants as osConstants, getPriority, homedir, setPriority } from "node:os";
 import { existsSync, statSync } from "node:fs";
 import { lstat, readFile, readdir } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 
 import { errorCode } from "../../errors.js";
+import { readJsonFile } from "../../json-file.js";
 import {
 	deleteEntries,
 	getIndexedDirectories,
@@ -31,6 +32,12 @@ export interface ScanSectionOptions {
 	onProgress?: (progress: ScanProgress) => void;
 	/** Directory names or absolute paths to record but not descend into. */
 	skipDirs?: string[];
+	/**
+	 * Injectable pause probe. Defaults to reading `scanPaused` from
+	 * `<iduHome>/ecosystem/pressure-state.json`, so admission pressure can
+	 * pause disk scanning without killing it mid-directory.
+	 */
+	isPaused?: () => boolean;
 }
 
 export interface ScanProgress {
@@ -225,11 +232,96 @@ async function detectGitRepo(
 	};
 }
 
-function applyLowPriority(): void {
+/**
+ * Lower this process's priority and return a restore callback. The previous
+ * priority is captured first so a long scan never leaves the user's shell or
+ * MCP server permanently deprioritized. Best-effort: sandboxed environments
+ * may forbid either call.
+ */
+function lowerProcessPriority(): (() => void) | null {
+	let previous: number | undefined;
 	try {
+		previous = getPriority(process.pid);
 		setPriority(process.pid, osConstants.priority.PRIORITY_BELOW_NORMAL);
 	} catch {
-		// best effort: sandboxed or restricted environments may forbid it
+		return null;
+	}
+	return () => {
+		if (previous === undefined) return;
+		try {
+			setPriority(process.pid, previous);
+		} catch {
+			// best effort
+		}
+	};
+}
+
+const PRESSURE_RECHECK_MS = 500;
+
+/**
+ * Pause probe checked between directory chunks. Defaults to the admission
+ * pressure state so a busy machine can pause an in-flight scan; the file is
+ * re-read at most every 500 ms to keep the scan cheap.
+ */
+function makePauseChecker(options: ScanSectionOptions): () => boolean {
+	if (options.isPaused) return options.isPaused;
+	if (!options.iduHome) return () => false;
+	const path = join(options.iduHome, "ecosystem", "pressure-state.json");
+	let checkedAt = 0;
+	let paused = false;
+	return () => {
+		const now = Date.now();
+		if (checkedAt === 0 || now - checkedAt >= PRESSURE_RECHECK_MS) {
+			checkedAt = now;
+			paused = readJsonFile<{ scanPaused?: boolean }>(path)?.scanPaused === true;
+		}
+		return paused;
+	};
+}
+
+/**
+ * Drops index rows under `sectionPath` that this completed scan did not touch.
+ * Only runs for a `complete` scan; `partial`/`cancelled` scans keep every row
+ * so a later resume never loses data.
+ */
+function pruneStaleSectionRows(
+	db: DatabaseSync,
+	sectionPath: string,
+	volId: string,
+	scannedBeforeMs: number,
+): void {
+	const staleEntries = (
+		db
+			.prepare("SELECT path FROM entries WHERE vol_id = ? AND last_seen_ms < ?")
+			.all(volId, scannedBeforeMs) as unknown as Array<{ path: string }>
+	)
+		.map((row) => row.path)
+		.filter((path) => isUnderSection(path, sectionPath));
+	deleteEntries(db, volId, staleEntries);
+
+	const staleRepos = (
+		db
+			.prepare(
+				"SELECT repo_path FROM git_repos WHERE last_seen_ms IS NOT NULL AND last_seen_ms < ?",
+			)
+			.all(scannedBeforeMs) as unknown as Array<{ repo_path: string }>
+	)
+		.map((row) => row.repo_path)
+		.filter((path) => isUnderSection(path, sectionPath));
+	if (staleRepos.length === 0) return;
+
+	const stmt = db.prepare("DELETE FROM git_repos WHERE repo_path = ?");
+	db.exec("BEGIN IMMEDIATE");
+	try {
+		for (const path of staleRepos) stmt.run(path);
+		db.exec("COMMIT");
+	} catch (err) {
+		try {
+			db.exec("ROLLBACK");
+		} catch {
+			// transaction may already be closed
+		}
+		throw err;
 	}
 }
 
@@ -247,11 +339,13 @@ export async function scanSection(options: ScanSectionOptions): Promise<ScanResu
 	const skip = normalizeSkipSet(options.skipDirs);
 	const signal = options.signal;
 
-	if (options.lowPriority) applyLowPriority();
+	const isPaused = makePauseChecker(options);
+	const restorePriority = options.lowPriority ? lowerProcessPriority() : null;
 
-	return withDiskIndexWriter(
-		{ dbPath: options.dbPath, iduHome: options.iduHome },
-		async (db) => {
+	try {
+		return await withDiskIndexWriter(
+			{ dbPath: options.dbPath, iduHome: options.iduHome },
+			async (db) => {
 			const startedAtMs = Date.now();
 			let dirsScanned = 0;
 			let filesScanned = 0;
@@ -356,6 +450,13 @@ export async function scanSection(options: ScanSectionOptions): Promise<ScanResu
 						cancelled = true;
 						return;
 					}
+					// Admission pressure can pause the scan between directory
+					// chunks. Flush happens after every worker returns, so progress
+					// already discovered is preserved and resumable.
+					if (isPaused()) {
+						cancelled = true;
+						return;
+					}
 					const dir = queue.shift();
 					if (dir === undefined) {
 						if (inFlight === 0) return;
@@ -388,6 +489,13 @@ export async function scanSection(options: ScanSectionOptions): Promise<ScanResu
 					? "partial"
 					: "complete";
 
+			// A complete scan is authoritative for its section: rows not touched
+			// this pass describe files/dirs that were removed. Never prune after a
+			// partial or cancelled pass, which by definition did not see everything.
+			if (status === "complete") {
+				pruneStaleSectionRows(db, sectionPath, volId, startedAtMs);
+			}
+
 			const scannedAt = new Date().toISOString();
 			upsertScanState(db, {
 				sectionPath,
@@ -408,8 +516,11 @@ export async function scanSection(options: ScanSectionOptions): Promise<ScanResu
 				filesScanned,
 				totalBytes,
 			};
-		},
-	);
+			},
+		);
+	} finally {
+		restorePriority?.();
+	}
 }
 
 function isUnderSection(path: string, sectionPath: string): boolean {

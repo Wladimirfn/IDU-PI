@@ -6,6 +6,7 @@ import {
 	mkdtempSync,
 	rmSync,
 	statSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -798,4 +799,91 @@ test("buildDiskOrganizeReport combines L1/L3/duplicates/caches/stale repos witho
 	assert.equal(report.summary.advisoryOnly, true);
 	assert.equal(report.l2.enabled, false);
 	assert.equal(existsSync(keep), true, "advisory report must never delete user files");
+});
+
+test("queryLargestDirectories counts a hardlink group once per volume and keeps volumes separate", () => {
+	const home = makeTemp("idu-org-hardlink-rollup-");
+	const handle = openDiskIndex({ dbPath: dbPathFor(home) });
+
+	upsertEntriesBatch(handle.db, [
+		entry({ volId: "C:", path: "/data", entryType: "dir" }),
+		entry({
+			volId: "C:",
+			path: "/data/a.bin",
+			entryType: "file",
+			sizeBytes: 5000,
+			nlink: 2,
+			ino: "shared-inode",
+		}),
+		entry({
+			volId: "C:",
+			path: "/data/b.bin",
+			entryType: "file",
+			sizeBytes: 5000,
+			nlink: 2,
+			ino: "shared-inode",
+		}),
+		entry({ volId: "D:", path: "/data", entryType: "dir" }),
+		entry({
+			volId: "D:",
+			path: "/data/c.bin",
+			entryType: "file",
+			sizeBytes: 700,
+			nlink: 1,
+			ino: "shared-inode",
+		}),
+	]);
+
+	const result = queryLargestDirectories(handle.db, { limit: 10, minBytes: 0 });
+	handle.close();
+
+	const onC = result.directories.find((d) => d.volId === "C:" && d.path === "/data");
+	const onD = result.directories.find((d) => d.volId === "D:" && d.path === "/data");
+	assert.ok(onC && onD, "the same path on two volumes yields two distinct buckets");
+	assert.equal(onC?.sizeBytes, 5000, "the hardlink group is counted exactly once");
+	assert.equal(onC?.fileCount, 1);
+	assert.equal(onD?.sizeBytes, 700, "a different volume never inherits the hardlink bytes");
+	assert.equal(onD?.fileCount, 1);
+});
+
+test("changing a file's content/mtime clears its cached full_hash through the writer lock", async () => {
+	const home = makeTemp("idu-org-hash-invalidate-");
+	const filesDir = makeTemp("idu-org-hash-files-");
+	const dbPath = dbPathFor(home);
+	const a = join(filesDir, "a.bin");
+	const b = join(filesDir, "b.bin");
+
+	writeFileSync(a, Buffer.alloc(2000, 0x41));
+	writeFileSync(b, Buffer.alloc(2000, 0x41));
+
+	const handle = openDiskIndex({ dbPath });
+	upsertEntriesBatch(handle.db, [realEntry("T", a), realEntry("T", b)]);
+
+	const first = await findExactDuplicates(handle.db, { minBytes: 1000 });
+	assert.ok(first.cacheWrites > 0, "the first run populates the hash cache");
+
+	const before = handle.db
+		.prepare("SELECT full_hash, size_bytes, mtime_ms FROM hash_state WHERE path = ?")
+		.get(a) as { full_hash: string | null; size_bytes: number; mtime_ms: number };
+	assert.equal(typeof before.full_hash, "string");
+
+	// Same size, different bytes, newer mtime. Stage 2 never runs because the
+	// partial hash now differs from the only sibling, so this is exactly the
+	// partial-only update path where a stale full_hash used to survive.
+	writeFileSync(a, Buffer.alloc(2000, 0x42));
+	const bumped = new Date(Date.now() + 5000);
+	utimesSync(a, bumped, bumped);
+	upsertEntriesBatch(handle.db, [realEntry("T", a)]);
+
+	const second = await findExactDuplicates(handle.db, { minBytes: 1000, dbPath });
+	assert.ok(second.hashedPartial > 0, "the changed file is re-partial-hashed");
+
+	const after = handle.db
+		.prepare("SELECT full_hash, size_bytes, mtime_ms FROM hash_state WHERE path = ?")
+		.get(a) as { full_hash: string | null; size_bytes: number; mtime_ms: number };
+	handle.close();
+
+	assert.equal(after.size_bytes, 2000);
+	assert.notEqual(after.mtime_ms, before.mtime_ms);
+	assert.equal(after.full_hash, null, "a stale full_hash must be cleared when size/mtime changed");
 });

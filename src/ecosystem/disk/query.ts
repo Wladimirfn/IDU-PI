@@ -3,6 +3,8 @@ import { createReadStream } from "node:fs";
 import { open } from "node:fs/promises";
 import type { DatabaseSync } from "node:sqlite";
 
+import { withDiskIndexWriter } from "./index.js";
+
 /**
  * AI-first structured queries over the metadata-only `storage_index.db`.
  *
@@ -114,6 +116,14 @@ export interface FindExactDuplicatesOptions {
 	minBytes?: number;
 	limitGroups?: number;
 	signal?: AbortSignal;
+	/**
+	 * When provided, `hash_state` writes are performed through
+	 * `withDiskIndexWriter()` on this database, honoring the single-writer lock.
+	 * Existing `findExactDuplicates(db, opts)` callers keep working without it.
+	 */
+	dbPath?: string;
+	/** Resolves the index path under `<iduHome>/ecosystem` for locked writes. */
+	iduHome?: string;
 }
 
 export interface GitBranchInfo {
@@ -175,6 +185,14 @@ interface DirRow {
 	vol_id: string;
 }
 
+interface RollupFileRow {
+	path: string;
+	size_bytes: number;
+	vol_id: string;
+	ino: string | null;
+	nlink: number;
+}
+
 interface FileRow {
 	path: string;
 	size_bytes: number;
@@ -207,19 +225,41 @@ function ancestorsOf(normalizedFilePath: string): string[] {
 	return result;
 }
 
+interface DirInfo {
+	path: string;
+	volId: string;
+	normalized: string;
+}
+
 interface Rollup {
-	dirs: Map<string, { path: string; volId: string }>;
+	dirs: Map<string, DirInfo>;
 	agg: Map<string, { sizeBytes: number; fileCount: number }>;
 }
 
-/** Sum file sizes and counts for every indexed directory, recursively. */
+/** Directory buckets are volume-qualified so identical paths on two volumes
+ * (mount points, drive letters) never collide or leak bytes across volumes. */
+function dirBucketKey(volId: string, normalizedPath: string): string {
+	return `${volId}\u0000${normalizedPath}`;
+}
+
+/**
+ * Sum file sizes and counts for every indexed directory, recursively.
+ *
+ * Hardlinks are deduplicated by `(vol_id, ino)` so a file with `nlink > 1`
+ * contributes its bytes once per volume instead of once per directory entry.
+ */
 function buildRollup(db: DatabaseSync): Rollup {
 	const dirRows = toRow<DirRow[]>(
 		db.prepare("SELECT path, vol_id FROM entries WHERE entry_type = 'dir'").all(),
 	);
-	const dirs = new Map<string, { path: string; volId: string }>();
+	const dirs = new Map<string, DirInfo>();
 	for (const row of dirRows) {
-		dirs.set(normalizePath(row.path), { path: row.path, volId: row.vol_id });
+		const normalized = normalizePath(row.path);
+		dirs.set(dirBucketKey(row.vol_id, normalized), {
+			path: row.path,
+			volId: row.vol_id,
+			normalized,
+		});
 	}
 
 	const agg = new Map<string, { sizeBytes: number; fileCount: number }>();
@@ -227,13 +267,26 @@ function buildRollup(db: DatabaseSync): Rollup {
 		agg.set(key, { sizeBytes: 0, fileCount: 0 });
 	}
 
-	const fileRows = toRow<Array<{ path: string; size_bytes: number }>>(
-		db.prepare("SELECT path, size_bytes FROM entries WHERE entry_type = 'file'").all(),
+	const fileRows = toRow<RollupFileRow[]>(
+		db
+			.prepare(
+				"SELECT path, size_bytes, vol_id, ino, nlink FROM entries WHERE entry_type = 'file'",
+			)
+			.all(),
 	);
+	const seenHardlinks = new Set<string>();
 	for (const file of fileRows) {
+		const volId = file.vol_id;
+		const ino = file.ino ?? null;
+		const nlink = Number(file.nlink) || 0;
+		if (nlink > 1 && ino !== null) {
+			const hardlinkKey = `${volId}\u0000${ino}`;
+			if (seenHardlinks.has(hardlinkKey)) continue;
+			seenHardlinks.add(hardlinkKey);
+		}
 		const size = Math.max(0, Number(file.size_bytes) || 0);
 		for (const ancestor of ancestorsOf(normalizePath(file.path))) {
-			const bucket = agg.get(ancestor);
+			const bucket = agg.get(dirBucketKey(volId, ancestor));
 			if (bucket) {
 				bucket.sizeBytes += size;
 				bucket.fileCount += 1;
@@ -290,15 +343,15 @@ export function queryLargestDirectories(
 	const sections = loadSections(db);
 
 	const directories: LargestDirectory[] = [];
-	for (const [normalized, info] of dirs) {
-		const bucket = agg.get(normalized);
+	for (const [key, info] of dirs) {
+		const bucket = agg.get(key);
 		if (!bucket || bucket.sizeBytes < minBytes) continue;
 		directories.push({
 			path: info.path,
 			volId: info.volId,
 			sizeBytes: bucket.sizeBytes,
 			fileCount: bucket.fileCount,
-			scannedAt: freshnessFor(normalized, sections),
+			scannedAt: freshnessFor(info.normalized, sections),
 		});
 	}
 
@@ -448,10 +501,10 @@ export function queryToolCaches(db: DatabaseSync): ToolCache[] {
 	const { dirs, agg } = buildRollup(db);
 	const caches: ToolCache[] = [];
 
-	for (const [normalized, info] of dirs) {
-		const pattern = TOOL_CACHE_PATTERNS.find((entry) => entry.pattern.test(normalized));
+	for (const [key, info] of dirs) {
+		const pattern = TOOL_CACHE_PATTERNS.find((entry) => entry.pattern.test(info.normalized));
 		if (!pattern) continue;
-		const bucket = agg.get(normalized);
+		const bucket = agg.get(key);
 		caches.push({
 			tool: pattern.tool,
 			cacheKind: pattern.cacheKind,
@@ -753,21 +806,30 @@ export async function findExactDuplicates(
 		}
 	}
 
-	const upsert = db.prepare(
-		`INSERT INTO hash_state (path, size_bytes, mtime_ms, partial_hash, full_hash, algo, computed_at)
-		 VALUES (?, ?, ?, ?, ?, 'sha256', ?)
-		 ON CONFLICT(path) DO UPDATE SET
-			size_bytes = excluded.size_bytes,
-			mtime_ms = excluded.mtime_ms,
-			partial_hash = COALESCE(excluded.partial_hash, hash_state.partial_hash),
-			full_hash = COALESCE(excluded.full_hash, hash_state.full_hash),
-			algo = excluded.algo,
-			computed_at = excluded.computed_at`,
-	);
 	const computedAt = new Date().toISOString();
-	let cacheWrites = 0;
-	if (pendingWrites.size > 0) {
-		db.exec("BEGIN IMMEDIATE");
+	const writeHashState = (target: DatabaseSync): number => {
+		// `full_hash` must never survive a size/mtime change. A partial-only
+		// recompute (same size, new mtime) passes `full_hash = NULL`; the old
+		// COALESCE would keep the stale hash of the previous bytes, so file
+		// content changed without being re-hashed would be silently trusted.
+		const upsert = target.prepare(
+			`INSERT INTO hash_state (path, size_bytes, mtime_ms, partial_hash, full_hash, algo, computed_at)
+			 VALUES (?, ?, ?, ?, ?, 'sha256', ?)
+			 ON CONFLICT(path) DO UPDATE SET
+				size_bytes = excluded.size_bytes,
+				mtime_ms = excluded.mtime_ms,
+				partial_hash = COALESCE(excluded.partial_hash, hash_state.partial_hash),
+				full_hash = CASE
+					WHEN hash_state.size_bytes = excluded.size_bytes
+						AND hash_state.mtime_ms = excluded.mtime_ms
+					THEN COALESCE(excluded.full_hash, hash_state.full_hash)
+					ELSE excluded.full_hash
+				END,
+				algo = excluded.algo,
+				computed_at = excluded.computed_at`,
+		);
+		let writes = 0;
+		target.exec("BEGIN IMMEDIATE");
 		try {
 			for (const [path, entry] of pendingWrites) {
 				upsert.run(
@@ -778,16 +840,32 @@ export async function findExactDuplicates(
 					entry.full ?? null,
 					computedAt,
 				);
-				cacheWrites += 1;
+				writes += 1;
 			}
-			db.exec("COMMIT");
+			target.exec("COMMIT");
 		} catch (err) {
 			try {
-				db.exec("ROLLBACK");
+				target.exec("ROLLBACK");
 			} catch {
 				/* transaction may already be closed */
 			}
 			throw err;
+		}
+		return writes;
+	};
+
+	let cacheWrites = 0;
+	if (pendingWrites.size > 0) {
+		if (options.dbPath) {
+			cacheWrites = await withDiskIndexWriter({ dbPath: options.dbPath }, (writerDb) =>
+				writeHashState(writerDb),
+			);
+		} else if (options.iduHome) {
+			cacheWrites = await withDiskIndexWriter({ iduHome: options.iduHome }, (writerDb) =>
+				writeHashState(writerDb),
+			);
+		} else {
+			cacheWrites = writeHashState(db);
 		}
 	}
 

@@ -17,6 +17,11 @@ import {
 	classifyProfileBackup,
 	runHousekeeping,
 } from "../src/ecosystem/housekeeping.js";
+import {
+	addClaim,
+	loadRegistryState,
+	releaseClaim,
+} from "../src/ecosystem/registry.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
@@ -70,6 +75,7 @@ test("running and pending runs are never pruned: logs, runtime files and locks s
 	const home = makeHome();
 	try {
 		const old = iso(30 * DAY_MS);
+		const recent = iso(1 * HOUR_MS);
 		const runs: Array<[string, string, number]> = [
 			["run-running", "running", 11111],
 			["run-pending", "pending", 22222],
@@ -82,7 +88,7 @@ test("running and pending runs are never pruned: logs, runtime files and locks s
 				baseRecord(runId, home, {
 					status,
 					pid,
-					startedAt: old,
+					startedAt: recent,
 					completedAt: undefined,
 				}),
 			);
@@ -96,12 +102,13 @@ test("running and pending runs are never pruned: logs, runtime files and locks s
 			);
 		}
 
-		// Even when the injected liveness probe reports every PID dead, the
-		// session status must keep the run protected.
+		// Genuinely active runs (recent start + live PID) must stay protected
+		// even though their resources are old.
+		const livePids = new Set([11111, 22222]);
 		const report = await runHousekeeping({
 			mode: "apply",
 			iduHome: home,
-			isPidAlive: () => false,
+			isPidAlive: (pid) => livePids.has(pid),
 			policy: { keepRecentRuns: 0 },
 		});
 
@@ -263,12 +270,35 @@ test("atomic JSONL compaction keeps active sessions and unreleased claims while 
 		const sessionsPath = join(home, "ecosystem", "sessions.jsonl");
 		const claimsPath = join(home, "ecosystem", "claims.jsonl");
 
+		// Valid registry-schema records: housekeeping now delegates compaction
+		// to compactRegistry(), which replays by sessionId/claimId.
 		writeFileSync(
 			sessionsPath,
 			[
-				{ type: "session", sessionId: "s-active", status: "running", updatedAt: new Date(nowMs).toISOString() },
-				{ type: "session", sessionId: "s-ended-old", status: "ended", endedAt: new Date(nowMs - 30 * DAY_MS).toISOString() },
-				{ type: "session", sessionId: "s-ended-recent", status: "ended", endedAt: new Date(nowMs - DAY_MS).toISOString() },
+				{
+					sessionId: "s-active",
+					harness: "test",
+					startedAt: new Date(nowMs - DAY_MS).toISOString(),
+					lastHeartbeatAt: new Date(nowMs).toISOString(),
+					ttlMs: 900_000,
+					status: "running",
+				},
+				{
+					sessionId: "s-ended-old",
+					harness: "test",
+					startedAt: new Date(nowMs - 31 * DAY_MS).toISOString(),
+					lastHeartbeatAt: new Date(nowMs - 30 * DAY_MS).toISOString(),
+					endedAt: new Date(nowMs - 30 * DAY_MS).toISOString(),
+					ttlMs: 900_000,
+				},
+				{
+					sessionId: "s-ended-recent",
+					harness: "test",
+					startedAt: new Date(nowMs - 2 * DAY_MS).toISOString(),
+					lastHeartbeatAt: new Date(nowMs - DAY_MS).toISOString(),
+					endedAt: new Date(nowMs - DAY_MS).toISOString(),
+					ttlMs: 900_000,
+				},
 			]
 				.map((line) => JSON.stringify(line))
 				.join("\n") + "\n",
@@ -278,14 +308,31 @@ test("atomic JSONL compaction keeps active sessions and unreleased claims while 
 		writeFileSync(
 			claimsPath,
 			[
-				{ type: "claim", claimId: "c-open", released: false, createdAt: new Date(nowMs - DAY_MS).toISOString() },
 				{
-					type: "claim",
-					claimId: "c-open-expired",
-					released: false,
-					expiresAt: new Date(nowMs - 30 * DAY_MS).toISOString(),
+					claimId: "c-open",
+					sessionId: "s-active",
+					kind: "port",
+					purpose: "test",
+					createdAt: new Date(nowMs - DAY_MS).toISOString(),
+					ttlMs: 0,
 				},
-				{ type: "claim", claimId: "c-released-old", released: true, releasedAt: new Date(nowMs - 30 * DAY_MS).toISOString() },
+				{
+					claimId: "c-open-expired",
+					sessionId: "s-active",
+					kind: "artifact",
+					purpose: "test",
+					createdAt: new Date(nowMs - 30 * DAY_MS).toISOString(),
+					ttlMs: 0,
+				},
+				{
+					claimId: "c-released-old",
+					sessionId: "s-active",
+					kind: "artifact",
+					purpose: "test",
+					createdAt: new Date(nowMs - 31 * DAY_MS).toISOString(),
+					releasedAt: new Date(nowMs - 30 * DAY_MS).toISOString(),
+					ttlMs: 0,
+				},
 			]
 				.map((line) => JSON.stringify(line))
 				.join("\n") + "\n",
@@ -375,6 +422,162 @@ test("dry-run on a never-applied machine deletes nothing, reports accurate bytes
 
 		const afterApply = await runHousekeeping({ mode: "auto", iduHome: home, policy, isPidAlive });
 		assert.equal(afterApply.mode, "apply", "once applied, auto runs apply for real");
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("JSONL compaction replays last-wins and never resurrects released claims", async () => {
+	const home = makeHome();
+	try {
+		const nowMs = Date.now();
+		const oldNow = () => nowMs - 30 * DAY_MS;
+		const first = addClaim(
+			{ sessionId: "session-1", kind: "artifact", purpose: "first" },
+			{ iduHome: home, now: oldNow },
+		);
+		const second = addClaim(
+			{ sessionId: "session-1", kind: "artifact", purpose: "second" },
+			{ iduHome: home, now: oldNow },
+		);
+		assert.equal(releaseClaim(first.claimId, "session-1", { iduHome: home, now: oldNow }).ok, true);
+		assert.equal(releaseClaim(second.claimId, "session-1", { iduHome: home, now: oldNow }).ok, true);
+
+		const claimsPath = join(home, "ecosystem", "claims.jsonl");
+		assert.equal(
+			readJsonl(claimsPath).length,
+			4,
+			"the log holds two open and two released lines before compaction",
+		);
+
+		const report = await runHousekeeping({
+			mode: "apply",
+			iduHome: home,
+			now: () => nowMs,
+			policy: { jsonlMaxBytes: 0 },
+		});
+
+		const state = loadRegistryState({ iduHome: home, now: () => nowMs });
+		const unreleased = [...state.claims.values()].filter((claim) => !claim.releasedAt);
+		assert.equal(unreleased.length, 0, "a released claim must never be resurrected");
+		assert.equal(state.claims.size, 0, "past-retention released claims are dropped entirely");
+		assert.equal(report.jsonlCompacted, 1);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("a completed run with a recycled live PID is pruned, never counted as active", async () => {
+	const home = makeHome();
+	try {
+		const nowMs = Date.now();
+		const runId = "run-completed-recycled";
+		writeSession(
+			home,
+			runId,
+			baseRecord(runId, home, {
+				status: "completed",
+				startedAt: new Date(nowMs - 31 * DAY_MS).toISOString(),
+				completedAt: new Date(nowMs - 30 * DAY_MS).toISOString(),
+				runnerPid: 424242,
+			}),
+		);
+		const logPath = join(home, "logs", `${runId}.log`);
+		writeAged(logPath, "finished run body\n", 30 * DAY_MS);
+
+		const report = await runHousekeeping({
+			mode: "apply",
+			iduHome: home,
+			now: () => nowMs,
+			// The PID happens to be alive again: it is a recycled PID, not this run.
+			isPidAlive: (pid) => pid === 424242,
+			policy: { keepRecentRuns: 0 },
+		});
+
+		assert.equal(existsSync(logPath), false, "the completed run log must be pruned");
+		assert.equal(report.skippedActive, 0, "a recycled PID must not count as an active run");
+		assert.ok(report.logsPruned >= 1);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("a genuinely active recent running run is still skipped and untouched", async () => {
+	const home = makeHome();
+	try {
+		const nowMs = Date.now();
+		const runId = "run-active-recent";
+		writeSession(
+			home,
+			runId,
+			baseRecord(runId, home, {
+				status: "running",
+				pid: 5150,
+				startedAt: new Date(nowMs - 1 * HOUR_MS).toISOString(),
+				completedAt: undefined,
+			}),
+		);
+		const logPath = join(home, "logs", `${runId}.log`);
+		writeFileSync(logPath, "worker is still running\n", "utf8");
+
+		const report = await runHousekeeping({
+			mode: "apply",
+			iduHome: home,
+			now: () => nowMs,
+			isPidAlive: (pid) => pid === 5150,
+			policy: { maxLogAgeDays: 0, keepRecentRuns: 0 },
+		});
+
+		assert.equal(existsSync(logPath), true, "an active run's log is never pruned");
+		assert.equal(report.skippedActive, 1);
+		assert.equal(report.logsPruned, 0);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("crashed 48-hour-old running runs with a dead PID or closed log are eligible for pruning", async () => {
+	const home = makeHome();
+	try {
+		const nowMs = Date.now();
+		const cases = [
+			{ runId: "run-crashed-dead", pid: 6001, alive: false, closedMarker: false },
+			{ runId: "run-crashed-closed", pid: 6002, alive: true, closedMarker: true },
+		];
+		for (const entry of cases) {
+			writeSession(
+				home,
+				entry.runId,
+				baseRecord(entry.runId, home, {
+					status: "running",
+					pid: entry.pid,
+					startedAt: new Date(nowMs - 48 * HOUR_MS).toISOString(),
+					completedAt: undefined,
+				}),
+			);
+			const body = entry.closedMarker
+				? "started\n=== PROCESS CLOSED WITH CODE 1 ===\n"
+				: "started, then the process vanished\n";
+			writeFileSync(join(home, "logs", `${entry.runId}.log`), body, "utf8");
+		}
+
+		const report = await runHousekeeping({
+			mode: "apply",
+			iduHome: home,
+			now: () => nowMs,
+			isPidAlive: (pid) => pid === 6002,
+			policy: { maxLogAgeDays: 1, keepRecentRuns: 0 },
+		});
+
+		for (const entry of cases) {
+			assert.equal(
+				existsSync(join(home, "logs", `${entry.runId}.log`)),
+				false,
+				`${entry.runId} is a crashed run and must be prunable`,
+			);
+		}
+		assert.equal(report.skippedActive, 0, "crashed declared runs are not active");
+		assert.ok(report.logsPruned >= cases.length);
 	} finally {
 		rmSync(home, { recursive: true, force: true });
 	}
