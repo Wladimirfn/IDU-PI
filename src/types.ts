@@ -1,3 +1,5 @@
+import type { AdmissionDecision } from "./ecosystem/admission.js";
+
 export type HarnessEngine = "claude" | "opencode" | "pi" | "codex" | "kimi" | "qwen" | "antigravity" | "commandcode" | "cmdc" | "gentle-shell" | string;
 
 export type PermissionLevel = "read-only" | "workspace" | string[];
@@ -185,6 +187,20 @@ export interface DelegateResult {
 	bytesEmitted?: number;
 	instruction?: string;
 	usage?: UsageReport;
+	/** Sampled child RSS footprint when the runner observed it. */
+	resourceFootprint?: ResourceFootprint;
+	/** Advisory machine-admission decision attached at delegate time, when available. */
+	admission?: AdmissionDecision;
+}
+
+/**
+ * Best-effort child memory footprint sampled by the runner watchdog.
+ * `samples` is the number of successful RSS readings.
+ */
+export interface ResourceFootprint {
+	peakRssBytes: number;
+	avgRssBytes: number;
+	samples: number;
 }
 
 export interface RunRecord {
@@ -216,6 +232,10 @@ export interface RunRecord {
 	 * later `getResult` or `getStatus`.
 	 */
 	usage?: UsageReport;
+	/** Sampled child RSS footprint captured by the runner watchdog in `finalize()`. */
+	resourceFootprint?: ResourceFootprint;
+	/** Advisory machine-admission decision attached when the delegate started. */
+	admission?: AdmissionDecision;
 }
 
 export interface RunnerSpec {

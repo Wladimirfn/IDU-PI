@@ -10,6 +10,12 @@ export * from "./discovery.js";
 export * from "./roles.js";
 export * from "./runner.js";
 
+import {
+	attachFootprintsToProposal,
+	loadOptimizerFootprintSignal,
+} from "./footprint.js";
+export * from "./footprint.js";
+
 export function parseCsvFlag(args: string[], flag: string): string[] | undefined {
 	const values: string[] = [];
 	for (let i = 0; i < args.length; i++) {
@@ -278,6 +284,7 @@ export async function runOptimizeCli(args: string[]): Promise<void> {
 		includeHeavyBench,
 		skipLiveEndpoints,
 	});
+	attachFootprintsToProposal(proposal, loadOptimizerFootprintSignal());
 	if (asJson) console.log(JSON.stringify(proposal, null, 2));
 	else console.log(formatProposalMarkdown(proposal));
 }

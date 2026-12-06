@@ -155,6 +155,10 @@ export interface RoleCurrentProfileSummary {
 	model?: string;
 	permissions: "read-only" | "workspace";
 	description?: string;
+	/** Measured average RSS in MiB for this profile, when the runner sampled it. */
+	avgRssMb?: number | null;
+	/** Measured peak RSS in MiB for this profile, when the runner sampled it. */
+	peakRssMb?: number | null;
 }
 
 export interface RoleProposalSummary {

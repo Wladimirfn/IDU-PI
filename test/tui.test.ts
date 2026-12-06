@@ -130,7 +130,10 @@ test("reduceTuiState and renderAgentTui handle navigation, role filtering, reloa
 	assert.match(plain, /Agentes \(3\)/);
 	assert.match(plain, /audit-gemini/);
 
-	assert.equal(reduceTuiState(state, snap, { name: "m" }).action, "edit-model");
+	const machineToggle = reduceTuiState(state, snap, { name: "m" });
+	assert.equal(machineToggle.action, "stay");
+	assert.equal(machineToggle.state.view, "machine");
+	assert.equal(reduceTuiState(machineToggle.state, snap, { name: "m" }).state.view, "agents");
 	assert.equal(reduceTuiState(state, snap, { name: "return" }).action, "edit-model");
 	assert.equal(reduceTuiState(state, snap, { name: "e" }).action, "edit-effort");
 	assert.equal(reduceTuiState(state, snap, { name: "t" }).action, "test-terminals");

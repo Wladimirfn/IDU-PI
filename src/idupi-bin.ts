@@ -22,6 +22,14 @@ if (args[0] === "optimize") {
 		console.error("Fatal idupi fleet error:", err);
 		process.exit(1);
 	});
+} else if (args[0] === "machine") {
+	// Lazy import keeps the TUI startup path free of the whole ecosystem layer.
+	import("./ecosystem/cli.js")
+		.then(({ runMachineCli }) => runMachineCli(args.slice(1)))
+		.catch((err) => {
+			console.error("Fatal idupi machine error:", err);
+			process.exit(1);
+		});
 } else if (args.includes("--help") || args.includes("-h") || args[0] === "help") {
 	console.log(
 		[
@@ -32,6 +40,7 @@ if (args[0] === "optimize") {
 			"  idupi --plain            Print configured agents list cleanly without alternate screen",
 			"  idupi --json             Print configured agents snapshot as JSON",
 			"  idupi fleet <cmd>        Manage named fleets, migrate slots, set-agent & test-model",
+			"  idupi machine <cmd>      Universal machine-ecosystem layer (probe/status/housekeeping/...)",
 			"  idupi optimize           Run the 3-stage fleet optimizer (propose -> --run-bench -> --apply)",
 			"  idupi --help             Show this help text",
 		].join("\n"),
