@@ -1,8 +1,9 @@
 import { execSync } from "node:child_process";
 import { arbitrateAndRecord } from "./arbitration-run.js";
 import { looksLikeHighRiskMitigation, normalizeThreshold } from "./arbitration.js";
-import { IDU_HOME } from "./config.js";
+import { getIduHome, IDU_HOME } from "./config.js";
 import { listDecisions, recordDecision } from "./decision-ledger.js";
+import { buildMachineAudit, buildMachineCheck } from "./ecosystem/handshake.js";
 import { listFleets, resolveEffectiveFleet } from "./fleets.js";
 import { CrossCliProcessManager } from "./process-manager.js";
 import { runPostflight, runPreflight, type ChangeMode } from "./quality.js";
@@ -23,6 +24,57 @@ const manager = CrossCliProcessManager.getInstance();
 
 type HandlerArgs = Record<string, unknown>;
 
+function machineHandshakeDisabled(): boolean {
+	const value = process.env.IDU_SKIP_MACHINE_HANDSHAKE;
+	return value === "1" || value?.toLowerCase() === "true";
+}
+
+function machineSessionId(): string {
+	for (const candidate of [
+		process.env.IDU_SESSION_ID,
+		process.env.IDU_MCP_SESSION_ID,
+		process.env.OPENCODE_SESSION_ID,
+	]) {
+		if (candidate && candidate.trim()) return candidate.trim();
+	}
+	return `mcp-${process.pid}`;
+}
+
+/**
+ * Machine handshake is a piggyback, never a precondition: the cached probe is
+ * cheap, and any failure leaves the original response untouched.
+ */
+async function attachMachineCheck(
+	payload: Record<string, unknown>,
+	cwd: string,
+): Promise<void> {
+	if (machineHandshakeDisabled()) return;
+	try {
+		payload.machineCheck = await buildMachineCheck({
+			sessionId: machineSessionId(),
+			harness: "mcp",
+			projectPath: cwd,
+			iduHome: getIduHome(),
+			probe: "cached",
+		});
+	} catch {
+		/* a machine-check failure must never break status or preflight */
+	}
+}
+
+async function attachMachineAudit(payload: Record<string, unknown>): Promise<void> {
+	if (machineHandshakeDisabled()) return;
+	try {
+		payload.machineAudit = await buildMachineAudit({
+			sessionId: machineSessionId(),
+			iduHome: getIduHome(),
+			probe: "cached",
+		});
+	} catch {
+		/* best effort */
+	}
+}
+
 export async function handleStatus(args: HandlerArgs): Promise<unknown> {
 	const cwd = String(args.project_path || args.projectPath || process.cwd());
 	let branch = "unknown";
@@ -36,26 +88,24 @@ export async function handleStatus(args: HandlerArgs): Promise<unknown> {
 	}
 	const effectiveFleet = resolveEffectiveFleet({ workingDir: cwd });
 	const availableFleets = listFleets().map((f) => f.name);
+	const payload: Record<string, unknown> = {
+		ok: true,
+		cwd,
+		branch,
+		isClean: dirtyFiles.length === 0,
+		dirtyFileCount: dirtyFiles.length,
+		dirtyFiles: dirtyFiles.slice(0, 20),
+		iduHome: IDU_HOME,
+		activeFleet: effectiveFleet.fleetName,
+		fleetSource: effectiveFleet.source,
+		availableFleets,
+	};
+	await attachMachineCheck(payload, cwd);
 	return {
 		content: [
 			{
 				type: "text",
-				text: JSON.stringify(
-					{
-						ok: true,
-						cwd,
-						branch,
-						isClean: dirtyFiles.length === 0,
-						dirtyFileCount: dirtyFiles.length,
-						dirtyFiles: dirtyFiles.slice(0, 20),
-						iduHome: IDU_HOME,
-						activeFleet: effectiveFleet.fleetName,
-						fleetSource: effectiveFleet.source,
-						availableFleets,
-					},
-					null,
-					2,
-				),
+				text: JSON.stringify(payload, null, 2),
 			},
 		],
 	};
@@ -66,7 +116,11 @@ export async function handlePreflight(args: HandlerArgs): Promise<unknown> {
 	const expectedFiles = Array.isArray(args.expected_files) ? args.expected_files.map(String) : [];
 	const changeMode = (args.change_mode as ChangeMode) || "modification";
 	const cwd = args.working_dir ? String(args.working_dir) : args.cwd ? String(args.cwd) : undefined;
-	const result = runPreflight({ request, expectedFiles, changeMode, cwd });
+	const result = { ...runPreflight({ request, expectedFiles, changeMode, cwd }) } as unknown as Record<
+		string,
+		unknown
+	>;
+	await attachMachineCheck(result, cwd ?? process.cwd());
 	return {
 		content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
 	};
@@ -76,7 +130,11 @@ export async function handlePostflight(args: HandlerArgs): Promise<unknown> {
 	const taskId = String(args.task_id || "unspecified");
 	const expectedFiles = Array.isArray(args.expected_files) ? args.expected_files.map(String) : [];
 	const cwd = args.working_dir ? String(args.working_dir) : args.cwd ? String(args.cwd) : undefined;
-	const result = runPostflight({ taskId, expectedFiles, cwd });
+	const result = { ...runPostflight({ taskId, expectedFiles, cwd }) } as unknown as Record<
+		string,
+		unknown
+	>;
+	await attachMachineAudit(result);
 	return {
 		content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
 	};
