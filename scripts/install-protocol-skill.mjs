@@ -91,6 +91,14 @@ const skills = [
 		files: ["SKILL.md"],
 	},
 	{
+		name: "conversational-explainer",
+		files: ["SKILL.md", "references/architecture-patterns.md"],
+	},
+	{
+		name: "youtube-thumbnail",
+		files: ["SKILL.md", "references/ctr-formulas-and-craft.md"],
+	},
+	{
 		name: "python-manim",
 		files: ["SKILL.md"],
 	},
