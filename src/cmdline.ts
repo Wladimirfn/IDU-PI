@@ -7,7 +7,12 @@ import { NAN_BASE_URL } from "./nan-auth.js";
 import type { IduConfig, IduProfile } from "./types.js";
 import { isUuid } from "./session-ids.js";
 import { canonicalHarnessName } from "./session-policy.js";
-import { buildClaudeDisallowedEngramTools } from "./worker-memory.js";
+import {
+	buildClaudeDisallowedEngramTools,
+	buildCodexReadOnlyEngramConfigArg,
+	buildPiExcludedEngramTools,
+	ENGRAM_WRITE_TOOLS,
+} from "./worker-memory.js";
 
 export interface ResolvedCommand {
 	command: string;
@@ -141,6 +146,10 @@ export interface BuildWorkerArgsOptions {
 	homeDir?: string;
 	/** When false/omitted, block Engram write tools at the harness level where supported. */
 	allowEngramWrite?: boolean;
+	/** Generated read-only Engram MCP config path for Pi / Gentle Shell (`--mcp-config`). */
+	readOnlyEngramMcpPath?: string;
+	/** When true, pass Codex `-c mcp_servers.engram.args=[...]` read-only override. */
+	enforceCodexEngramReadOnly?: boolean;
 }
 
 function hasWorkspacePermissions(profile: IduProfile): boolean {
@@ -273,6 +282,12 @@ export function buildWorkerArgs(
 			if (effortRes.args.length > 0) {
 				args.push(...effortRes.args);
 			}
+			if (!sessionOptions.allowEngramWrite) {
+				if (sessionOptions.readOnlyEngramMcpPath) {
+					args.push("--mcp-config", sessionOptions.readOnlyEngramMcpPath);
+				}
+				args.push("--exclude-tools", buildPiExcludedEngramTools());
+			}
 
 			// Pi Session Handling:
 			// Fork: --fork <targetParent>
@@ -318,6 +333,9 @@ export function buildWorkerArgs(
 					'model_provider="nan"',
 				);
 			}
+			if (!sessionOptions.allowEngramWrite && sessionOptions.enforceCodexEngramReadOnly) {
+				args.push("-c", buildCodexReadOnlyEngramConfigArg());
+			}
 			if (effortRes.args.length > 0) {
 				args.push(...effortRes.args);
 			}
@@ -358,6 +376,9 @@ export function buildWorkerArgs(
 				args.push("-y");
 			} else {
 				args.push("--approval-mode", "plan");
+			}
+			if (!sessionOptions.allowEngramWrite) {
+				args.push("--exclude-tools", ...ENGRAM_WRITE_TOOLS);
 			}
 			const targetSession = sessionOptions.nativeSessionId || sessionId;
 			if (!sessionOptions.fork && sessionOptions.isResumed && targetSession) {

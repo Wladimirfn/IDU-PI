@@ -23,14 +23,22 @@ import { getRunnerScriptPath, isProcessAlive, killProcessTree } from "./process-
 import { acquireSessionLock } from "./session-lock.js";
 import { loadSessionTree, upsertSessionTreeEntry } from "./session-tree.js";
 export { loadSessionTree, upsertSessionTreeEntry } from "./session-tree.js";
-import { checkSessionHarnessAffinity, resolveHardCapMs, resolveSessionProfile, shouldCountTurn } from "./session-policy.js";
+import {
+	canonicalHarnessName,
+	checkSessionHarnessAffinity,
+	resolveHardCapMs,
+	resolveSessionProfile,
+	shouldCountTurn,
+} from "./session-policy.js";
 import { aliasToUuid, findOwnerSessionEntry, getSessionKey, isUuid } from "./session-ids.js";
 import { extractCleanSummary } from "./summary.js";
 import { buildWorkerArgs, checkCliAvailable, unwrapCmdExecutable } from "./cmdline.js";
 import { extractUsage } from "./usage.js";
 import { redactSecretsInText } from "./security-scan.js";
 import {
+	buildPiReadOnlyEngramMcpConfig,
 	extractMemoryCandidates,
+	hasCodexEngramServer,
 	WORKER_ENGRAM_READONLY_DIRECTIVE,
 } from "./worker-memory.js";
 import { readQuotaSnapshots } from "./quota.js";
@@ -383,6 +391,21 @@ export class CrossCliProcessManager {
 			!allowEngramWrite && !request.task.includes("[IDU Memory Policy]")
 				? `${request.task}\n\n${WORKER_ENGRAM_READONLY_DIRECTIVE}`
 				: request.task;
+		const canonicalHarness = canonicalHarnessName(profile.harness.trim().toLowerCase());
+		let readOnlyEngramMcpPath: string | undefined;
+		let enforceCodexEngramReadOnly = false;
+		if (!allowEngramWrite) {
+			if (canonicalHarness === "pi" || canonicalHarness === "gentle-shell") {
+				try {
+					readOnlyEngramMcpPath =
+						buildPiReadOnlyEngramMcpConfig({ harness: canonicalHarness }) ?? undefined;
+				} catch {
+					// Best-effort: `--exclude-tools` and policy directive still apply.
+				}
+			} else if (canonicalHarness === "codex") {
+				enforceCodexEngramReadOnly = hasCodexEngramServer();
+			}
+		}
 		const runId = generateRunId(request.profile);
 		const { command: rawCommand, args: rawArgs } = buildWorkerArgs(
 			profile,
@@ -397,6 +420,8 @@ export class CrossCliProcessManager {
 				isResumed,
 				fork: Boolean(request.fork),
 				allowEngramWrite,
+				readOnlyEngramMcpPath,
+				enforceCodexEngramReadOnly,
 			},
 		);
 		const { command, args } = unwrapCmdExecutable(rawCommand, rawArgs);

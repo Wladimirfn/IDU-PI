@@ -10,10 +10,19 @@ import { redactSecretValue } from "../src/security-scan.js";
 import { runHousekeeping } from "../src/ecosystem/housekeeping.js";
 import {
 	buildClaudeDisallowedEngramTools,
+	buildCodexReadOnlyEngramConfigArg,
+	buildPiExcludedEngramTools,
+	buildPiReadOnlyEngramMcpConfig,
+	detectOpenCodeEngramServer,
+	ENGRAM_READ_ONLY_TOOLS,
+	ENGRAM_READ_ONLY_TOOLS_CSV,
 	ENGRAM_WRITE_TOOLS,
+	ensurePosixReadOnlyEngramShim,
 	extractMemoryCandidates,
+	hasCodexEngramServer,
 	mergeOpenCodeReadOnlyEngramConfig,
 } from "../src/worker-memory.js";
+import { rewriteEngramArgsForReadOnly, stripDirFromPath } from "../src/engram-readonly-shim.js";
 import {
 	IDU_FLEET_BLOCK_END,
 	IDU_FLEET_BLOCK_START,
@@ -32,6 +41,10 @@ const mockConfig: IduConfig = {
 	clis: {
 		claude: { command: "claude", argsTemplate: [] },
 		opencode: { command: "opencode", argsTemplate: [] },
+		pi: { command: "pi", argsTemplate: [] },
+		"gentle-shell": { command: "gentle-shell", argsTemplate: [] },
+		codex: { command: "codex", argsTemplate: [] },
+		qwen: { command: "qwen", argsTemplate: [] },
 	},
 	defaultTimeoutMs: 10_000,
 	maxConcurrentWorkers: 4,
@@ -147,6 +160,12 @@ test("Pilar 1: renderFleetCoreBlock fits <= 1 KB and install/remove is idempoten
 	assert.ok(bytes <= IDU_FLEET_MAX_BYTES, `Expected core block <= ${IDU_FLEET_MAX_BYTES}B, got ${bytes}B`);
 	assert.ok(block.startsWith(IDU_FLEET_BLOCK_START));
 	assert.ok(block.endsWith(IDU_FLEET_BLOCK_END));
+	assert.ok(block.includes("IDU_WORKER=true"), "core block must include worker guard");
+	assert.ok(block.includes("overrides harness-native subagents"), "core block must state routing precedence");
+	assert.ok(
+		block.indexOf("IDU_WORKER=true") < block.indexOf("idu_delegate"),
+		"worker guard must appear before orchestrator delegation rule",
+	);
 	assert.ok(block.includes("idu_delegate"));
 	assert.ok(block.includes("idu_worker"));
 	assert.ok(block.includes("memory_candidates"));
@@ -223,5 +242,181 @@ test("Pilar 2: buildWorkerBrief auto-discovers ODD task, enforces privacy & Engr
 		assert.ok(!writeAllowed.prompt.includes("[IDU Memory Policy]"));
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("Universal Engram read-only shim rewrites mcp --tools and blocks mutating CLI subcommands", () => {
+	assert.equal(ENGRAM_READ_ONLY_TOOLS.length, 10);
+	assert.ok(!ENGRAM_READ_ONLY_TOOLS_CSV.includes("mem_save"));
+	assert.ok(ENGRAM_READ_ONLY_TOOLS_CSV.includes("mem_search"));
+
+	const mcpEquals = rewriteEngramArgsForReadOnly(["mcp", "--tools=agent"]);
+	assert.equal(mcpEquals.blocked, false);
+	assert.deepEqual(mcpEquals.args, ["mcp", `--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}`]);
+
+	const mcpSplit = rewriteEngramArgsForReadOnly(["mcp", "--tools", "all", "--debug"]);
+	assert.equal(mcpSplit.blocked, false);
+	assert.deepEqual(mcpSplit.args, ["mcp", "--debug", `--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}`]);
+
+	for (const blockedCmd of [
+		["save", "title", "content"],
+		["delete", "42"],
+		["import", "dump.json"],
+		["init"],
+		["migrate-copy", "a", "b"],
+		["projects", "merge", "a", "b"],
+		["conflicts", "--apply"],
+		["doctor", "--fix"],
+	]) {
+		const res = rewriteEngramArgsForReadOnly(blockedCmd);
+		assert.equal(res.blocked, true, `expected ${blockedCmd.join(" ")} to be blocked`);
+		assert.ok(res.reason?.includes("READ-ONLY"));
+	}
+
+	for (const allowedCmd of [
+		["search", "auth"],
+		["context", "idu-pi"],
+		["stats"],
+		["doctor"],
+		["projects", "list"],
+		["--version"],
+	]) {
+		const res = rewriteEngramArgsForReadOnly(allowedCmd);
+		assert.equal(res.blocked, false, `expected ${allowedCmd.join(" ")} to pass through`);
+		assert.deepEqual(res.args, allowedCmd);
+	}
+
+	const dir = mkdtempSync(join(tmpdir(), "idu-shim-"));
+	try {
+		const shimDir = ensurePosixReadOnlyEngramShim(dir, "/opt/idu-pi/engram-readonly-shim.js", {
+			forcePosix: true,
+			nodePath: "/usr/local/bin/node",
+		});
+		assert.ok(shimDir);
+		const shimContent = readFileSync(join(shimDir!, "engram"), "utf8");
+		assert.ok(shimContent.startsWith("#!/bin/sh\n"));
+		assert.ok(shimContent.includes("'/usr/local/bin/node' '/opt/idu-pi/engram-readonly-shim.js'"));
+		const cleanedPath = stripDirFromPath(
+			"/home/user/.idu/runtime/readonly-engram-bin:/usr/bin:/bin",
+			"/home/user/.idu/runtime/readonly-engram-bin",
+			":",
+		);
+		assert.equal(cleanedPath, "/usr/bin:/bin");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("Universal Engram read-only harness enforcement covers Pi, Gentle Shell, Codex, OpenCode, and Qwen", () => {
+	const home = mkdtempSync(join(tmpdir(), "idu-universal-home-"));
+	const iduHome = join(home, ".idu");
+	try {
+		// 1. Pi & Gentle Shell MCP config cloning
+		const piDir = join(home, ".pi", "agent");
+		mkdirSync(piDir, { recursive: true });
+		writeFileSync(
+			join(piDir, "mcp.json"),
+			JSON.stringify({
+				mcpServers: {
+					codegraph: { command: "codegraph", args: ["serve", "--mcp"] },
+					engram: { command: "node", args: ["-e", "spawn('engram', ['mcp', '--tools=agent'])"] },
+				},
+			}),
+			"utf8",
+		);
+		const generatedPiMcp = buildPiReadOnlyEngramMcpConfig({
+			harness: "pi",
+			homeDir: home,
+			iduHome,
+		});
+		assert.ok(generatedPiMcp && existsSync(generatedPiMcp));
+		const parsedPiMcp = JSON.parse(readFileSync(generatedPiMcp!, "utf8")) as {
+			mcpServers: Record<string, { command: string; args: string[] }>;
+		};
+		assert.deepEqual(parsedPiMcp.mcpServers.codegraph, { command: "codegraph", args: ["serve", "--mcp"] });
+		assert.deepEqual(parsedPiMcp.mcpServers.engram, {
+			command: "engram",
+			args: ["mcp", `--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}`],
+		});
+
+		// Without engram configured, must return null (never inject engram)
+		const noEngramMcp = join(home, "no-engram.json");
+		writeFileSync(noEngramMcp, JSON.stringify({ mcpServers: { codegraph: { command: "codegraph" } } }), "utf8");
+		assert.equal(buildPiReadOnlyEngramMcpConfig({ sourceMcpPath: noEngramMcp, iduHome }), null);
+
+		// Pi CLI args include --mcp-config and --exclude-tools by default, lifted by allowEngramWrite
+		const piProfile: IduProfile = { harness: "pi", provider: "nan", model: "deepseek-v4-flash" };
+		const piArgs = buildWorkerArgs(piProfile, "Explore repo", [], mockConfig, {
+			readOnlyEngramMcpPath: generatedPiMcp!,
+		}).args;
+		assert.equal(piArgs[piArgs.indexOf("--mcp-config") + 1], generatedPiMcp);
+		assert.equal(piArgs[piArgs.indexOf("--exclude-tools") + 1], buildPiExcludedEngramTools());
+		assert.ok(piArgs[piArgs.indexOf("--exclude-tools") + 1].includes("engram_mem_save"));
+
+		const piWriteArgs = buildWorkerArgs(piProfile, "Explore repo", [], mockConfig, {
+			allowEngramWrite: true,
+			readOnlyEngramMcpPath: generatedPiMcp!,
+		}).args;
+		assert.equal(piWriteArgs.includes("--mcp-config"), false);
+		assert.equal(piWriteArgs.includes("--exclude-tools"), false);
+
+		// 2. Codex config.toml detection + `-c` override
+		const codexDir = join(home, ".codex");
+		mkdirSync(codexDir, { recursive: true });
+		writeFileSync(
+			join(codexDir, "config.toml"),
+			'[mcp_servers.engram]\ncommand = "engram"\nargs = ["mcp", "--tools=agent"]\n',
+			"utf8",
+		);
+		assert.equal(hasCodexEngramServer(home), true);
+		const codexProfile: IduProfile = { harness: "codex", model: "gpt-5.4" };
+		const codexArgs = buildWorkerArgs(codexProfile, "Review diff", [], mockConfig, {
+			enforceCodexEngramReadOnly: true,
+		}).args;
+		assert.ok(codexArgs.includes(buildCodexReadOnlyEngramConfigArg()));
+		const codexWriteArgs = buildWorkerArgs(codexProfile, "Review diff", [], mockConfig, {
+			allowEngramWrite: true,
+			enforceCodexEngramReadOnly: true,
+		}).args;
+		assert.equal(codexWriteArgs.includes(buildCodexReadOnlyEngramConfigArg()), false);
+
+		// 3. OpenCode jsonc detection + server-level MCP override in OPENCODE_CONFIG_CONTENT
+		const ocDir = join(home, ".config", "opencode");
+		mkdirSync(ocDir, { recursive: true });
+		writeFileSync(
+			join(ocDir, "opencode.jsonc"),
+			`{\n  // comment\n  "mcp": {\n    "engram": {\n      "command": ["C:\\\\Tools\\\\engram.exe", "mcp", "--tools=agent"],\n      "type": "local"\n    }\n  }\n}\n`,
+			"utf8",
+		);
+		const ocDetected = detectOpenCodeEngramServer(home);
+		assert.equal(ocDetected.configured, true);
+		assert.equal(ocDetected.command, "C:\\Tools\\engram.exe");
+		const ocMerged = JSON.parse(
+			mergeOpenCodeReadOnlyEngramConfig(undefined, {
+				overrideMcp: ocDetected.configured,
+				engramCommand: ocDetected.command,
+			}),
+		) as {
+			tools: Record<string, boolean>;
+			mcp?: { engram?: { type: string; command: string[] } };
+		};
+		assert.equal(ocMerged.tools.engram_mem_save, false);
+		assert.deepEqual(ocMerged.mcp?.engram, {
+			type: "local",
+			command: ["C:\\Tools\\engram.exe", "mcp", `--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}`],
+		});
+
+		// 4. Qwen `--exclude-tools`
+		const qwenProfile: IduProfile = { harness: "qwen", model: "qwen3-coder" };
+		const qwenArgs = buildWorkerArgs(qwenProfile, "Check module", [], mockConfig).args;
+		const qwenExclIdx = qwenArgs.indexOf("--exclude-tools");
+		assert.notEqual(qwenExclIdx, -1);
+		assert.equal(qwenArgs[qwenExclIdx + 1], "mem_save");
+		const qwenWriteArgs = buildWorkerArgs(qwenProfile, "Check module", [], mockConfig, {
+			allowEngramWrite: true,
+		}).args;
+		assert.equal(qwenWriteArgs.includes("--exclude-tools"), false);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
 	}
 });
