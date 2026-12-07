@@ -67,9 +67,47 @@ export interface ApplyOptions {
 	runResult?: OptimizeRunResult;
 	optimizeDir?: string;
 	profilesPath?: string;
+	/** Bypass per-profile 7-day promotion cooldown (default: false). */
+	ignoreCooldown?: boolean;
+	/** Custom cooldown window in ms (default: 7 days). */
+	cooldownMs?: number;
 }
 
 const DEFAULT_OPTIMIZE_SUBDIR = "optimize";
+const DEFAULT_PROMOTION_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
+
+interface CooldownLedger {
+	schemaVersion: 1;
+	entries: Record<
+		string,
+		{
+			appliedAt: string;
+			fleetName: string;
+			runId: string;
+			harness: string;
+			model?: string;
+		}
+	>;
+}
+
+function loadCooldownLedger(optDir: string): CooldownLedger {
+	const path = join(optDir, "cooldowns.json");
+	if (!existsSync(path)) return { schemaVersion: 1, entries: {} };
+	try {
+		const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<CooldownLedger>;
+		if (parsed && parsed.entries && typeof parsed.entries === "object") {
+			return { schemaVersion: 1, entries: { ...parsed.entries } };
+		}
+	} catch {
+		// Corrupted cooldown file falls back to empty cleanly.
+	}
+	return { schemaVersion: 1, entries: {} };
+}
+
+function saveCooldownLedger(optDir: string, ledger: CooldownLedger): void {
+	mkdirSync(optDir, { recursive: true });
+	writeJsonAtomic(join(optDir, "cooldowns.json"), ledger);
+}
 
 function getOptimizeDir(explicit?: string): string {
 	return explicit ?? join(getIduHome(), DEFAULT_OPTIMIZE_SUBDIR);
@@ -144,6 +182,7 @@ export async function proposeOptimization(options: ProposeOptions = {}): Promise
 		schemaVersion: 1,
 		generatedAt: new Date().toISOString(),
 		iduHome: getIduHome(),
+		fleetName: effectiveFleet.fleetName,
 		aaSource: aa.source,
 		aaFetchedAt: aa.fetchedAt,
 		aaModelCount: aa.models.length,
@@ -294,6 +333,8 @@ export function prepareHostBenchmarkInvocation(params: {
 	const extraEnv: Record<string, string> = {
 		IDU_WORKER: "true",
 		IDU_ALLOW_DELEGATION: "false",
+		IDU_WORKER_ENGRAM_WRITE: "false",
+		ENGRAM_READ_ONLY: "1",
 		IDU_RUN_ID: params.runId,
 		CI: "1",
 		NO_COLOR: "1",
@@ -636,15 +677,19 @@ function buildRecommendations(
 			const matchesWinner =
 				winner.harness === cur.harness &&
 				(winner.profileModel === cur.model || winner.modelId === cur.model);
+			const incumbentMeasured = Boolean(incumbentOutcome);
 			const incumbentHealthy = Boolean(
-				incumbentOutcome?.supported && incumbentOutcome.resolved && incumbentOutcome.regressionsClean,
+				incumbentOutcome?.supported &&
+					incumbentOutcome.resolved &&
+					incumbentOutcome.regressionsClean &&
+					incumbentOutcome.autonomous,
 			);
 			const needsReplacement =
 				!transientQuota &&
 				((cur.rank === 1 &&
 					!matchesWinner &&
 					(!incumbentHealthy || winner.compositeBenchScore >= (incumbentOutcome?.compositeBenchScore ?? 0) + 5)) ||
-					(Boolean(incumbentOutcome) && !incumbentHealthy && !matchesWinner));
+					(incumbentMeasured && !incumbentHealthy && !matchesWinner));
 
 			const curPairKey = normalizeProfilePairKey(cur.harness, cur.model);
 			const replacement = needsReplacement
@@ -663,6 +708,12 @@ function buildRecommendations(
 			if (validReplacement) {
 				activePairsInRole.delete(curPairKey);
 				activePairsInRole.add(normalizeProfilePairKey(validReplacement.harness, validReplacement.profileModel));
+				const matchedPlan = proposal.shortlist.find(
+					(c) =>
+						c.harness === validReplacement.harness &&
+						c.profileModel === validReplacement.profileModel &&
+						c.taskId === validReplacement.taskId,
+				);
 				const sec = (validReplacement.durationMs / 1000).toFixed(1);
 				const tokLabel = validReplacement.totalTokens !== null ? `${Math.round(validReplacement.totalTokens / 1000)}k tok` : "tok n/a";
 				recommendations.push({
@@ -674,6 +725,7 @@ function buildRecommendations(
 						harness: validReplacement.harness,
 						...(validReplacement.profileProvider ? { provider: validReplacement.profileProvider } : {}),
 						model: validReplacement.profileModel,
+						...(matchedPlan?.effort ? { effort: matchedPlan.effort } : {}),
 						description: buildDynamicProfileDescription({
 							slotName: cur.profileName,
 							role: roleSummary.role,
@@ -693,19 +745,21 @@ function buildRecommendations(
 							},
 						}),
 					},
-					reason: `${validReplacement.harness} · ${validReplacement.modelId} obtuvo ${validReplacement.compositeBenchScore} pts (${sec}s, ${tokLabel}) en ${validReplacement.taskId}${incumbentOutcome ? ` vs ${incumbentOutcome.compositeBenchScore} pts actual` : ""}.`,
-					applyAllowed: true,
+					reason: `${validReplacement.harness} · ${validReplacement.modelId} obtuvo ${validReplacement.compositeBenchScore} pts (${sec}s, ${tokLabel}) en ${validReplacement.taskId}${incumbentOutcome ? ` vs ${incumbentOutcome.compositeBenchScore} pts actual` : " [titular no evaluado en mini-bench; apply automático bloqueado]"}.`,
+					applyAllowed: incumbentMeasured,
 				});
 			} else {
 				const reason = transientQuota
 					? `Límite temporal de suscripción (${incumbentOutcome!.summaryPreview.slice(0, 70)}); se conserva titular sin duplicar.`
-					: needsReplacement
-						? `El ganador (${winner.harness} · ${winner.modelId}) ya está asignado a otro perfil del rol; se conserva diversidad.`
-						: matchesWinner
-							? `Ya usa el ganador del mini-bench (${winner.harness} · ${winner.modelId}, ${winner.compositeBenchScore} pts).`
-							: incumbentHealthy
-								? `Titular estable (${incumbentOutcome!.compositeBenchScore} pts en ${winner.taskId}); conserva diversidad paralela en el rol.`
-								: "Mantiene configuración actual.";
+					: !incumbentMeasured
+						? "Titular no evaluado en este mini-bench; no se reemplaza sin medición comparativa."
+						: needsReplacement
+							? `El ganador (${winner.harness} · ${winner.modelId}) ya está asignado a otro perfil del rol; se conserva diversidad.`
+							: matchesWinner
+								? `Ya usa el ganador del mini-bench (${winner.harness} · ${winner.modelId}, ${winner.compositeBenchScore} pts).`
+								: incumbentHealthy
+									? `Titular estable (${incumbentOutcome!.compositeBenchScore} pts en ${winner.taskId}); conserva diversidad paralela en el rol.`
+									: "Mantiene configuración actual.";
 				recommendations.push({
 					profileName: cur.profileName,
 					role: roleSummary.role,
@@ -809,7 +863,15 @@ export async function runOptimizationBench(options: RunBenchOptions = {}): Promi
 		beforeIdu.profilesSha256 === afterIdu.profilesSha256 &&
 		beforeIdu.configSha256 === afterIdu.configSha256;
 
-	const recommendations = buildRecommendations(proposal, outcomes, options.roles);
+	const recommendations = buildRecommendations(proposal, outcomes, options.roles).map((rec) =>
+		userConfigUntouched
+			? rec
+			: {
+					...rec,
+					applyAllowed: false,
+					reason: `${rec.reason} [Bloqueado: ~/.idu cambió durante el mini-bench]`,
+				},
+	);
 	const warnings = [...proposal.warnings];
 	if (!userConfigUntouched) {
 		warnings.push("User ~/.idu config changed during mini-benchmark execution.");
@@ -820,6 +882,7 @@ export async function runOptimizationBench(options: RunBenchOptions = {}): Promi
 		runId: `opt-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}`,
 		executedAt: new Date().toISOString(),
 		proposalGeneratedAt: proposal.generatedAt,
+		fleetName: proposal.fleetName,
 		userConfigUntouched,
 		outcomes,
 		recommendations,
@@ -843,7 +906,18 @@ export function applyOptimization(options: ApplyOptions = {}): OptimizeApplyOutc
 			return JSON.parse(readFileSync(runPath, "utf8")) as OptimizeRunResult;
 		})();
 
+	if (runResult.userConfigUntouched === false) {
+		throw new Error(
+			"Refusing to apply optimization: user ~/.idu config was modified during benchmark execution (userConfigUntouched=false).",
+		);
+	}
+
 	const resolvedFleet = resolveEffectiveFleet({ fleet: options.fleet });
+	if (runResult.fleetName && resolvedFleet.fleetName !== runResult.fleetName) {
+		throw new Error(
+			`Refusing to apply optimization: benchmark targeted fleet "${runResult.fleetName}" but apply resolved fleet "${resolvedFleet.fleetName}".`,
+		);
+	}
 	const profilesPath = options.profilesPath ?? resolvedFleet.filePath;
 	const currentCfg: ProfilesConfig = existsSync(profilesPath)
 		? (JSON.parse(readFileSync(profilesPath, "utf8")) as ProfilesConfig)
@@ -851,15 +925,31 @@ export function applyOptimization(options: ApplyOptions = {}): OptimizeApplyOutc
 
 	const updatedProfiles: OptimizeApplyOutcome["updatedProfiles"] = [];
 	const skippedProfiles: OptimizeApplyOutcome["skippedProfiles"] = [];
+	const cooldownLedger = loadCooldownLedger(optDir);
+	const cooldownMs = options.cooldownMs ?? DEFAULT_PROMOTION_COOLDOWN_MS;
+	const nowMs = Date.now();
 
 	const onlySet = options.onlyProfiles?.length ? new Set(options.onlyProfiles) : null;
-	const candidatesToApply = runResult.recommendations.filter((rec) => {
+	const eligibleToApply = runResult.recommendations.filter((rec) => {
 		if (onlySet && !onlySet.has(rec.profileName)) return false;
-		return rec.action === "update" && rec.applyAllowed;
+		if (rec.action !== "update" || !rec.applyAllowed) return false;
+		const existing = currentCfg.profiles[rec.profileName];
+		if (!existing) return false;
+		if (existing.harness !== rec.current.harness || (existing.model ?? "") !== (rec.current.model ?? "")) {
+			return false;
+		}
+		if (!options.ignoreCooldown) {
+			const prev = cooldownLedger.entries[`${resolvedFleet.fleetName}::${rec.profileName}`];
+			if (prev) {
+				const age = nowMs - new Date(prev.appliedAt).getTime();
+				if (Number.isFinite(age) && age < cooldownMs) return false;
+			}
+		}
+		return true;
 	});
 
 	let backupPath: string | null = null;
-	if (candidatesToApply.length > 0 && existsSync(profilesPath)) {
+	if (eligibleToApply.length > 0 && existsSync(profilesPath)) {
 		backupPath = `${profilesPath}.bak-${Date.now()}`;
 		copyFileSync(profilesPath, backupPath);
 	}
@@ -875,6 +965,28 @@ export function applyOptimization(options: ApplyOptions = {}): OptimizeApplyOutc
 			skippedProfiles.push({ profileName: rec.profileName, reason: rec.reason });
 			continue;
 		}
+		if (existing.harness !== rec.current.harness || (existing.model ?? "") !== (rec.current.model ?? "")) {
+			skippedProfiles.push({
+				profileName: rec.profileName,
+				reason: `Profile drifted since benchmark run (expected ${rec.current.harness}/${rec.current.model ?? ""}, found ${existing.harness}/${existing.model ?? ""})`,
+			});
+			continue;
+		}
+		const cooldownKey = `${resolvedFleet.fleetName}::${rec.profileName}`;
+		if (!options.ignoreCooldown) {
+			const prev = cooldownLedger.entries[cooldownKey];
+			if (prev) {
+				const age = nowMs - new Date(prev.appliedAt).getTime();
+				if (Number.isFinite(age) && age < cooldownMs) {
+					const remainingDays = ((cooldownMs - age) / (24 * 60 * 60 * 1000)).toFixed(1);
+					skippedProfiles.push({
+						profileName: rec.profileName,
+						reason: `Promotion cooldown active (${remainingDays}d remaining since ${prev.appliedAt})`,
+					});
+					continue;
+				}
+			}
+		}
 		const before = { harness: existing.harness, provider: existing.provider, model: existing.model };
 		const nextProfile: IduProfile = {
 			...existing,
@@ -884,8 +996,17 @@ export function applyOptimization(options: ApplyOptions = {}): OptimizeApplyOutc
 		};
 		if (rec.recommended.provider) nextProfile.provider = rec.recommended.provider;
 		else delete nextProfile.provider;
+		if (rec.recommended.effort) nextProfile.effort = rec.recommended.effort;
+		else delete nextProfile.effort;
 
 		currentCfg.profiles[rec.profileName] = nextProfile;
+		cooldownLedger.entries[cooldownKey] = {
+			appliedAt: new Date(nowMs).toISOString(),
+			fleetName: resolvedFleet.fleetName,
+			runId: runResult.runId,
+			harness: nextProfile.harness,
+			model: nextProfile.model,
+		};
 		updatedProfiles.push({
 			profileName: rec.profileName,
 			before,
@@ -895,6 +1016,7 @@ export function applyOptimization(options: ApplyOptions = {}): OptimizeApplyOutc
 
 	if (updatedProfiles.length > 0) {
 		writeJsonAtomic(profilesPath, currentCfg);
+		saveCooldownLedger(optDir, cooldownLedger);
 	}
 
 	return {

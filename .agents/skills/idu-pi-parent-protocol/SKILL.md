@@ -160,10 +160,12 @@ When the user asks to review, update, or optimize `idupi` agents/models/CLIs (fo
 
 ## Shared memory — Engram
 
-Every harness in the fleet (Pi, OpenCode, Claude Code, Codex, Antigravity, cmdc) can
-read and write the same memory through Engram's MCP server. This is what lets a worker
-in one CLI hand a decision to a worker in another without the orchestrator repeating it
-in the prompt.
+The active orchestrator owns curated reads and writes through Engram's MCP server.
+Delegated workers run with Engram in **read-only mode by default** (`IDU_WORKER_ENGRAM_WRITE=false`,
+enforced via per-harness tool/MCP overrides plus a native OS `engram` shim): workers can
+read prior decisions and return structured `memory_candidates` in their output for the
+orchestrator to review and persist (pass `allow_engram_write: true` only when an explicit
+worker write is justified).
 
 - Binary: `~/.engram` (SQLite + FTS5). MCP: `engram mcp --tools=agent` (23 tools).
 - cmdc already registers it in `~/.commandcode/mcp.json` next to `idu-pi`.
