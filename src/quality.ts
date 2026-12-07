@@ -41,7 +41,7 @@ export interface PostflightResult {
 
 function getGitStatus(cwd: string): string[] {
 	try {
-		const out = execSync("git status --porcelain", { cwd, encoding: "utf8" }).trim();
+		const out = execSync("git status --porcelain", { cwd, encoding: "utf8", windowsHide: true }).trim();
 		return out ? out.split("\n").map((l) => l.trim()) : [];
 	} catch {
 		return [];
@@ -67,7 +67,7 @@ export function getObservedChangedFiles(cwd: string): string[] {
 
 	// 1. Modified / staged files against HEAD
 	try {
-		const diffOut = execSync("git diff --name-only HEAD", { cwd, encoding: "utf8" }).trim();
+		const diffOut = execSync("git diff --name-only HEAD", { cwd, encoding: "utf8", windowsHide: true }).trim();
 		if (diffOut) {
 			diffOut.split(/\r?\n/).forEach((f) => {
 				const clean = f.trim();
@@ -80,7 +80,7 @@ export function getObservedChangedFiles(cwd: string): string[] {
 
 	// 2. Untracked and staged/unstaged files from porcelain status
 	try {
-		const statusOut = execSync("git status --porcelain -uall", { cwd, encoding: "utf8" });
+		const statusOut = execSync("git status --porcelain -uall", { cwd, encoding: "utf8", windowsHide: true });
 		if (statusOut) {
 			statusOut.split(/\r?\n/).forEach((line) => {
 				const parsed = parsePorcelainLine(line);

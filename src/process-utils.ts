@@ -45,6 +45,7 @@ export function sampleProcessRssBytes(pid: number): number | null {
 				encoding: "utf8",
 				stdio: ["ignore", "pipe", "ignore"],
 				timeout: 1500,
+				windowsHide: true,
 			});
 			const match = out.match(/"([0-9.,]+)\s*K"/i);
 			if (!match) return null;
@@ -72,7 +73,10 @@ export function killProcessTree(child: ChildProcess | number, reason = "terminat
 	if (process.platform === "win32") {
 		// Reliable process tree termination on Windows (cmd.exe wrapper + child processes)
 		try {
-			execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
+			execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+				stdio: "ignore",
+				windowsHide: true,
+			});
 		} catch {
 			if (typeof child !== "number") {
 				try {

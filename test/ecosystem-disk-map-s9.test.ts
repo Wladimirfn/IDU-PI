@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -14,6 +14,7 @@ import {
 	removeDiskExclusion,
 } from "../src/ecosystem/disk/exclusions.js";
 import { openDiskIndex, upsertEntriesBatch, upsertScanState } from "../src/ecosystem/disk/index.js";
+import { queryColdCandidates, queryToolCaches } from "../src/ecosystem/disk/query.js";
 import { buildDiskOrganizeReport } from "../src/ecosystem/disk/organize.js";
 import { applyDiskPlan, processDiskDecisions, type DiskMapNodeRef } from "../src/ecosystem/disk/plan.js";
 import { buildDiskMapPayload, startDiskMapServer } from "../src/ecosystem/disk/map.js";
@@ -538,6 +539,154 @@ test("MCP tool #18 idu_machine_disk_map exports compact JSON payload in export_o
 	} finally {
 		if (prevHome === undefined) delete process.env.IDU_HOME;
 		else process.env.IDU_HOME = prevHome;
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("Windows popup regression guard: every background child_process helper sets windowsHide: true", () => {
+	const guardedFiles = [
+		"src/process-utils.ts",
+		"src/cmdline.ts",
+		"src/mcp-handlers.ts",
+		"src/quality.ts",
+		"src/ecosystem/reap.ts",
+		"src/ecosystem/adapters/index.ts",
+		"src/ecosystem/startup.ts",
+		"src/sdd-guard.ts",
+		"src/security-scan.ts",
+		"src/video-binaries.ts",
+	];
+	for (const rel of guardedFiles) {
+		const content = readFileSync(rel, "utf8");
+		assert.match(content, /windowsHide:\s*true/, `${rel} must set windowsHide: true to avoid Windows console popups`);
+	}
+	// Specifically verify sampleProcessRssBytes (called every 15s by runner watchdog) hides tasklist.
+	const procUtils = readFileSync("src/process-utils.ts", "utf8");
+	const tasklistSlice = procUtils.slice(procUtils.indexOf('"tasklist"'), procUtils.indexOf('"tasklist"') + 260);
+	assert.match(tasklistSlice, /windowsHide:\s*true/, "tasklist RSS sampling must set windowsHide: true");
+});
+
+test("queryToolCaches ignores SDK include/uv headers, queryColdCandidates skips desktop.ini, and Floorplan deduplicates nested heavy dirs", async () => {
+	const home = makeTempHome("idu-s9-polish-");
+	try {
+		const handle = openDiskIndex({ iduHome: home });
+		const now = Date.now();
+		const oldMs = now - 250 * 24 * 60 * 60 * 1000;
+		try {
+			upsertEntriesBatch(handle.db, [
+				{
+					volId: "C:",
+					path: "C:\\sdk\\sysroot\\usr\\include\\uv",
+					parentPath: "C:\\sdk\\sysroot\\usr\\include",
+					name: "uv",
+					entryType: "dir",
+					sizeBytes: 0,
+					allocBytes: 0,
+					mtimeMs: now,
+					atimeMs: now,
+					birthtimeMs: now,
+					nlink: 1,
+					ino: "100",
+					lastSeenMs: now,
+				},
+				{
+					volId: "C:",
+					path: "C:\\sdk\\sysroot\\usr\\include\\uv\\uv.h",
+					parentPath: "C:\\sdk\\sysroot\\usr\\include\\uv",
+					name: "uv.h",
+					entryType: "file",
+					sizeBytes: 20_000,
+					allocBytes: 20_000,
+					mtimeMs: now,
+					atimeMs: now,
+					birthtimeMs: now,
+					nlink: 1,
+					ino: "101",
+					lastSeenMs: now,
+				},
+				{
+					volId: "C:",
+					path: "C:\\Users\\demo\\.cache\\uv",
+					parentPath: "C:\\Users\\demo\\.cache",
+					name: "uv",
+					entryType: "dir",
+					sizeBytes: 0,
+					allocBytes: 0,
+					mtimeMs: now,
+					atimeMs: now,
+					birthtimeMs: now,
+					nlink: 1,
+					ino: "101a",
+					lastSeenMs: now,
+				},
+				{
+					volId: "C:",
+					path: "C:\\Users\\demo\\.cache\\uv\\archive.whl",
+					parentPath: "C:\\Users\\demo\\.cache\\uv",
+					name: "archive.whl",
+					entryType: "file",
+					sizeBytes: 5_000_000,
+					allocBytes: 5_000_000,
+					mtimeMs: now,
+					atimeMs: now,
+					birthtimeMs: now,
+					nlink: 1,
+					ino: "102",
+					lastSeenMs: now,
+				},
+				{
+					volId: "C:",
+					path: "C:\\Users\\demo\\Downloads\\desktop.ini",
+					parentPath: "C:\\Users\\demo\\Downloads",
+					name: "desktop.ini",
+					entryType: "file",
+					sizeBytes: 282,
+					allocBytes: 282,
+					mtimeMs: oldMs,
+					atimeMs: oldMs,
+					birthtimeMs: oldMs,
+					nlink: 1,
+					ino: "103",
+					lastSeenMs: now,
+				},
+				{
+					volId: "C:",
+					path: "C:\\Users\\demo\\Downloads\\bigpack\\sub\\blob.bin",
+					parentPath: "C:\\Users\\demo\\Downloads\\bigpack\\sub",
+					name: "blob.bin",
+					entryType: "file",
+					sizeBytes: 100_000_000,
+					allocBytes: 100_000_000,
+					mtimeMs: now,
+					atimeMs: now,
+					birthtimeMs: now,
+					nlink: 1,
+					ino: "104",
+					lastSeenMs: now,
+				},
+			]);
+
+			const caches = queryToolCaches(handle.db);
+			assert.equal(caches.length, 1);
+			assert.equal(caches[0]?.rootPath, "C:\\Users\\demo\\.cache\\uv");
+
+			const cold = queryColdCandidates(handle.db, { olderThanDays: 90, nowMs: now });
+			assert.equal(cold.candidates.length, 0, "desktop.ini must not appear in cold candidates");
+		} finally {
+			handle.close();
+		}
+
+		const mapPayload = await buildDiskMapPayload({
+			iduHome: home,
+			hardware: null,
+			focus: "all",
+			now: () => now,
+		});
+		const heavyNodes = mapPayload.nodes.filter((n) => n.category === "heavy-dir");
+		// Nested Downloads -> bigpack -> sub must NOT be double-counted as 300 MB; should stay ~100 MB!
+		const heavySum = heavyNodes.reduce((sum, n) => sum + n.sizeBytes, 0);
+		assert.ok(heavySum <= 110_000_000, `Expected deduplicated heavy sum <= 110 MB, got ${heavySum}`);
+	} finally {
 		rmSync(home, { recursive: true, force: true });
 	}
 });

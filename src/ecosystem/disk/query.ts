@@ -496,12 +496,19 @@ const TOOL_CACHE_PATTERNS: ToolCachePattern[] = [
 	},
 ];
 
+/** Source/header/dependency trees that must never be misclassified as tool caches (e.g. `usr/include/uv` for libuv). */
+const NON_CACHE_PATH_RE = /(^|\/)(?:include|site-packages|dist-packages|node_modules)(\/|$)/i;
+
+/** OS folder metadata files that should never clutter L3 cold candidate lists. */
+const OS_METADATA_BASENAMES = new Set(["desktop.ini", "thumbs.db", ".ds_store"]);
+
 /** Detect known tool cache roots and roll up their bytes. */
 export function queryToolCaches(db: DatabaseSync): ToolCache[] {
 	const { dirs, agg } = buildRollup(db);
 	const caches: ToolCache[] = [];
 
 	for (const [key, info] of dirs) {
+		if (NON_CACHE_PATH_RE.test(info.normalized)) continue;
 		const pattern = TOOL_CACHE_PATTERNS.find((entry) => entry.pattern.test(info.normalized));
 		if (!pattern) continue;
 		const bucket = agg.get(key);
@@ -545,18 +552,23 @@ export function queryColdCandidates(
 			.all(cutoffMs, minBytes),
 	);
 
-	const candidates: ColdCandidate[] = rows.map((row) => {
-		const mtimeMs = Number(row.mtime_ms) || 0;
-		const atimeMs = Number(row.atime_ms) || 0;
-		return {
-			path: row.path,
-			volId: row.vol_id,
-			sizeBytes: Math.max(0, Number(row.size_bytes) || 0),
-			mtimeMs,
-			ageDays: Math.floor((nowMs - mtimeMs) / DAY_MS),
-			atimeMs: atimeMs > 0 ? atimeMs : null,
-		};
-	});
+	const candidates: ColdCandidate[] = rows
+		.filter((row) => {
+			const base = row.path.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "";
+			return !OS_METADATA_BASENAMES.has(base);
+		})
+		.map((row) => {
+			const mtimeMs = Number(row.mtime_ms) || 0;
+			const atimeMs = Number(row.atime_ms) || 0;
+			return {
+				path: row.path,
+				volId: row.vol_id,
+				sizeBytes: Math.max(0, Number(row.size_bytes) || 0),
+				mtimeMs,
+				ageDays: Math.floor((nowMs - mtimeMs) / DAY_MS),
+				atimeMs: atimeMs > 0 ? atimeMs : null,
+			};
+		});
 
 	const totalBytes = candidates.reduce((sum, candidate) => sum + candidate.sizeBytes, 0);
 	return {

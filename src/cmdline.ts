@@ -33,7 +33,10 @@ export function resolveWindowsShim(cmdPath: string): string | null {
 	// entirely, so a .bat-only install was never resolved.
 	const lookup = (fileName: string): string | null => {
 		try {
-			const out = execFileSync("where", [fileName], { stdio: ["ignore", "pipe", "ignore"] })
+			const out = execFileSync("where", [fileName], {
+				stdio: ["ignore", "pipe", "ignore"],
+				windowsHide: true,
+			})
 				.toString()
 				.split(/\r?\n/)
 				.map((line) => line.trim())
@@ -489,7 +492,7 @@ export function checkCliAvailable(command: string): boolean {
 	if (existsSync(command)) return true;
 	try {
 		const whichCmd = process.platform === "win32" ? "where" : "which";
-		execFileSync(whichCmd, [command], { stdio: "ignore" });
+		execFileSync(whichCmd, [command], { stdio: "ignore", windowsHide: true });
 		return true;
 	} catch {
 		return false;
