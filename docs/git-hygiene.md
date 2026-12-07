@@ -11,10 +11,10 @@ Commit these files when they change intentionally:
 - `docs/**` and `README.md` — documentation.
 - `package.json`, `pnpm-lock.yaml`, `tsconfig.json` — project metadata/tooling.
 - `scripts/**` — repository tooling (protocol drift guard, repo-root leak guard, leak-guarded test runner, installers).
-- `config/default-*.json` — default templates used by installers/bootstrap.
+- `config/default-*.json` — legacy static templates kept for reference only (NOT read by `src/` at runtime).
 - `skills-bundle/**` — canonical skill sources, mirrored byte-identical into `.pi/skills/` and `.agents/skills/`.
 - `.agents/skills/**` — base skills shipped with this repo.
-- `.idu/config/**` — governance that travels with the repo.
+- `.idu/config/**` — non-runtime governance reference docs (runtime repo-local overrides only read `.idu/profiles.json` and `.idu/fleet`; global state lives under `~/.idu/`).
 
 ## Runtime or generated state: do not commit
 

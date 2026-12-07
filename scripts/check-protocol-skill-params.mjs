@@ -49,10 +49,20 @@ if (checked === 0) {
 		"ERROR: no se parseó ninguna fila de tool desde skills-bundle/idu-pi-parent-protocol/SKILL.md.",
 	);
 	console.error("El chequeo no verificó nada. Se esperaban filas con el formato '| `idu_<tool>` |'.");
+	console.error(
+		"REMEDIATION: Restore the canonical tool catalog table in skills-bundle/idu-pi-parent-protocol/SKILL.md, run `node scripts/install-protocol-skill.mjs`, and re-run `corepack pnpm run test:protocol-params`.",
+	);
 	process.exit(1);
 }
 
 console.log("");
 console.log(`filas revisadas: ${checked} | con problema: ${bad}`);
-console.log(bad === 0 ? "OK: la tabla de la skill coincide con el schema real." : "HAY QUE CORREGIR");
+if (bad === 0) {
+	console.log("OK: la tabla de la skill coincide con el schema real.");
+} else {
+	console.error("HAY QUE CORREGIR");
+	console.error(
+		"REMEDIATION: Update the Required/Key optional columns in skills-bundle/idu-pi-parent-protocol/SKILL.md to match TOOLS in src/mcp-server.ts, then run `node scripts/install-protocol-skill.mjs && corepack pnpm run test:protocol-params`.",
+	);
+}
 process.exit(bad === 0 ? 0 : 1);
