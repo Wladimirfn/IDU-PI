@@ -21,6 +21,7 @@ import {
 	extractMemoryCandidates,
 	hasCodexEngramServer,
 	mergeOpenCodeReadOnlyEngramConfig,
+	WORKER_ENGRAM_READONLY_DIRECTIVE,
 } from "../src/worker-memory.js";
 import { rewriteEngramArgsForReadOnly, stripDirFromPath } from "../src/engram-readonly-shim.js";
 import {
@@ -152,6 +153,11 @@ test("Pilar 3: worker Engram read-only isolation enforces Claude --disallowedToo
 	assert.equal(candidates[0]?.title, "Cache invalidation quirk");
 	assert.equal(candidates[0]?.topic_key, "cache/invalidation");
 	assert.ok(!candidates[0]!.content.includes(synthSecret), "memory_candidates must redact secrets");
+	assert.deepEqual(
+		extractMemoryCandidates(`Log echo: ${WORKER_ENGRAM_READONLY_DIRECTIVE}`),
+		[],
+		"directive example placeholder must never produce a bogus candidate",
+	);
 });
 
 test("Pilar 1: renderFleetCoreBlock fits <= 1 KB and install/remove is idempotent with backup", () => {
@@ -246,7 +252,15 @@ test("Pilar 2: buildWorkerBrief auto-discovers ODD task, enforces privacy & Engr
 });
 
 test("Universal Engram read-only shim rewrites mcp --tools and blocks mutating CLI subcommands", () => {
-	assert.equal(ENGRAM_READ_ONLY_TOOLS.length, 10);
+	assert.equal(ENGRAM_READ_ONLY_TOOLS.length, 11);
+	assert.equal(ENGRAM_WRITE_TOOLS.length, 16);
+	const union = new Set<string>([...ENGRAM_READ_ONLY_TOOLS, ...ENGRAM_WRITE_TOOLS]);
+	assert.equal(union.size, 27, "read-only + write partition must be disjoint and cover all 27 Engram v3.7.2 tools");
+	assert.ok(ENGRAM_WRITE_TOOLS.includes("mem_delete"));
+	assert.ok(ENGRAM_WRITE_TOOLS.includes("mem_merge_projects"));
+	assert.ok(ENGRAM_WRITE_TOOLS.includes("mem_session_start"));
+	assert.ok(ENGRAM_WRITE_TOOLS.includes("mem_session_finalize"));
+	assert.ok(ENGRAM_READ_ONLY_TOOLS.includes("mem_timeline"));
 	assert.ok(!ENGRAM_READ_ONLY_TOOLS_CSV.includes("mem_save"));
 	assert.ok(ENGRAM_READ_ONLY_TOOLS_CSV.includes("mem_search"));
 
