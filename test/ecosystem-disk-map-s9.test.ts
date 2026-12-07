@@ -13,7 +13,14 @@ import {
 	loadDiskExclusions,
 	removeDiskExclusion,
 } from "../src/ecosystem/disk/exclusions.js";
-import { openDiskIndex, upsertEntriesBatch, upsertScanState } from "../src/ecosystem/disk/index.js";
+import {
+	ensureDirRollups,
+	getVolumeStats,
+	lookupDirRollup,
+	openDiskIndex,
+	upsertEntriesBatch,
+	upsertScanState,
+} from "../src/ecosystem/disk/index.js";
 import { queryColdCandidates, queryToolCaches } from "../src/ecosystem/disk/query.js";
 import { buildDiskOrganizeReport } from "../src/ecosystem/disk/organize.js";
 import { applyDiskPlan, processDiskDecisions, type DiskMapNodeRef } from "../src/ecosystem/disk/plan.js";
@@ -1101,6 +1108,122 @@ test("Floorplan multi-volume payload, GET /payload filter, and allowlisted POST 
 			assert.deepEqual(scannedVolumes, ["G:"]);
 		} finally {
 			await running.close();
+		}
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("materialized dir_rollups & volume_stats serve O(1) lookups, queryToolCaches matches roots only, and queryColdCandidates honors limit", () => {
+	const home = makeTempHome("idu-s9-rollups-");
+	const now = Date.now();
+	const oldMs = now - 240 * 24 * 60 * 60 * 1000;
+	try {
+		const handle = openDiskIndex({ iduHome: home });
+		try {
+			upsertEntriesBatch(handle.db, [
+				{
+					volId: "C:",
+					path: "C:\\Users\\demo\\.npm",
+					parentPath: "C:\\Users\\demo",
+					name: ".npm",
+					entryType: "dir",
+					sizeBytes: 0,
+					allocBytes: 0,
+					mtimeMs: now,
+					atimeMs: now,
+					birthtimeMs: now,
+					nlink: 1,
+					ino: "10",
+					lastSeenMs: now,
+				},
+				{
+					volId: "C:",
+					path: "C:\\Users\\demo\\.npm\\_cacache",
+					parentPath: "C:\\Users\\demo\\.npm",
+					name: "_cacache",
+					entryType: "dir",
+					sizeBytes: 0,
+					allocBytes: 0,
+					mtimeMs: now,
+					atimeMs: now,
+					birthtimeMs: now,
+					nlink: 1,
+					ino: "11",
+					lastSeenMs: now,
+				},
+				{
+					volId: "C:",
+					path: "C:\\Users\\demo\\.npm\\_cacache\\blob.bin",
+					parentPath: "C:\\Users\\demo\\.npm\\_cacache",
+					name: "blob.bin",
+					entryType: "file",
+					sizeBytes: 8_000_000,
+					allocBytes: 8_000_000,
+					mtimeMs: oldMs,
+					atimeMs: oldMs,
+					birthtimeMs: oldMs,
+					nlink: 1,
+					ino: "12",
+					lastSeenMs: now,
+				},
+				{
+					volId: "C:",
+					path: "C:\\Users\\demo\\old1.iso",
+					parentPath: "C:\\Users\\demo",
+					name: "old1.iso",
+					entryType: "file",
+					sizeBytes: 20_000_000,
+					allocBytes: 20_000_000,
+					mtimeMs: oldMs,
+					atimeMs: oldMs,
+					birthtimeMs: oldMs,
+					nlink: 1,
+					ino: "13",
+					lastSeenMs: now,
+				},
+				{
+					volId: "C:",
+					path: "C:\\Users\\demo\\old2.iso",
+					parentPath: "C:\\Users\\demo",
+					name: "old2.iso",
+					entryType: "file",
+					sizeBytes: 15_000_000,
+					allocBytes: 15_000_000,
+					mtimeMs: oldMs,
+					atimeMs: oldMs,
+					birthtimeMs: oldMs,
+					nlink: 1,
+					ino: "14",
+					lastSeenMs: now,
+				},
+			]);
+
+			assert.equal(ensureDirRollups(handle.db), true);
+			assert.equal(ensureDirRollups(handle.db), false);
+
+			const npmRollup = lookupDirRollup(handle.db, "C:\\Users\\demo\\.npm");
+			assert.ok(npmRollup);
+			assert.equal(npmRollup.sizeBytes, 8_000_000);
+			assert.equal(npmRollup.childCount, 1);
+
+			const vols = getVolumeStats(handle.db);
+			assert.equal(vols.length, 1);
+			assert.equal(vols[0]?.indexedBytes, 43_000_000);
+			assert.equal(vols[0]?.indexedFiles, 3);
+			assert.equal(vols[0]?.indexedDirs, 2);
+
+			// Only the .npm cache root is returned, never nested _cacache subdirs
+			const caches = queryToolCaches(handle.db);
+			assert.equal(caches.length, 1);
+			assert.equal(caches[0]?.rootPath, "C:\\Users\\demo\\.npm");
+
+			// Cold candidates honor limit cleanly
+			const limited = queryColdCandidates(handle.db, { olderThanDays: 180, minBytes: 1, nowMs: now, limit: 2 });
+			assert.equal(limited.candidates.length, 2);
+			assert.equal(limited.candidates[0]?.sizeBytes, 20_000_000);
+		} finally {
+			handle.close();
 		}
 	} finally {
 		rmSync(home, { recursive: true, force: true });
