@@ -11,6 +11,7 @@ import {
 	buildClaudeDisallowedEngramTools,
 	buildCodexReadOnlyEngramConfigArg,
 	buildPiExcludedEngramTools,
+	buildPiReadOnlyToolsAllowlist,
 	ENGRAM_WRITE_TOOLS,
 } from "./worker-memory.js";
 
@@ -242,6 +243,12 @@ export function buildWorkerArgs(
 		case "opencode": {
 			const autoArgs = hasWorkspacePermissions(profile) ? ["--auto"] : [];
 			args.push("run", "--format", "json", ...autoArgs);
+			if (!sessionOptions.allowEngramWrite) {
+				// OpenCode v2 defaults to attaching to the shared background service
+				// (`opencode service`), which ignores worker-scoped OPENCODE_CONFIG_CONTENT
+				// and PATH overrides. `--standalone` isolates the worker's private server.
+				args.push("--standalone");
+			}
 			if (profile.model) {
 				const fullModel = profile.provider ? `${profile.provider}/${profile.model}` : profile.model;
 				args.push("--model", formatModelForOpenCode(fullModel, profile.effort));
@@ -271,7 +278,7 @@ export function buildWorkerArgs(
 		case "gentle-shell": {
 			args.push("--mode", "json");
 			if (!hasWorkspacePermissions(profile)) {
-				args.push("--tools", "read,grep,find,ls");
+				args.push("--tools", buildPiReadOnlyToolsAllowlist());
 			}
 			if (profile.provider) {
 				args.push("--provider", profile.provider);

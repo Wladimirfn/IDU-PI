@@ -10,7 +10,7 @@ import {
 	unlinkSync,
 	existsSync,
 } from "node:fs";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { IDU_HOME } from "./config.js";
@@ -40,7 +40,7 @@ import { recordProfileFootprint } from "./ecosystem/admission.js";
 import { resolveEcosystemEnvOverrides } from "./ecosystem/env-overrides.js";
 import {
 	detectOpenCodeEngramServer,
-	ensurePosixReadOnlyEngramShim,
+	ensureReadOnlyEngramShim,
 	mergeOpenCodeReadOnlyEngramConfig,
 } from "./worker-memory.js";
 
@@ -99,47 +99,63 @@ export function buildWorkerSpawnEnv(
 			},
 		);
 	}
-	// On POSIX (Linux/macOS), prepend an executable `engram` shim to PATH and
-	// point ENGRAM_BIN at it so ANY harness or worker shell command invoking
-	// `engram mcp` or `engram save` is universally forced into read-only mode.
-	// On Windows we rely on native harness overrides (--mcp-config, -c,
-	// OPENCODE_CONFIG_CONTENT, --disallowedTools, --exclude-tools) because
-	// spawning a .cmd shim without shell:true throws EINVAL.
-	if (
-		process.platform !== "win32" &&
-		merged.IDU_WORKER === "true" &&
-		merged.IDU_WORKER_ENGRAM_WRITE === "false"
-	) {
+	// Prepend the platform-native read-only `engram` shim (`engram.exe` on
+	// Windows via built-in csc.exe, executable `engram` script on POSIX) to
+	// PATH and point ENGRAM_BIN at it so ANY harness (`cmdc`, `agy`, `mcode`,
+	// `codex`, `pi`, `gentle-shell`, `claude`, `qwen`) or shell command
+	// invoking `engram` is enforced at the Engram MCP server boundary.
+	if (merged.IDU_WORKER === "true" && merged.IDU_WORKER_ENGRAM_WRITE === "false") {
 		try {
 			const shimScriptPath = join(dirname(fileURLToPath(import.meta.url)), "engram-readonly-shim.js");
-			if (existsSync(shimScriptPath)) {
-				const shimDir = ensurePosixReadOnlyEngramShim(iduHome ?? IDU_HOME, shimScriptPath);
-				if (shimDir) {
-					let realBin = merged.ENGRAM_BIN?.trim();
-					if (!realBin || realBin.startsWith(shimDir)) {
-						try {
-							realBin = execFileSync("which", ["engram"], {
-								stdio: ["ignore", "pipe", "ignore"],
-								env: merged,
-							})
-								.toString("utf8")
-								.trim()
-								.split(/\r?\n/)[0];
-						} catch {
-							realBin = "engram";
-						}
-					}
-					merged.IDU_REAL_ENGRAM_BIN = realBin || "engram";
-					merged.IDU_ENGRAM_SHIM_DIR = shimDir;
-					merged.ENGRAM_BIN = join(shimDir, "engram");
-					const existingPath = merged.PATH || "";
-					if (!existingPath.split(delimiter).includes(shimDir)) {
-						merged.PATH = existingPath ? `${shimDir}${delimiter}${existingPath}` : shimDir;
+			const shim = ensureReadOnlyEngramShim(iduHome ?? IDU_HOME, shimScriptPath);
+			if (shim) {
+				const { shimDir, shimBin } = shim;
+				const normShimDir = resolve(shimDir).toLowerCase();
+				const pathKeys = Object.keys(merged).filter((k) => k.toLowerCase() === "path");
+				const primaryPathKey = pathKeys[0] ?? "PATH";
+				const currentPath = pathKeys.map((k) => merged[k]).find((v) => Boolean(v)) ?? "";
+
+				let realBin = merged.ENGRAM_BIN?.trim();
+				if (!realBin || resolve(realBin).toLowerCase().startsWith(normShimDir)) {
+					try {
+						const lookupCmd = process.platform === "win32" ? "where" : "which";
+						const lookupArg = process.platform === "win32" ? "engram.exe" : "engram";
+						const candidates = execFileSync(lookupCmd, [lookupArg], {
+							stdio: ["ignore", "pipe", "ignore"],
+							env: merged,
+							windowsHide: true,
+						})
+							.toString("utf8")
+							.split(/\r?\n/)
+							.map((line) => line.trim())
+							.filter(Boolean);
+						realBin = candidates.find(
+							(cand) => !resolve(cand).toLowerCase().startsWith(normShimDir),
+						);
+					} catch {
+						realBin = undefined;
 					}
 				}
+
+				merged.IDU_REAL_ENGRAM_BIN = realBin || (process.platform === "win32" ? "engram.exe" : "engram");
+				merged.IDU_ENGRAM_SHIM_DIR = shimDir;
+				merged.ENGRAM_BIN = shimBin;
+
+				const alreadyPrepended = currentPath
+					.split(delimiter)
+					.some((seg) => seg && resolve(seg).toLowerCase() === normShimDir);
+				const nextPath = alreadyPrepended
+					? currentPath
+					: currentPath
+						? `${shimDir}${delimiter}${currentPath}`
+						: shimDir;
+				for (const key of pathKeys) {
+					if (key !== primaryPathKey) delete merged[key];
+				}
+				merged[primaryPathKey] = nextPath;
 			}
 		} catch {
-			// Best-effort POSIX shim: never block worker startup.
+			// Best-effort OS shim: never block worker startup.
 		}
 	}
 	return merged;
