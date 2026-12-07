@@ -27,6 +27,7 @@ import { aliasToUuid, findOwnerSessionEntry, getSessionKey, isUuid } from "./ses
 import { extractCleanSummary } from "./summary.js";
 import { buildWorkerArgs, checkCliAvailable, unwrapCmdExecutable } from "./cmdline.js";
 import { extractUsage } from "./usage.js";
+import { redactSecretsInText } from "./security-scan.js";
 import { readQuotaSnapshots } from "./quota.js";
 import { evaluateDelegationAdmission } from "./ecosystem/admission.js";
 import type {
@@ -479,7 +480,6 @@ export class CrossCliProcessManager {
 		}
 
 		if (asyncExecution) {
-			const instructionMsg = `Worker process is RUNNING in background daemon (runId: ${runId}). DO NOT end your turn saying you will check back later. Execute this command now in your terminal tool to stay blocked without token bloat until completion:\nidu-pi wait ${runId} --timeout 540000\nIf the command exits with code 124 (timeout) and the worker is still healthy, re-invoke it to continue waiting. DO NOT use --follow (it dumps raw logs and bloats prompt tokens).`;
 			return {
 				runId,
 				sessionId: effectiveSessionId,
@@ -491,10 +491,9 @@ export class CrossCliProcessManager {
 				model: profile.model,
 				status: "running",
 				exitCode: null,
-				summary: `Worker started in background daemon with runner PID ${runnerProcess.pid || "unknown"}. Wait silently using:\n  idu-pi wait ${runId} --timeout 540000`,
+				summary: "Worker started in background.",
 				startedAt,
 				logPath,
-				instruction: instructionMsg,
 			};
 		}
 
@@ -645,6 +644,11 @@ export class CrossCliProcessManager {
 			}
 		}
 
+		if (record) {
+			if (record.resultSummary) record.resultSummary = redactSecretsInText(record.resultSummary);
+			if (record.error) record.error = redactSecretsInText(record.error);
+		}
+
 		return record;
 	}
 
@@ -655,7 +659,7 @@ export class CrossCliProcessManager {
 		let stdout = "";
 		let stderr = "";
 		if (isSafeLogPath(status.logPath) && existsSync(status.logPath)) {
-			stdout = readFileSync(status.logPath, "utf8");
+			stdout = redactSecretsInText(readFileSync(status.logPath, "utf8"));
 		}
 
 		return this.buildResult(status, stdout, stderr, verbose);
@@ -667,13 +671,31 @@ export class CrossCliProcessManager {
 		verbose = false,
 	): Promise<DelegateResult | null> {
 		const start = Date.now();
-		while (Date.now() - start < timeoutMs) {
+		const boundedTimeout = Math.max(0, timeoutMs);
+		while (Date.now() - start < boundedTimeout) {
 			const status = this.getStatus(runId);
 			if (!status) return null;
 			if (status.status !== "running" && status.status !== "pending") {
 				return this.getResult(runId, verbose);
 			}
-			await new Promise((r) => setTimeout(r, 1_500));
+			const remaining = boundedTimeout - (Date.now() - start);
+			if (remaining <= 0) break;
+			await new Promise((r) => setTimeout(r, Math.min(1_500, remaining)));
+		}
+		const current = this.getStatus(runId);
+		if (!current) return null;
+		if (current.status === "running" || current.status === "pending") {
+			const res = verbose
+				? this.getResult(runId, true)
+				: this.buildResult(current, "", "", false);
+			if (!res) return null;
+			res.stillRunning = true;
+			res.waitTimedOut = true;
+			res.health = current.health;
+			if (!verbose) {
+				res.summary = `Worker is still ${current.status}.`;
+			}
+			return res;
 		}
 		return this.getResult(runId, verbose);
 	}
@@ -684,20 +706,24 @@ export class CrossCliProcessManager {
 		stderr: string,
 		verbose = false,
 	): DelegateResult {
+		const safeStdout = redactSecretsInText(stdout);
+		const safeStderr = redactSecretsInText(stderr);
 		const start = new Date(record.startedAt).getTime();
 		const end = record.completedAt ? new Date(record.completedAt).getTime() : Date.now();
-		const cleanSummary = record.resultSummary || extractCleanSummary(stdout, record.profile.harness);
+		const rawSummary = record.resultSummary || extractCleanSummary(safeStdout, record.profile.harness);
+		const cleanSummary = redactSecretsInText(rawSummary);
+		const safeError = record.error ? redactSecretsInText(record.error) : undefined;
 		const interrupted = record.status === "timeout" || record.status === "failed";
 		const isPartial = interrupted && Boolean(cleanSummary);
 
-		let summaryText = cleanSummary || record.error || `Worker status: ${record.status}`;
-		if (interrupted && record.error && cleanSummary) {
-			summaryText = `[${record.status.toUpperCase()}: ${record.error}]\n\n${cleanSummary}`;
+		let summaryText = cleanSummary || safeError || `Worker status: ${record.status}`;
+		if (interrupted && safeError && cleanSummary) {
+			summaryText = `[${record.status.toUpperCase()}: ${safeError}]\n\n${cleanSummary}`;
 		}
 
 		// Token usage, normalised across harness conventions. This is what the
 		// harness reported, not an estimate: a field it never emits stays null.
-		const usage = extractUsage(stdout, record.profile.harness);
+		const usage = extractUsage(safeStdout, record.profile.harness);
 
 		const res: DelegateResult = {
 			runId: record.runId,
@@ -715,18 +741,19 @@ export class CrossCliProcessManager {
 			completedAt: record.completedAt,
 			durationMs: end - start,
 			logPath: record.logPath,
-			error: record.error,
+			error: safeError,
 			partial: isPartial,
 			resumeHint: interrupted ? record.sessionId : undefined,
 			lastActivityAt: record.lastActivityAt,
 			bytesEmitted: record.bytesEmitted,
+			...(record.health ? { health: record.health } : {}),
 		};
 		if (record.resourceFootprint) res.resourceFootprint = record.resourceFootprint;
 		if (record.admission) res.admission = record.admission;
 		if (usage.captured) res.usage = usage;
 		if (verbose) {
-			res.stdout = stdout.trim();
-			res.stderr = stderr.trim();
+			res.stdout = safeStdout.trim();
+			res.stderr = safeStderr.trim();
 		}
 		return res;
 	}

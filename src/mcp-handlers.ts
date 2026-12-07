@@ -236,6 +236,84 @@ export async function handleCapabilities(args: HandlerArgs): Promise<unknown> {
 	};
 }
 
+export const DEFAULT_MCP_WAIT_SLICE_MS = 30_000;
+
+export interface McpWorkerNotificationParams {
+	level: "info" | "warning" | "error";
+	logger: string;
+	data: {
+		event: "worker_completed";
+		runId: string;
+		profile: string;
+		status: string;
+		exitCode: number | null;
+		durationMs?: number;
+		summary: string;
+	};
+}
+
+export type WorkerNotificationSink = (params: McpWorkerNotificationParams) => void;
+
+let workerNotificationSink: WorkerNotificationSink | null = null;
+const activeRunWatchers = new Map<string, NodeJS.Timeout>();
+
+export function setWorkerNotificationSink(sink: WorkerNotificationSink | null): void {
+	workerNotificationSink = sink;
+}
+
+export function stopAllRunWatchers(): void {
+	for (const timer of activeRunWatchers.values()) {
+		clearInterval(timer);
+	}
+	activeRunWatchers.clear();
+}
+
+export function watchRunCompletion(
+	runId: string,
+	options: { pollIntervalMs?: number; maxWatchMs?: number } = {},
+): void {
+	if (!workerNotificationSink || !runId || activeRunWatchers.has(runId)) return;
+	const pollIntervalMs = Math.max(20, options.pollIntervalMs ?? 2_000);
+	const deadline = Date.now() + Math.max(1_000, options.maxWatchMs ?? DEFAULT_DELEGATE_TIMEOUT_MS + 60_000);
+
+	const checkOnce = (): void => {
+		const status = manager.getStatus(runId);
+		if (!status || Date.now() >= deadline) {
+			const t = activeRunWatchers.get(runId);
+			if (t) clearInterval(t);
+			activeRunWatchers.delete(runId);
+			return;
+		}
+		if (status.status !== "running" && status.status !== "pending") {
+			const t = activeRunWatchers.get(runId);
+			if (t) clearInterval(t);
+			activeRunWatchers.delete(runId);
+			const result = manager.getResult(runId, false);
+			const sink = workerNotificationSink;
+			if (!sink) return;
+			const summary = (result?.summary ?? status.resultSummary ?? status.error ?? status.status).slice(0, 400);
+			sink({
+				level: status.status === "completed" ? "info" : "warning",
+				logger: "idu-pi/worker",
+				data: {
+					event: "worker_completed",
+					runId,
+					profile: result?.profile ?? status.request?.profile ?? "unknown",
+					status: status.status,
+					exitCode: result?.exitCode ?? status.exitCode ?? null,
+					durationMs: result?.durationMs,
+					summary,
+				},
+			});
+		}
+	};
+
+	const timer = setInterval(checkOnce, pollIntervalMs);
+	timer.unref?.();
+	activeRunWatchers.set(runId, timer);
+	checkOnce();
+}
+
 export async function handleDelegate(args: HandlerArgs): Promise<unknown> {
 	const task = String(args.task || "");
 	const profile = String(args.profile || "");
@@ -271,6 +349,10 @@ export async function handleDelegate(args: HandlerArgs): Promise<unknown> {
 		asyncExec,
 	);
 
+	if (asyncExec && result.status === "running" && result.runId) {
+		watchRunCompletion(result.runId);
+	}
+
 	return {
 		content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
 	};
@@ -296,6 +378,11 @@ export async function handleDelegateParallel(args: HandlerArgs): Promise<unknown
 		),
 	);
 	const results = await Promise.all(promises);
+	for (const r of results) {
+		if (r.status === "running" && r.runId) {
+			watchRunCompletion(r.runId);
+		}
+	}
 	return {
 		content: [{ type: "text", text: JSON.stringify(results, null, 2) }],
 	};
@@ -332,7 +419,8 @@ export async function handleWorkerResult(args: HandlerArgs): Promise<unknown> {
 
 export async function handleWorkerWait(args: HandlerArgs): Promise<unknown> {
 	const runId = String(args.run_id || "");
-	const timeoutMs = typeof args.timeout_ms === "number" ? args.timeout_ms : DEFAULT_DELEGATE_TIMEOUT_MS;
+	const timeoutMs =
+		typeof args.timeout_ms === "number" ? args.timeout_ms : DEFAULT_MCP_WAIT_SLICE_MS;
 	const verbose = Boolean(args.verbose);
 	const res = await manager.waitForCompletion(runId, timeoutMs, verbose);
 	if (!res) {

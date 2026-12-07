@@ -9,6 +9,7 @@ import {
 	parseAstGrepJson,
 	parseGitleaksJson,
 	parseSemgrepJson,
+	redactSecretsInText,
 	redactSecretValue,
 	runSecurityScan,
 	scanFileContent,
@@ -346,4 +347,41 @@ test("CLI security-scan outputs valid JSON and honors --fail-on-high exit code",
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("redactSecretsInText masks keys, PEM blocks, Bearer/JWT, DB URLs, and env/JSON assignments while keeping placeholders", () => {
+	const synthOpenAi = "sk-" + "proj-" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+	const synthJwt = "eyJhbGciOiJIUzI1NiJ9" + ".eyJzdWIiOiJ1c2VyMTIzIn0" + ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+	const synthPemBlock =
+		SYNTH_PEM + "\nMIIEowIBAAKCAQEAv3rY53cr3tK3yM4t3r1al\n-----END " + "RSA PRIVATE KEY-----";
+	const synthEnvVal = "Sup3rS3cretToken987654";
+	const synthJsonVal = "Pr0dApiKeyValue123456";
+	const sample = [
+		`AWS=${SYNTH_AWS}`,
+		`GH=${SYNTH_GH}`,
+		`OPENAI=${synthOpenAi}`,
+		`Authorization: Bearer ${synthEnvVal}`,
+		`JWT=${synthJwt}`,
+		`DB=${SYNTH_DB}`,
+		`MY_API_KEY=${synthEnvVal}`,
+		`{"api_key": "${synthJsonVal}", "placeholder": "your-example-key-value"}`,
+		`LOCAL_DB=postgres://user:pass@localhost:5432/dev`,
+		synthPemBlock,
+	].join("\n");
+
+	const redacted = redactSecretsInText(sample);
+	assert.ok(!redacted.includes(SYNTH_AWS));
+	assert.ok(!redacted.includes(SYNTH_GH));
+	assert.ok(!redacted.includes(synthOpenAi));
+	assert.ok(!redacted.includes(synthJwt));
+	assert.ok(!redacted.includes("Sup3rS3cretProdPass"));
+	assert.ok(!redacted.includes(synthEnvVal));
+	assert.ok(!redacted.includes(synthJsonVal));
+	assert.ok(!redacted.includes("MIIEowIBAAKCAQEAv3rY53cr3tK3yM4t3r1al"));
+	assert.ok(redacted.includes("[REDACTED_PRIVATE_KEY]"));
+	assert.ok(redacted.includes("Bearer [REDACTED]"));
+	assert.ok(redacted.includes("[REDACTED_JWT]"));
+	// Placeholders & localhost dev URLs stay readable
+	assert.ok(redacted.includes("your-example-key-value"));
+	assert.ok(redacted.includes("postgres://user:pass@localhost:5432/dev"));
 });

@@ -22,6 +22,7 @@ import { shouldCountTurn, canonicalHarnessName } from "./session-policy.js";
 import { getSessionKey, extractNativeSessionId } from "./session-ids.js";
 import { extractCleanSummary } from "./summary.js";
 import { extractUsage } from "./usage.js";
+import { redactSecretsInText } from "./security-scan.js";
 import { errorMessage } from "./errors.js";
 import { DISK_SYNC_INTERVAL_MS, STARTUP_GRACE_MS } from "./timeouts.js";
 import { NAN_BASE_URL, resolveNanApiKey } from "./nan-auth.js";
@@ -292,17 +293,39 @@ async function runDaemon(): Promise<void> {
 		}
 
 		if (errorMsg) {
-			record.error = errorMsg;
+			record.error = redactSecretsInText(errorMsg);
+		} else if (record.error) {
+			record.error = redactSecretsInText(record.error);
 		}
 
-		let fullOutput = "";
 		try {
-			fullOutput = readFileSync(spec.logPath, "utf8");
+			const closeMsg = `\n\n=== PROCESS CLOSED WITH CODE ${exitCode} ===\n`;
+			writeSync(logFd, closeMsg);
 		} catch {
 			// best effort
 		}
 
-		const cleanSummary = extractCleanSummary(fullOutput, spec.harness);
+		try {
+			closeSync(logFd);
+		} catch {}
+
+		let fullOutput = "";
+		try {
+			const rawOutput = readFileSync(spec.logPath, "utf8");
+			const redactedOutput = redactSecretsInText(rawOutput);
+			if (redactedOutput !== rawOutput) {
+				try {
+					writeFileSync(spec.logPath, redactedOutput, "utf8");
+				} catch {
+					// best effort
+				}
+			}
+			fullOutput = redactedOutput;
+		} catch {
+			// best effort
+		}
+
+		const cleanSummary = redactSecretsInText(extractCleanSummary(fullOutput, spec.harness));
 		if (record.status !== "timeout") {
 			record.resultSummary =
 				cleanSummary ||
@@ -386,17 +409,6 @@ async function runDaemon(): Promise<void> {
 		writeJsonAtomic(spec.sessionPath, record);
 
 		releaseEcosystem();
-
-		try {
-			const closeMsg = `\n\n=== PROCESS CLOSED WITH CODE ${exitCode} ===\n`;
-			writeSync(logFd, closeMsg);
-		} catch {
-			// best effort
-		}
-
-		try {
-			closeSync(logFd);
-		} catch {}
 
 		cleanupFiles(spec);
 		process.exit(record.status === "completed" ? 0 : 1);

@@ -186,6 +186,12 @@ export interface DelegateResult {
 	lastActivityAt?: string;
 	bytesEmitted?: number;
 	instruction?: string;
+	/** True when a bounded wait slice expired while the worker is still active. */
+	stillRunning?: boolean;
+	/** True when waitForCompletion returned at its timeout slice rather than on terminal exit. */
+	waitTimedOut?: boolean;
+	/** Liveness health classification observed when returning status/wait snapshot. */
+	health?: RunRecord["health"];
 	usage?: UsageReport;
 	/** Sampled child RSS footprint when the runner observed it. */
 	resourceFootprint?: ResourceFootprint;

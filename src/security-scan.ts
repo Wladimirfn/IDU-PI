@@ -341,15 +341,68 @@ export function redactSecretValue(raw: string): string {
 }
 
 export function sanitizeSnippet(line: string, maxLen = 120): string {
-	let sanitized = line.trim();
-	for (const rule of BUILTIN_SECRET_RULES) {
-		const re = new RegExp(rule.pattern.source, rule.pattern.flags);
-		sanitized = sanitized.replace(re, (match) => redactSecretValue(match));
-	}
+	let sanitized = redactSecretsInText(line.trim());
 	if (sanitized.length > maxLen) {
 		return `${sanitized.slice(0, maxLen - 3)}...`;
 	}
 	return sanitized;
+}
+
+const PEM_BLOCK_RE =
+	/-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/g;
+const BEARER_HEADER_RE = /\b(Bearer\s+)([A-Za-z0-9._~+/=-]{16,})/gi;
+const JWT_TOKEN_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+const ENV_SECRET_ASSIGN_RE =
+	/\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|REFRESH_TOKEN|PASSWORD|PASSWD))\s*(=)\s*(['"]?)([^\s'"`,;]{12,})\3/g;
+const JSON_SECRET_FIELD_RE =
+	/("(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|refresh[_-]?token|password|passwd|bearer[_-]?token)")(\s*:\s*")([^"\\\r\n]{12,})(")/gi;
+
+/**
+ * Redacts credentials, API keys, private key blocks, Bearer/JWT tokens, and
+ * sensitive key/password assignments from arbitrary text (such as worker logs,
+ * summaries, and errors) while leaving normal text, JSON structure, and
+ * documented placeholders intact.
+ */
+export function redactSecretsInText(text: string): string {
+	if (!text) return text;
+	let out = text.replace(PEM_BLOCK_RE, "[REDACTED_PRIVATE_KEY]");
+
+	for (const rule of BUILTIN_SECRET_RULES) {
+		const re = new RegExp(rule.pattern.source, rule.pattern.flags);
+		out = out.replace(re, (match) =>
+			isPlaceholderSecret(match, rule.isDbUrl) ? match : redactSecretValue(match),
+		);
+	}
+
+	out = out.replace(BEARER_HEADER_RE, (_full, prefix: string, token: string) =>
+		isPlaceholderSecret(token) ? `${prefix}${token}` : `${prefix}[REDACTED]`,
+	);
+
+	out = out.replace(JWT_TOKEN_RE, (token) =>
+		isPlaceholderSecret(token) ? token : "[REDACTED_JWT]",
+	);
+
+	out = out.replace(
+		ENV_SECRET_ASSIGN_RE,
+		(full, key: string, sep: string, quote: string, val: string) => {
+			if (isPlaceholderSecret(val) || val.startsWith("/") || val.includes("[REDACTED")) {
+				return full;
+			}
+			return `${key}${sep}${quote}${redactSecretValue(val)}${quote}`;
+		},
+	);
+
+	out = out.replace(
+		JSON_SECRET_FIELD_RE,
+		(full, key: string, sep: string, val: string, endQuote: string) => {
+			if (isPlaceholderSecret(val) || val.startsWith("/") || val.includes("[REDACTED")) {
+				return full;
+			}
+			return `${key}${sep}${redactSecretValue(val)}${endQuote}`;
+		},
+	);
+
+	return out;
 }
 
 function isPlaceholderSecret(match: string, isDbUrl?: boolean): boolean {
