@@ -4,9 +4,9 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { basename } from "node:path";
 
 import { getHardwareProfile } from "../probe.js";
-import type { HardwareProfile, SupportedPlatform } from "../types.js";
+import type { HardwareProfile, SupportedPlatform, VolumeInfo } from "../types.js";
 import { isPathExcluded, loadDiskExclusions, type DiskExclusionEntry } from "./exclusions.js";
-import { openDiskIndex } from "./index.js";
+import { getScanStates, openDiskIndex } from "./index.js";
 import { renderFloorplanHtml } from "./map-template.js";
 import {
 	processDiskDecisions,
@@ -23,6 +23,13 @@ import {
 	queryStaleGitRepos,
 	queryToolCaches,
 } from "./query.js";
+import {
+	getDefaultSystemSkipDirs,
+	isVolumeRootPath,
+	scanSection,
+	type ScanProgress,
+	type ScanResult,
+} from "./scan.js";
 
 /**
  * S9 — Ephemeral RAM-only Floorplan Disk Map server.
@@ -79,12 +86,56 @@ export interface FloorplanNode extends DiskMapNodeRef {
 	isAggregate?: boolean;
 }
 
+export type FloorplanVolumeRole = "primary_os" | "fast_scratch" | "cold_vault";
+
+export interface FloorplanVolumeSummary {
+	id: string;
+	mount: string;
+	label: string;
+	role: FloorplanVolumeRole | null;
+	mediaType: string | null;
+	busType: string | null;
+	isRemovable: boolean;
+	totalBytes: number;
+	freeBytes: number;
+	usedBytes: number;
+	usedPct: number;
+	alert: boolean;
+	indexedBytes: number;
+	indexedFiles: number;
+	indexedDirs: number;
+	scanStatus: "complete" | "partial" | "scanning" | "unindexed";
+	indexedSections: string[];
+	lastScannedAt: string | null;
+}
+
+export interface FloorplanMachineTotals {
+	totalBytes: number;
+	freeBytes: number;
+	usedBytes: number;
+	indexedBytes: number;
+	volumeCount: number;
+	indexedVolumeCount: number;
+}
+
+export interface FloorplanScanStatus {
+	scanning: boolean;
+	activeVolId: string | null;
+	queue: string[];
+	completed: string[];
+	progress: ScanProgress | null;
+	error: string | null;
+}
+
 export interface DiskMapPayload {
 	schemaVersion: 1;
 	generatedAt: string;
 	focus: DiskMapFocus;
+	volId: string | null;
 	coldVaultMount: string | null;
 	primaryOsVolId: string | null;
+	volumes: FloorplanVolumeSummary[];
+	machineTotals: FloorplanMachineTotals;
 	totalBytes: number;
 	totalMatchedNodes: number;
 	excludedCount: number;
@@ -104,6 +155,7 @@ export interface BuildDiskMapPayloadOptions {
 	iduHome?: string;
 	dbPath?: string;
 	focus?: DiskMapFocus;
+	volId?: string | null;
 	nodeIds?: readonly string[];
 	coldDays?: number;
 	maxNodes?: number;
@@ -125,6 +177,12 @@ export interface StartDiskMapServerOptions extends BuildDiskMapPayloadOptions {
 	openUrlFn?: (url: string) => Promise<boolean>;
 	/** Optional callback invoked right when `POST /decide` succeeds. */
 	onDecide?: (result: ProcessDiskDecisionsResult) => void;
+	/** Injectable volume scanner for deterministic tests. */
+	scanVolumeFn?: (
+		volume: { id: string; mount: string },
+		signal: AbortSignal,
+		onProgress: (progress: ScanProgress) => void,
+	) => Promise<ScanResult>;
 }
 
 export interface RunningDiskMapServer {
@@ -235,35 +293,52 @@ export function queryDirectoryChildren(
 	try {
 		const db = handle.db;
 
+		const normalizeDirForQuery = (raw: string): { win: string; posix: string; winLike: string; posixLike: string } => {
+			const trimmed = raw.trim();
+			if (/^[A-Za-z]:[\\/]?$/.test(trimmed)) {
+				const drive = trimmed.slice(0, 2);
+				return {
+					win: `${drive}\\`,
+					posix: `${drive}/`,
+					winLike: `${drive}\\%`,
+					posixLike: `${drive}/%`,
+				};
+			}
+			if (trimmed === "/") {
+				return { win: "/", posix: "/", winLike: "/%", posixLike: "/%" };
+			}
+			const cleaned = trimmed.replace(/[\\/]+$/, "");
+			const win = cleaned.replace(/\//g, "\\");
+			const posix = cleaned.replace(/\\/g, "/");
+			return { win, posix, winLike: `${win}\\%`, posixLike: `${posix}/%` };
+		};
+
 		const fetchDirect = (parentPath: string): RawChildRow[] => {
-			const cleaned = parentPath.replace(/[\\/]+$/, "");
-			const winVariant = cleaned.replace(/\//g, "\\");
-			const posixVariant = cleaned.replace(/\\/g, "/");
+			const norm = normalizeDirForQuery(parentPath);
 			const stmt = db.prepare(
 				`SELECT vol_id, path, name, entry_type, size_bytes, mtime_ms
 				 FROM entries
 				 WHERE parent_path = ? OR parent_path = ? OR LOWER(parent_path) = LOWER(?)`,
 			);
-			return stmt.all(winVariant, posixVariant, winVariant) as unknown as RawChildRow[];
+			return stmt.all(norm.win, norm.posix, norm.win) as unknown as RawChildRow[];
 		};
 
 		const sumDirStats = (dirPath: string): { sizeBytes: number; mtimeMs: number; childCount: number } => {
-			const cleanWin = dirPath.replace(/[\\/]+$/, "").replace(/\//g, "\\");
-			const cleanPosix = dirPath.replace(/[\\/]+$/, "").replace(/\\/g, "/");
+			const norm = normalizeDirForQuery(dirPath);
 			const row = db
 				.prepare(
 					`SELECT COALESCE(SUM(size_bytes), 0) AS total, COALESCE(MAX(mtime_ms), 0) AS max_mtime
 					 FROM entries
 					 WHERE entry_type = 'file' AND (path LIKE ? OR path LIKE ?)`,
 				)
-				.get(`${cleanWin}\\%`, `${cleanPosix}/%`) as
+				.get(norm.winLike, norm.posixLike) as
 				| { total?: number; max_mtime?: number }
 				| undefined;
 			const countRow = db
 				.prepare(
 					`SELECT COUNT(1) AS cnt FROM entries WHERE parent_path = ? OR parent_path = ?`,
 				)
-				.get(cleanWin, cleanPosix) as { cnt?: number } | undefined;
+				.get(norm.win, norm.posix) as { cnt?: number } | undefined;
 			return {
 				sizeBytes: Math.max(0, Number(row?.total ?? 0)),
 				mtimeMs: Number(row?.max_mtime ?? 0),
@@ -341,6 +416,193 @@ export function queryDirectoryChildren(
 	}
 }
 
+function volIdKey(volId: string, platform: SupportedPlatform): string {
+	const trimmed = volId.trim();
+	return platform === "win32" ? trimmed.toLowerCase() : trimmed;
+}
+
+function resolveVolumeRole(
+	volId: string,
+	hardware: HardwareProfile | null,
+	platform: SupportedPlatform,
+): FloorplanVolumeRole | null {
+	if (!hardware) return null;
+	const key = volIdKey(volId, platform);
+	if (hardware.volumeRoles.primaryOs && volIdKey(hardware.volumeRoles.primaryOs, platform) === key) {
+		return "primary_os";
+	}
+	if (
+		hardware.volumeRoles.fastScratch &&
+		volIdKey(hardware.volumeRoles.fastScratch, platform) === key
+	) {
+		return "fast_scratch";
+	}
+	if (hardware.volumeRoles.coldVault && volIdKey(hardware.volumeRoles.coldVault, platform) === key) {
+		return "cold_vault";
+	}
+	return null;
+}
+
+function buildVolumeSummaries(
+	db: ReturnType<typeof openDiskIndex>["db"],
+	hardware: HardwareProfile | null,
+	platform: SupportedPlatform,
+): { volumes: FloorplanVolumeSummary[]; machineTotals: FloorplanMachineTotals } {
+	const scanStates = getScanStates(db);
+	const entryAggRows = db
+		.prepare(
+			`SELECT
+				vol_id,
+				COALESCE(SUM(CASE WHEN entry_type = 'file' THEN size_bytes ELSE 0 END), 0) AS indexed_bytes,
+				COALESCE(SUM(CASE WHEN entry_type = 'file' THEN 1 ELSE 0 END), 0) AS indexed_files,
+				COALESCE(SUM(CASE WHEN entry_type = 'dir' THEN 1 ELSE 0 END), 0) AS indexed_dirs
+			 FROM entries
+			 GROUP BY vol_id`,
+		)
+		.all() as unknown as Array<{
+		vol_id: string;
+		indexed_bytes: number;
+		indexed_files: number;
+		indexed_dirs: number;
+	}>;
+
+	const entryStatsByVol = new Map<
+		string,
+		{ indexedBytes: number; indexedFiles: number; indexedDirs: number; rawId: string }
+	>();
+	for (const row of entryAggRows) {
+		if (!row.vol_id) continue;
+		const key = volIdKey(row.vol_id, platform);
+		const prev = entryStatsByVol.get(key);
+		entryStatsByVol.set(key, {
+			rawId: prev?.rawId ?? row.vol_id,
+			indexedBytes: (prev?.indexedBytes ?? 0) + Math.max(0, Number(row.indexed_bytes) || 0),
+			indexedFiles: (prev?.indexedFiles ?? 0) + Math.max(0, Number(row.indexed_files) || 0),
+			indexedDirs: (prev?.indexedDirs ?? 0) + Math.max(0, Number(row.indexed_dirs) || 0),
+		});
+	}
+
+	const scansByVol = new Map<string, typeof scanStates>();
+	for (const state of scanStates) {
+		if (!state.volId) continue;
+		const key = volIdKey(state.volId, platform);
+		const list = scansByVol.get(key) ?? [];
+		list.push(state);
+		scansByVol.set(key, list);
+	}
+
+	const summaries: FloorplanVolumeSummary[] = [];
+	const seenKeys = new Set<string>();
+	const thresholds = hardware?.thresholds;
+	const hwVolumes: readonly VolumeInfo[] = (hardware?.volumes ?? []).filter((v) => !v.isNetwork);
+
+	const deriveScanInfo = (volKey: string, mount: string) => {
+		const stats = entryStatsByVol.get(volKey);
+		const scans = scansByVol.get(volKey) ?? [];
+		const indexedBytes = stats?.indexedBytes ?? 0;
+		const indexedFiles = stats?.indexedFiles ?? 0;
+		const indexedDirs = stats?.indexedDirs ?? 0;
+		const indexedSections = scans.map((s) => s.sectionPath);
+		let lastScannedAt: string | null = null;
+		let hasRootComplete = false;
+		let isScanning = false;
+		for (const s of scans) {
+			if (s.status === "scanning") isScanning = true;
+			if (s.scannedAt && (!lastScannedAt || s.scannedAt > lastScannedAt)) {
+				lastScannedAt = s.scannedAt;
+			}
+			const matchesMount =
+				mount &&
+				(normalizePathKey(s.sectionPath) === normalizePathKey(mount) ||
+					isVolumeRootPath(s.sectionPath, platform));
+			if (matchesMount && s.status === "complete") {
+				hasRootComplete = true;
+			}
+		}
+		let scanStatus: FloorplanVolumeSummary["scanStatus"];
+		if (isScanning) scanStatus = "scanning";
+		else if (hasRootComplete) scanStatus = "complete";
+		else if (indexedFiles > 0 || indexedDirs > 0 || scans.length > 0) scanStatus = "partial";
+		else scanStatus = "unindexed";
+		return { indexedBytes, indexedFiles, indexedDirs, scanStatus, indexedSections, lastScannedAt };
+	};
+
+	for (const vol of hwVolumes) {
+		const key = volIdKey(vol.id, platform);
+		seenKeys.add(key);
+		const totalBytes = Math.max(0, Number(vol.totalBytes) || 0);
+		const freeBytes = Math.max(0, Math.min(totalBytes, Number(vol.freeBytes) || 0));
+		const usedBytes = Math.max(0, totalBytes - freeBytes);
+		const usedPct = totalBytes > 0 ? Number(((usedBytes / totalBytes) * 100).toFixed(1)) : 0;
+		const alert =
+			totalBytes > 0 &&
+			Boolean(
+				thresholds &&
+					(freeBytes / totalBytes < thresholds.diskAlertFreeFraction ||
+						freeBytes < thresholds.diskAlertMinFreeBytes),
+			);
+		const scan = deriveScanInfo(key, vol.mount);
+		summaries.push({
+			id: vol.id,
+			mount: vol.mount,
+			label: vol.label || "",
+			role: resolveVolumeRole(vol.id, hardware, platform),
+			mediaType: vol.mediaType,
+			busType: vol.busType,
+			isRemovable: vol.isRemovable,
+			totalBytes,
+			freeBytes,
+			usedBytes,
+			usedPct,
+			alert,
+			...scan,
+		});
+	}
+
+	// Preserve indexed volumes not currently reported by hardware probe (e.g. detached drive or synthetic test DB).
+	for (const [key, stats] of entryStatsByVol.entries()) {
+		if (seenKeys.has(key)) continue;
+		seenKeys.add(key);
+		const mount =
+			platform === "win32" && /^[A-Za-z]:$/.test(stats.rawId)
+				? `${stats.rawId}\\`
+				: stats.rawId;
+		const scan = deriveScanInfo(key, mount);
+		summaries.push({
+			id: stats.rawId,
+			mount,
+			label: "",
+			role: resolveVolumeRole(stats.rawId, hardware, platform),
+			mediaType: null,
+			busType: null,
+			isRemovable: false,
+			totalBytes: 0,
+			freeBytes: 0,
+			usedBytes: 0,
+			usedPct: 0,
+			alert: false,
+			...scan,
+		});
+	}
+
+	summaries.sort((a, b) => {
+		if (a.role === "primary_os" && b.role !== "primary_os") return -1;
+		if (b.role === "primary_os" && a.role !== "primary_os") return 1;
+		return a.id.localeCompare(b.id);
+	});
+
+	const machineTotals: FloorplanMachineTotals = {
+		totalBytes: summaries.reduce((acc, v) => acc + v.totalBytes, 0),
+		freeBytes: summaries.reduce((acc, v) => acc + v.freeBytes, 0),
+		usedBytes: summaries.reduce((acc, v) => acc + v.usedBytes, 0),
+		indexedBytes: summaries.reduce((acc, v) => acc + v.indexedBytes, 0),
+		volumeCount: summaries.length,
+		indexedVolumeCount: summaries.filter((v) => v.scanStatus !== "unindexed").length,
+	};
+
+	return { volumes: summaries, machineTotals };
+}
+
 /**
  * Queries `storage_index.db` (metadata-only) and produces a compact JSON
  * payload (`<= maxNodes`) focused on top-level non-overlapping disk nodes,
@@ -352,6 +614,8 @@ export async function buildDiskMapPayload(
 	const nowMs = (options.now ?? Date.now)();
 	const platform = options.platform ?? (process.platform as SupportedPlatform);
 	const focus: DiskMapFocus = options.focus ?? "ambiguous";
+	const selectedVolId = options.volId?.trim() || null;
+	const selectedVolKey = selectedVolId ? volIdKey(selectedVolId, platform) : null;
 	const coldDays = options.coldDays ?? 180;
 	const maxNodes = Math.max(5, Math.min(DISK_MAP_MAX_NODES, options.maxNodes ?? DISK_MAP_MAX_NODES));
 
@@ -378,8 +642,20 @@ export async function buildDiskMapPayload(
 	const rawNodes: FloorplanNode[] = [];
 	const seenPaths = new Set<string>();
 	let excludedCount = 0;
+	let volumes: FloorplanVolumeSummary[] = [];
+	let machineTotals: FloorplanMachineTotals = {
+		totalBytes: 0,
+		freeBytes: 0,
+		usedBytes: 0,
+		indexedBytes: 0,
+		volumeCount: 0,
+		indexedVolumeCount: 0,
+	};
 
 	const pushNode = (node: FloorplanNode): void => {
+		if (selectedVolKey && volIdKey(node.volId, platform) !== selectedVolKey) {
+			return;
+		}
 		if (isPathExcluded(node.path, exclusions, platform)) {
 			excludedCount += 1;
 			return;
@@ -392,6 +668,9 @@ export async function buildDiskMapPayload(
 
 	try {
 		const db = handle.db;
+		const volSummary = buildVolumeSummaries(db, hardware, platform);
+		volumes = volSummary.volumes;
+		machineTotals = volSummary.machineTotals;
 		const sumDirSize = (dirPath: string): { sizeBytes: number; mtimeMs: number; hasChildren: boolean } => {
 			try {
 				const cleanWin = dirPath.replace(/[\\/]+$/, "").replace(/\//g, "\\");
@@ -565,7 +844,11 @@ export async function buildDiskMapPayload(
 		}
 
 		if (wantHeavy || rawNodes.length === 0) {
-			const heavy = queryLargestDirectories(db, { limit: maxNodes * 4, minBytes: 1 });
+			const heavy = queryLargestDirectories(db, {
+				limit: maxNodes * 4,
+				minBytes: 1,
+				volId: selectedVolId ?? undefined,
+			});
 			// Deduplicate overlapping ancestor/descendant directories so a parent
 			// and its nested children are never both plotted as sibling treemap
 			// blocks (which would double-count bytes). If one child accounts for
@@ -607,6 +890,25 @@ export async function buildDiskMapPayload(
 					isDirectory: true,
 					hasChildren: stats.hasChildren,
 				});
+			}
+		}
+
+		// Fallback for a volume that has only root-level files (no indexed subdirectories).
+		if (selectedVolId && rawNodes.length === 0) {
+			const matchedVol = volumes.find(
+				(v) => volIdKey(v.id, platform) === selectedVolKey && v.indexedFiles > 0,
+			);
+			if (matchedVol?.mount) {
+				const direct = queryDirectoryChildren(matchedVol.mount, {
+					iduHome: options.iduHome,
+					dbPath: options.dbPath,
+					primaryOsVolId,
+					exclusions,
+					platform,
+					now: options.now,
+					maxNodes,
+				});
+				for (const child of direct.nodes) pushNode(child);
 			}
 		}
 	} finally {
@@ -653,8 +955,11 @@ export async function buildDiskMapPayload(
 		schemaVersion: 1,
 		generatedAt: new Date(nowMs).toISOString(),
 		focus,
+		volId: selectedVolId,
 		coldVaultMount,
 		primaryOsVolId,
+		volumes,
+		machineTotals,
 		totalBytes,
 		totalMatchedNodes,
 		excludedCount,
@@ -753,6 +1058,16 @@ export async function startDiskMapServer(
 	let decided = false;
 	let closed = false;
 	let idleTimer: NodeJS.Timeout | null = null;
+	let activeScanController: AbortController | null = null;
+	const scanState: FloorplanScanStatus = {
+		scanning: false,
+		activeVolId: null,
+		queue: [],
+		completed: [],
+		progress: null,
+		error: null,
+	};
+	let latestVolumes = payload.volumes.filter((v) => v.mount.trim().length > 0);
 	let resolveDone!: (value: {
 		reason: "decided" | "timeout" | "closed";
 		result?: ProcessDiskDecisionsResult;
@@ -765,6 +1080,18 @@ export async function startDiskMapServer(
 	});
 
 	let boundPort = 0;
+
+	const checkSameOrigin = (req: IncomingMessage, expectedHost: string): string | null => {
+		const origin = req.headers.origin;
+		if (origin && origin !== `http://${expectedHost}`) {
+			return "Cross-origin request rejected.";
+		}
+		const secFetchSite = req.headers["sec-fetch-site"];
+		if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+			return "Cross-site fetch rejected.";
+		}
+		return null;
+	};
 
 	const server: Server = createServer(async (req, res) => {
 		const expectedHost = `127.0.0.1:${boundPort}`;
@@ -792,6 +1119,163 @@ export async function startDiskMapServer(
 					"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
 			});
 			res.end(html);
+			return;
+		}
+
+		if (req.method === "GET" && parsedUrl.pathname === "/payload") {
+			const suppliedAction = String(req.headers["x-idu-action-token"] ?? "");
+			if (!suppliedAction || !safeTokenEquals(suppliedAction, actionToken)) {
+				sendJson(res, 403, { error: "Invalid action token." });
+				return;
+			}
+			const rawVol = parsedUrl.searchParams.get("vol")?.trim() ?? "";
+			const volId = rawVol && rawVol.toLowerCase() !== "all" ? rawVol : null;
+			const rawFocus = parsedUrl.searchParams.get("focus")?.trim() as DiskMapFocus | undefined;
+			const focus =
+				rawFocus && DISK_MAP_FOCUSES.includes(rawFocus) ? rawFocus : options.focus ?? payload.focus;
+			resetIdleTimer();
+			try {
+				const freshPayload = await buildDiskMapPayload({
+					...options,
+					volId,
+					focus,
+				});
+				latestVolumes = freshPayload.volumes.filter((v) => v.mount.trim().length > 0);
+				for (const node of freshPayload.nodes) {
+					if (!node.isAggregate) knownNodes.set(node.id, node);
+				}
+				sendJson(res, 200, freshPayload);
+			} catch (err) {
+				sendJson(res, 500, {
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
+			return;
+		}
+
+		if (req.method === "GET" && parsedUrl.pathname === "/scan-status") {
+			const suppliedAction = String(req.headers["x-idu-action-token"] ?? "");
+			if (!suppliedAction || !safeTokenEquals(suppliedAction, actionToken)) {
+				sendJson(res, 403, { error: "Invalid action token." });
+				return;
+			}
+			if (!scanState.scanning) resetIdleTimer();
+			sendJson(res, 200, scanState);
+			return;
+		}
+
+		if (req.method === "POST" && parsedUrl.pathname === "/scan") {
+			const originErr = checkSameOrigin(req, expectedHost);
+			if (originErr) {
+				sendJson(res, 403, { error: originErr });
+				return;
+			}
+			const suppliedAction = String(req.headers["x-idu-action-token"] ?? "");
+			if (!suppliedAction || !safeTokenEquals(suppliedAction, actionToken)) {
+				sendJson(res, 403, { error: "Invalid action token." });
+				return;
+			}
+			if (scanState.scanning) {
+				sendJson(res, 409, { error: "A disk scan is already running.", status: scanState });
+				return;
+			}
+
+			let body: unknown;
+			try {
+				body = await readJsonBody(req);
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				sendJson(res, msg === "BODY_TOO_LARGE" ? 413 : 400, { error: msg });
+				return;
+			}
+
+			const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+			const scanAll = rec.all === true;
+			const reqVolId = typeof rec.volId === "string" ? rec.volId.trim() : "";
+			const platform = options.platform ?? (process.platform as SupportedPlatform);
+
+			let targets: FloorplanVolumeSummary[] = [];
+			if (scanAll) {
+				const pending = latestVolumes.filter((v) => v.scanStatus !== "complete");
+				targets = pending.length > 0 ? pending : [...latestVolumes];
+			} else if (reqVolId) {
+				const matched = latestVolumes.find(
+					(v) => volIdKey(v.id, platform) === volIdKey(reqVolId, platform),
+				);
+				if (!matched) {
+					sendJson(res, 400, { error: `Unknown or unmounted volume '${reqVolId}'.` });
+					return;
+				}
+				targets = [matched];
+			} else {
+				sendJson(res, 400, { error: "Expected { volId } or { all: true }." });
+				return;
+			}
+
+			if (targets.length === 0) {
+				sendJson(res, 400, { error: "No scannable volumes available." });
+				return;
+			}
+
+			const controller = new AbortController();
+			activeScanController = controller;
+			scanState.scanning = true;
+			scanState.activeVolId = targets[0]!.id;
+			scanState.queue = targets.map((t) => t.id);
+			scanState.completed = [];
+			scanState.progress = null;
+			scanState.error = null;
+			if (idleTimer) {
+				clearTimeout(idleTimer);
+				idleTimer = null;
+			}
+
+			const runVolumeScan =
+				options.scanVolumeFn ??
+				((vol: { id: string; mount: string }, signal: AbortSignal, onProgress: (p: ScanProgress) => void) =>
+					scanSection({
+						rootPath: vol.mount,
+						volId: vol.id,
+						dbPath: options.dbPath,
+						iduHome: options.iduHome,
+						lowPriority: true,
+						signal,
+						skipDirs: getDefaultSystemSkipDirs(vol.mount, platform),
+						onProgress,
+					}));
+
+			void (async () => {
+				try {
+					for (const vol of targets) {
+						if (controller.signal.aborted || closed) break;
+						scanState.activeVolId = vol.id;
+						scanState.progress = {
+							dirsScanned: 0,
+							filesScanned: 0,
+							totalBytes: 0,
+							currentPath: vol.mount,
+						};
+						await runVolumeScan({ id: vol.id, mount: vol.mount }, controller.signal, (p) => {
+							scanState.progress = p;
+						});
+						if (!controller.signal.aborted) {
+							scanState.completed.push(vol.id);
+							scanState.queue = scanState.queue.filter((id) => id !== vol.id);
+						}
+					}
+				} catch (err) {
+					if (!controller.signal.aborted) {
+						scanState.error = err instanceof Error ? err.message : String(err);
+					}
+				} finally {
+					scanState.scanning = false;
+					scanState.activeVolId = null;
+					activeScanController = null;
+					if (!closed) resetIdleTimer();
+				}
+			})();
+
+			sendJson(res, 202, { ok: true, status: scanState });
 			return;
 		}
 
@@ -829,14 +1313,9 @@ export async function startDiskMapServer(
 		}
 
 		if (req.method === "POST" && parsedUrl.pathname === "/decide") {
-			const origin = req.headers.origin;
-			if (origin && origin !== `http://${expectedHost}`) {
-				sendJson(res, 403, { error: "Cross-origin request rejected." });
-				return;
-			}
-			const secFetchSite = req.headers["sec-fetch-site"];
-			if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
-				sendJson(res, 403, { error: "Cross-site fetch rejected." });
+			const originErr = checkSameOrigin(req, expectedHost);
+			if (originErr) {
+				sendJson(res, 403, { error: originErr });
 				return;
 			}
 			const suppliedAction = String(req.headers["x-idu-action-token"] ?? "");
@@ -914,6 +1393,10 @@ export async function startDiskMapServer(
 	): Promise<void> => {
 		if (closed) return Promise.resolve();
 		closed = true;
+		if (activeScanController) {
+			activeScanController.abort();
+			activeScanController = null;
+		}
 		if (idleTimer) {
 			clearTimeout(idleTimer);
 			idleTimer = null;
