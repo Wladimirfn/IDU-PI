@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { buildWorkerArgs } from "../src/cmdline.js";
 import { buildWorkerSpawnEnv } from "../src/runner.js";
@@ -13,11 +14,13 @@ import {
 	buildCodexReadOnlyEngramConfigArg,
 	buildPiExcludedEngramTools,
 	buildPiReadOnlyEngramMcpConfig,
+	buildPiReadOnlyToolsAllowlist,
 	detectOpenCodeEngramServer,
 	ENGRAM_READ_ONLY_TOOLS,
 	ENGRAM_READ_ONLY_TOOLS_CSV,
 	ENGRAM_WRITE_TOOLS,
 	ensurePosixReadOnlyEngramShim,
+	ensureReadOnlyEngramShim,
 	extractMemoryCandidates,
 	hasCodexEngramServer,
 	mergeOpenCodeReadOnlyEngramConfig,
@@ -252,10 +255,11 @@ test("Pilar 2: buildWorkerBrief auto-discovers ODD task, enforces privacy & Engr
 });
 
 test("Universal Engram read-only shim rewrites mcp --tools and blocks mutating CLI subcommands", () => {
-	assert.equal(ENGRAM_READ_ONLY_TOOLS.length, 11);
-	assert.equal(ENGRAM_WRITE_TOOLS.length, 16);
+	assert.equal(ENGRAM_READ_ONLY_TOOLS.length, 10);
+	assert.equal(ENGRAM_WRITE_TOOLS.length, 17);
 	const union = new Set<string>([...ENGRAM_READ_ONLY_TOOLS, ...ENGRAM_WRITE_TOOLS]);
 	assert.equal(union.size, 27, "read-only + write partition must be disjoint and cover all 27 Engram v3.7.2 tools");
+	assert.ok(ENGRAM_WRITE_TOOLS.includes("mem_compare"));
 	assert.ok(ENGRAM_WRITE_TOOLS.includes("mem_delete"));
 	assert.ok(ENGRAM_WRITE_TOOLS.includes("mem_merge_projects"));
 	assert.ok(ENGRAM_WRITE_TOOLS.includes("mem_session_start"));
@@ -412,13 +416,30 @@ test("Universal Engram read-only harness enforcement covers Pi, Gentle Shell, Co
 			}),
 		) as {
 			tools: Record<string, boolean>;
-			mcp?: { engram?: { type: string; command: string[] } };
+			mcp?: { servers?: { engram?: { type: string; command: string[] } } };
 		};
 		assert.equal(ocMerged.tools.engram_mem_save, false);
-		assert.deepEqual(ocMerged.mcp?.engram, {
+		assert.deepEqual(ocMerged.mcp?.servers?.engram, {
 			type: "local",
 			command: ["C:\\Tools\\engram.exe", "mcp", `--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}`],
 		});
+
+		// OpenCode CLI args pass --standalone by default so OPENCODE_CONFIG_CONTENT applies
+		const ocProfile: IduProfile = { harness: "opencode", model: "MiniMax-M3", permissions: "read-only" };
+		const ocRoArgs = buildWorkerArgs(ocProfile, "Inspect repo", [], mockConfig).args;
+		assert.ok(ocRoArgs.includes("--standalone"), "OpenCode read-only worker must pass --standalone");
+		const ocWriteArgs = buildWorkerArgs(ocProfile, "Write notes", [], mockConfig, {
+			allowEngramWrite: true,
+		}).args;
+		assert.equal(ocWriteArgs.includes("--standalone"), false);
+
+		// Pi read-only --tools allowlist keeps codegraph_explore + read-only Engram tools while excluding bash/edit/write/mem_save
+		const piRoAllowlist = buildPiReadOnlyToolsAllowlist();
+		assert.ok(piRoAllowlist.includes("codegraph_explore"));
+		assert.ok(piRoAllowlist.includes("mem_search"));
+		assert.ok(piRoAllowlist.includes("engram_mem_search"));
+		assert.ok(!piRoAllowlist.includes("mem_save"));
+		assert.ok(!piRoAllowlist.includes("bash"));
 
 		// 4. Qwen `--exclude-tools`
 		const qwenProfile: IduProfile = { harness: "qwen", model: "qwen3-coder" };
@@ -432,5 +453,148 @@ test("Universal Engram read-only harness enforcement covers Pi, Gentle Shell, Co
 		assert.equal(qwenWriteArgs.includes("--exclude-tools"), false);
 	} finally {
 		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("Native OS engram read-only shim blocks mutating CLI calls and strips write tools from real MCP tools/list", () => {
+	const tempHome = mkdtempSync(join(tmpdir(), "idu-native-shim-"));
+	try {
+		const shimScriptPath = resolve(process.cwd(), "dist", "src", "engram-readonly-shim.js");
+		const shim = ensureReadOnlyEngramShim(tempHome, shimScriptPath);
+		assert.ok(shim && existsSync(shim.shimBin), "native OS engram shim must be created");
+
+		// 1. Mutating CLI command `engram save ...` must be blocked with exit code 2
+		const saveAttempt = spawnSync(shim!.shimBin, ["save", "SHOULD_FAIL", "body"], {
+			env: {
+				...process.env,
+				IDU_WORKER: "true",
+				IDU_WORKER_ENGRAM_WRITE: "false",
+				IDU_ENGRAM_SHIM_DIR: shim!.shimDir,
+			},
+			encoding: "utf8",
+			timeout: 15_000,
+			windowsHide: true,
+		});
+		assert.equal(saveAttempt.status, 2, `Expected exit code 2 for blocked save, got ${saveAttempt.status}`);
+		assert.ok(
+			(saveAttempt.stderr || "").includes("READ-ONLY"),
+			"blocked save must explain READ-ONLY policy on stderr",
+		);
+
+		// 2. If real `engram` binary is installed on host, prove live JSON-RPC tools/list
+		//    through the shim exposes ONLY read-only tools even when invoked with `--tools=agent`
+		const probeEngram = spawnSync(process.platform === "win32" ? "where" : "which", [
+			process.platform === "win32" ? "engram.exe" : "engram",
+		], { encoding: "utf8", windowsHide: true });
+		const realEngram = (probeEngram.stdout || "")
+			.split(/\r?\n/)
+			.map((l) => l.trim())
+			.find((p) => p && !resolve(p).toLowerCase().startsWith(resolve(shim!.shimDir).toLowerCase()));
+		if (probeEngram.status === 0 && realEngram) {
+			const rpcInput =
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					method: "initialize",
+					params: {
+						protocolVersion: "2024-11-05",
+						capabilities: {},
+						clientInfo: { name: "idu-test", version: "1.0.0" },
+					},
+				}) +
+				"\n" +
+				JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) +
+				"\n" +
+				JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) +
+				"\n";
+
+			const mcpRes = spawnSync(shim!.shimBin, ["mcp", "--tools=agent"], {
+				input: rpcInput,
+				env: {
+					...process.env,
+					IDU_WORKER: "true",
+					IDU_WORKER_ENGRAM_WRITE: "false",
+					IDU_REAL_ENGRAM_BIN: realEngram,
+					IDU_ENGRAM_SHIM_DIR: shim!.shimDir,
+				},
+				encoding: "utf8",
+				timeout: 15_000,
+				windowsHide: true,
+			});
+			assert.equal(mcpRes.status, 0, `Expected shim mcp exit 0, stderr=${mcpRes.stderr}`);
+			const listResp = (mcpRes.stdout || "")
+				.split(/\r?\n/)
+				.map((line) => {
+					try {
+						return JSON.parse(line) as { id?: number; result?: { tools?: Array<{ name: string }> } };
+					} catch {
+						return null;
+					}
+				})
+				.find((msg) => msg?.id === 2);
+			const exposed = (listResp?.result?.tools ?? []).map((t) => t.name);
+			assert.ok(exposed.includes("mem_search"), "read-only mem_search must remain exposed");
+			assert.ok(exposed.includes("mem_context"), "read-only mem_context must remain exposed");
+			for (const forbidden of ENGRAM_WRITE_TOOLS) {
+				assert.equal(
+					exposed.includes(forbidden),
+					false,
+					`write tool ${forbidden} must NOT be exposed through read-only shim`,
+				);
+			}
+		}
+	} finally {
+		rmSync(tempHome, { recursive: true, force: true });
+	}
+});
+
+test("OpenCode --standalone debug config applies buildWorkerSpawnEnv OPENCODE_CONFIG_CONTENT when installed", (t) => {
+	const checkOc = spawnSync(process.platform === "win32" ? "where" : "which", ["opencode"], {
+		encoding: "utf8",
+		windowsHide: true,
+	});
+	if (checkOc.status !== 0) {
+		t.skip("opencode CLI not installed on this runner");
+		return;
+	}
+	const tempIdu = mkdtempSync(join(tmpdir(), "idu-oc-int-"));
+	try {
+		const env = buildWorkerSpawnEnv(
+			{
+				harness: "opencode",
+				args: ["run", "--format", "json", "--standalone"],
+				env: { IDU_WORKER: "true", IDU_WORKER_ENGRAM_WRITE: "false" },
+			},
+			process.env,
+			undefined,
+			tempIdu,
+		);
+		const ocBin = process.platform === "win32" ? "opencode.cmd" : "opencode";
+		const res = spawnSync(ocBin, ["--standalone", "debug", "config"], {
+			env,
+			encoding: "utf8",
+			shell: process.platform === "win32",
+			timeout: 20_000,
+			windowsHide: true,
+		});
+		assert.equal(res.status, 0, `opencode --standalone debug config failed: ${res.stderr}`);
+		const layers = JSON.parse(res.stdout) as Array<{
+			info?: {
+				mcp?: { servers?: { engram?: { command?: string[] } } };
+				permissions?: Array<{ action?: string; effect?: string }>;
+			};
+		}>;
+		const overrideLayer = layers[layers.length - 1];
+		const engramCmd = overrideLayer?.info?.mcp?.servers?.engram?.command ?? [];
+		assert.ok(
+			engramCmd.some((arg) => arg === `--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}`),
+			`Expected OpenCode override layer to enforce read-only --tools, got ${JSON.stringify(engramCmd)}`,
+		);
+		const deniedSave = (overrideLayer?.info?.permissions ?? []).some(
+			(p) => p.action === "engram_mem_save" && p.effect === "deny",
+		);
+		assert.equal(deniedSave, true, "Expected OpenCode override layer to deny engram_mem_save");
+	} finally {
+		rmSync(tempIdu, { recursive: true, force: true });
 	}
 });

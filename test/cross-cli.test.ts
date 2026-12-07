@@ -2066,10 +2066,17 @@ test("buildWorkerArgs handles updated compatibility flags across all 10 CLI harn
 	assert.ok(!claudeRo.args.includes("bypassPermissions"));
 
 	// Pi and Gentle Shell pass --mode json and restrict --tools on read-only
+	// while keeping codegraph_explore and read-only Engram tools accessible
 	for (const h of ["pi", "gentle-shell"] as const) {
 		const ro = buildWorkerArgs({ harness: h, provider: "nan", model: "hy4", permissions: "read-only" }, "Audit", [], compatConfig);
 		assert.equal(ro.args[ro.args.indexOf("--mode") + 1], "json");
-		assert.equal(ro.args[ro.args.indexOf("--tools") + 1], "read,grep,find,ls");
+		const toolsAllowlist = ro.args[ro.args.indexOf("--tools") + 1];
+		assert.ok(toolsAllowlist.startsWith("read,grep,find,ls,codegraph_explore,"));
+		assert.ok(toolsAllowlist.includes("mem_search"));
+		assert.ok(!toolsAllowlist.includes("bash"));
+		assert.ok(!toolsAllowlist.includes("edit"));
+		assert.ok(!toolsAllowlist.includes("write"));
+		assert.ok(!toolsAllowlist.includes("mem_save"));
 
 		const resumed = buildWorkerArgs(
 			{ harness: h },

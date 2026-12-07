@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { IDU_HOME } from "./config.js";
@@ -20,7 +21,6 @@ export const ENGRAM_READ_ONLY_TOOLS = [
 	"mem_current_project",
 	"mem_list_projects",
 	"mem_suggest_topic_key",
-	"mem_compare",
 	"mem_doctor",
 ] as const;
 
@@ -30,7 +30,7 @@ export const ENGRAM_READ_ONLY_TOOLS_CSV = ENGRAM_READ_ONLY_TOOLS.join(",");
  * Engram mutation & lifecycle tools blocked for delegated workers by default so
  * only the orchestrator owns persistent memory writes, session lifecycle, and
  * conflict judgment. Together with `ENGRAM_READ_ONLY_TOOLS`, this covers all 27
- * Engram v3.7.2 MCP tools (`11` read-only + `16` write/lifecycle).
+ * Engram v3.7.2 MCP tools (`10` pure read-only + `17` write/mutation/lifecycle).
  */
 export const ENGRAM_WRITE_TOOLS = [
 	"mem_save",
@@ -43,6 +43,7 @@ export const ENGRAM_WRITE_TOOLS = [
 	"mem_session_summary",
 	"mem_save_prompt",
 	"mem_capture_passive",
+	"mem_compare",
 	"mem_judge",
 	"mem_judge_many",
 	"mem_pin",
@@ -64,7 +65,7 @@ export function buildClaudeDisallowedEngramTools(): string {
 
 /**
  * Comma-separated tool list for Pi / Gentle Shell's `--exclude-tools` flag,
- * acting as belt-and-suspenders alongside `--mcp-config`.
+ * acting as belt-and-suspenders alongside `--mcp-config` and the OS-level shim.
  */
 export function buildPiExcludedEngramTools(): string {
 	const names: string[] = [];
@@ -72,6 +73,26 @@ export function buildPiExcludedEngramTools(): string {
 		names.push(tool, `engram_${tool}`, `mcp__engram__${tool}`);
 	}
 	return names.join(",");
+}
+
+/**
+ * Explicit `--tools` allowlist for read-only Pi / Gentle Shell profiles
+ * (`explore-*`, `audit-*`): keeps file/shell mutations (`bash`, `edit`, `write`)
+ * and all Engram write tools unavailable while preserving `codegraph_explore`
+ * and all 11 read-only Engram tools.
+ */
+export function buildPiReadOnlyToolsAllowlist(): string {
+	const tools: string[] = [
+		"read",
+		"grep",
+		"find",
+		"ls",
+		"codegraph_explore",
+	];
+	for (const tool of ENGRAM_READ_ONLY_TOOLS) {
+		tools.push(tool, `engram_${tool}`);
+	}
+	return tools.join(",");
 }
 
 export interface PiReadOnlyMcpOptions {
@@ -234,22 +255,37 @@ export function mergeOpenCodeReadOnlyEngramConfig(
 		base.mcp && typeof base.mcp === "object" && !Array.isArray(base.mcp)
 			? { ...(base.mcp as Record<string, unknown>) }
 			: undefined;
+	const existingMcpServers =
+		existingMcp?.servers &&
+		typeof existingMcp.servers === "object" &&
+		!Array.isArray(existingMcp.servers)
+			? { ...(existingMcp.servers as Record<string, unknown>) }
+			: undefined;
 	const shouldOverrideMcp = Boolean(
-		options.overrideMcp || (existingMcp && Object.prototype.hasOwnProperty.call(existingMcp, "engram")),
+		options.overrideMcp ||
+			(existingMcp && Object.prototype.hasOwnProperty.call(existingMcp, "engram")) ||
+			(existingMcpServers && Object.prototype.hasOwnProperty.call(existingMcpServers, "engram")),
 	);
+	const engramEntry = {
+		type: "local",
+		command: [
+			options.engramCommand?.trim() || "engram",
+			"mcp",
+			`--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}`,
+		],
+	};
 	const nextMcp = shouldOverrideMcp
 		? {
 				...(existingMcp ?? {}),
-				engram: {
-					type: "local",
-					command: [
-						options.engramCommand?.trim() || "engram",
-						"mcp",
-						`--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}`,
-					],
+				servers: {
+					...(existingMcpServers ?? {}),
+					engram: engramEntry,
 				},
 			}
 		: existingMcp;
+	if (nextMcp && Object.prototype.hasOwnProperty.call(nextMcp, "engram")) {
+		delete (nextMcp as Record<string, unknown>).engram;
+	}
 
 	return JSON.stringify({
 		...base,
@@ -262,11 +298,263 @@ function posixSingleQuote(value: string): string {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+const WINDOWS_ENGRAM_SHIM_VERSION = `win-pe-v1:${ENGRAM_READ_ONLY_TOOLS_CSV}`;
+
+function buildWindowsEngramShimCsSource(): string {
+	return `using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+
+internal static class EngramReadOnlyShim {
+	private const string ReadOnlyToolsCsv = "${ENGRAM_READ_ONLY_TOOLS_CSV}";
+	private static readonly HashSet<string> MutatingCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+		"save", "delete", "import", "init", "migrate-copy"
+	};
+	private static readonly HashSet<string> MutatingFlags = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+		"--apply", "--fix", "--resolve"
+	};
+
+	private static string QuoteArg(string arg) {
+		if (arg == null) return "\\"\\"";
+		if (arg.Length == 0) return "\\"\\"";
+		bool needsQuotes = false;
+		for (int i = 0; i < arg.Length; i++) {
+			char c = arg[i];
+			if (c == ' ' || c == '\\t' || c == '\\n' || c == '\\v' || c == '"') {
+				needsQuotes = true;
+				break;
+			}
+		}
+		if (!needsQuotes) return arg;
+		var sb = new StringBuilder();
+		sb.Append('"');
+		int backslashes = 0;
+		for (int i = 0; i < arg.Length; i++) {
+			char c = arg[i];
+			if (c == '\\\\') {
+				backslashes++;
+			} else if (c == '"') {
+				sb.Append('\\\\', backslashes * 2 + 1);
+				sb.Append('"');
+				backslashes = 0;
+			} else {
+				if (backslashes > 0) {
+					sb.Append('\\\\', backslashes);
+					backslashes = 0;
+				}
+				sb.Append(c);
+			}
+		}
+		if (backslashes > 0) sb.Append('\\\\', backslashes * 2);
+		sb.Append('"');
+		return sb.ToString();
+	}
+
+	private static string JoinArgs(List<string> args) {
+		var sb = new StringBuilder();
+		for (int i = 0; i < args.Count; i++) {
+			if (i > 0) sb.Append(' ');
+			sb.Append(QuoteArg(args[i]));
+		}
+		return sb.ToString();
+	}
+
+	private static string StripDirFromPath(string pathVal, string dirToStrip) {
+		if (string.IsNullOrEmpty(pathVal) || string.IsNullOrEmpty(dirToStrip)) return pathVal ?? "";
+		string normTarget = Path.GetFullPath(dirToStrip).TrimEnd('\\\\', '/');
+		var kept = new List<string>();
+		foreach (string rawSeg in pathVal.Split(';')) {
+			string seg = rawSeg.Trim();
+			if (seg.Length == 0) continue;
+			try {
+				string normSeg = Path.GetFullPath(seg).TrimEnd('\\\\', '/');
+				if (string.Equals(normSeg, normTarget, StringComparison.OrdinalIgnoreCase)) continue;
+			} catch {
+				if (string.Equals(seg.TrimEnd('\\\\', '/'), normTarget, StringComparison.OrdinalIgnoreCase)) continue;
+			}
+			kept.Add(rawSeg);
+		}
+		return string.Join(";", kept.ToArray());
+	}
+
+	private static string FindRealEngram(string cleanedPath) {
+		string envReal = Environment.GetEnvironmentVariable("IDU_REAL_ENGRAM_BIN");
+		if (!string.IsNullOrEmpty(envReal) && File.Exists(envReal)) return envReal;
+		if (!string.IsNullOrEmpty(cleanedPath)) {
+			foreach (string rawSeg in cleanedPath.Split(';')) {
+				string seg = rawSeg.Trim().Trim('"');
+				if (seg.Length == 0) continue;
+				string candidate = Path.Combine(seg, "engram.exe");
+				if (File.Exists(candidate)) return candidate;
+			}
+		}
+		return !string.IsNullOrEmpty(envReal) ? envReal : "engram.exe";
+	}
+
+	public static int Main(string[] args) {
+		bool enforce = string.Equals(Environment.GetEnvironmentVariable("IDU_WORKER"), "true", StringComparison.Ordinal)
+			&& string.Equals(Environment.GetEnvironmentVariable("IDU_WORKER_ENGRAM_WRITE"), "false", StringComparison.Ordinal);
+
+		var finalArgs = new List<string>(args);
+		if (enforce) {
+			int firstIdx = -1;
+			for (int i = 0; i < args.Length; i++) {
+				if (!args[i].StartsWith("-", StringComparison.Ordinal)) {
+					firstIdx = i;
+					break;
+				}
+			}
+			if (firstIdx >= 0) {
+				string cmd = args[firstIdx].Trim();
+				if (string.Equals(cmd, "mcp", StringComparison.OrdinalIgnoreCase)) {
+					finalArgs = new List<string>();
+					for (int i = 0; i < args.Length; i++) {
+						string tok = args[i];
+						if (string.Equals(tok, "--tools", StringComparison.OrdinalIgnoreCase)) {
+							i++;
+							continue;
+						}
+						if (tok.StartsWith("--tools=", StringComparison.OrdinalIgnoreCase)) {
+							continue;
+						}
+						finalArgs.Add(tok);
+					}
+					finalArgs.Add("--tools=" + ReadOnlyToolsCsv);
+				} else {
+					bool blocked = MutatingCommands.Contains(cmd);
+					if (!blocked && string.Equals(cmd, "projects", StringComparison.OrdinalIgnoreCase)
+						&& firstIdx + 1 < args.Length
+						&& string.Equals(args[firstIdx + 1].Trim(), "merge", StringComparison.OrdinalIgnoreCase)) {
+						blocked = true;
+					}
+					if (!blocked && (string.Equals(cmd, "conflicts", StringComparison.OrdinalIgnoreCase)
+						|| string.Equals(cmd, "doctor", StringComparison.OrdinalIgnoreCase))) {
+						for (int i = 0; i < args.Length; i++) {
+							if (MutatingFlags.Contains(args[i])) {
+								blocked = true;
+								break;
+							}
+						}
+					}
+					if (blocked) {
+						Console.Error.WriteLine("[idu-pi] Engram is READ-ONLY for idu-pi workers (IDU_WORKER_ENGRAM_WRITE=false). Blocked mutating command \\"engram " + cmd + "\\". Return memory_candidates for the orchestrator to review.");
+						return 2;
+					}
+				}
+			}
+		}
+
+		string shimDir = Environment.GetEnvironmentVariable("IDU_ENGRAM_SHIM_DIR");
+		if (string.IsNullOrEmpty(shimDir)) {
+			try { shimDir = Path.GetDirectoryName(typeof(EngramReadOnlyShim).Assembly.Location); } catch {}
+		}
+		string cleanedPath = StripDirFromPath(Environment.GetEnvironmentVariable("PATH"), shimDir);
+		string realBin = FindRealEngram(cleanedPath);
+
+		var psi = new ProcessStartInfo {
+			FileName = realBin,
+			Arguments = JoinArgs(finalArgs),
+			UseShellExecute = false
+		};
+		psi.EnvironmentVariables["PATH"] = cleanedPath;
+		string engramBin = psi.EnvironmentVariables["ENGRAM_BIN"];
+		if (!string.IsNullOrEmpty(engramBin) && !string.IsNullOrEmpty(shimDir)) {
+			try {
+				if (Path.GetFullPath(engramBin).StartsWith(Path.GetFullPath(shimDir), StringComparison.OrdinalIgnoreCase)) {
+					psi.EnvironmentVariables["ENGRAM_BIN"] = realBin;
+				}
+			} catch {}
+		}
+
+		try {
+			using (var proc = Process.Start(psi)) {
+				if (proc == null) return 127;
+				proc.WaitForExit();
+				return proc.ExitCode;
+			}
+		} catch (Exception ex) {
+			Console.Error.WriteLine("[idu-pi] Failed to launch real engram binary \\"" + realBin + "\\": " + ex.Message);
+			return 127;
+		}
+	}
+}
+`;
+}
+
+/**
+ * Compiles and caches a native Windows PE `engram.exe` shim inside
+ * `<iduHome>/runtime/readonly-engram-bin/` using the built-in .NET Framework
+ * `csc.exe` compiler. Unlike `.cmd` wrappers, a native `.exe` works with
+ * `spawn(..., { shell: false })`, Rust `Command::new("engram")`, Go, Node,
+ * `cmdc`, `agy`, `mcode`, `codex`, `pi`, and shell subcommands alike.
+ */
+export function ensureWindowsReadOnlyEngramShim(
+	iduHome: string,
+	options: { cscPath?: string } = {},
+): string | null {
+	if (process.platform !== "win32") return null;
+	const shimDir = join(iduHome, "runtime", "readonly-engram-bin");
+	const exePath = join(shimDir, "engram.exe");
+	const versionPath = join(shimDir, "engram.exe.version");
+	if (existsSync(exePath) && existsSync(versionPath)) {
+		try {
+			if (readFileSync(versionPath, "utf8").trim() === WINDOWS_ENGRAM_SHIM_VERSION) {
+				return shimDir;
+			}
+		} catch {
+			// recompile below
+		}
+	}
+
+	const cscCandidates = [
+		options.cscPath,
+		join(process.env.WINDIR || "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe"),
+		join(process.env.WINDIR || "C:\\Windows", "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe"),
+	].filter((p): p is string => Boolean(p && existsSync(p)));
+	if (cscCandidates.length === 0) return null;
+
+	mkdirSync(shimDir, { recursive: true });
+	const stamp = `${process.pid}-${Date.now()}`;
+	const csPath = join(shimDir, `engram-shim-${stamp}.cs`);
+	const tmpExePath = join(shimDir, `engram-${stamp}.exe`);
+	try {
+		writeFileSync(csPath, buildWindowsEngramShimCsSource(), "utf8");
+		execFileSync(
+			cscCandidates[0],
+			["/nologo", "/optimize+", "/target:exe", `/out:${tmpExePath}`, csPath],
+			{ stdio: "ignore", windowsHide: true, timeout: 15_000 },
+		);
+		if (!existsSync(tmpExePath)) return null;
+		try {
+			renameSync(tmpExePath, exePath);
+		} catch {
+			// Another worker may have already installed or locked `engram.exe`.
+			if (!existsSync(exePath)) return null;
+		}
+		try {
+			writeFileSync(versionPath, `${WINDOWS_ENGRAM_SHIM_VERSION}\n`, "utf8");
+		} catch {
+			// best effort
+		}
+		return shimDir;
+	} catch {
+		return existsSync(exePath) ? shimDir : null;
+	} finally {
+		for (const tmp of [csPath, tmpExePath]) {
+			try {
+				if (existsSync(tmp)) unlinkSync(tmp);
+			} catch {
+				// best effort
+			}
+		}
+	}
+}
+
 /**
  * Creates a POSIX executable `engram` shim inside `<iduHome>/runtime/readonly-engram-bin/`
- * that delegates to `engram-readonly-shim.js`. Returns the directory to prepend
- * to `PATH`, or `null` on Windows where native harness flags enforce read-only
- * without risking `spawn EINVAL` on `.cmd` shims.
+ * that delegates to `engram-readonly-shim.js`.
  */
 export function ensurePosixReadOnlyEngramShim(
 	iduHome: string,
@@ -291,6 +579,24 @@ export function ensurePosixReadOnlyEngramShim(
 		}
 	}
 	return shimDir;
+}
+
+/**
+ * Ensures the platform-appropriate native read-only `engram` shim exists:
+ * - Windows (`win32`): native PE `engram.exe` compiled via built-in `csc.exe`
+ * - POSIX (Linux/macOS): executable `#!/bin/sh` `engram` invoking `engram-readonly-shim.js`
+ */
+export function ensureReadOnlyEngramShim(
+	iduHome: string,
+	shimScriptPath: string,
+): { shimDir: string; shimBin: string } | null {
+	if (process.platform === "win32") {
+		const shimDir = ensureWindowsReadOnlyEngramShim(iduHome);
+		return shimDir ? { shimDir, shimBin: join(shimDir, "engram.exe") } : null;
+	}
+	if (!existsSync(shimScriptPath)) return null;
+	const shimDir = ensurePosixReadOnlyEngramShim(iduHome, shimScriptPath);
+	return shimDir ? { shimDir, shimBin: join(shimDir, "engram") } : null;
 }
 
 function normalizeCandidate(raw: unknown): MemoryCandidate | null {
