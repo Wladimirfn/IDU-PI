@@ -16,6 +16,7 @@ export const ENGRAM_READ_ONLY_TOOLS = [
 	"mem_get_observation",
 	"mem_search_prompts",
 	"mem_stats",
+	"mem_timeline",
 	"mem_current_project",
 	"mem_list_projects",
 	"mem_suggest_topic_key",
@@ -26,16 +27,20 @@ export const ENGRAM_READ_ONLY_TOOLS = [
 export const ENGRAM_READ_ONLY_TOOLS_CSV = ENGRAM_READ_ONLY_TOOLS.join(",");
 
 /**
- * Engram mutation tools blocked for delegated workers by default so only the
- * orchestrator owns persistent memory writes and conflict judgment.
- * Read tools (`mem_search`, `mem_context`, `mem_get_observation`, etc.) remain
- * available to workers.
+ * Engram mutation & lifecycle tools blocked for delegated workers by default so
+ * only the orchestrator owns persistent memory writes, session lifecycle, and
+ * conflict judgment. Together with `ENGRAM_READ_ONLY_TOOLS`, this covers all 27
+ * Engram v3.7.2 MCP tools (`11` read-only + `16` write/lifecycle).
  */
 export const ENGRAM_WRITE_TOOLS = [
 	"mem_save",
 	"mem_update",
-	"mem_session_summary",
+	"mem_delete",
+	"mem_merge_projects",
+	"mem_session_start",
 	"mem_session_end",
+	"mem_session_finalize",
+	"mem_session_summary",
 	"mem_save_prompt",
 	"mem_capture_passive",
 	"mem_judge",
@@ -293,8 +298,9 @@ function normalizeCandidate(raw: unknown): MemoryCandidate | null {
 	const rec = raw as Record<string, unknown>;
 	const title = typeof rec.title === "string" ? redactSecretsInText(rec.title.trim()) : "";
 	const content = typeof rec.content === "string" ? redactSecretsInText(rec.content.trim()) : "";
-	if (!title || !content) return null;
+	if (!title || !content || title === "..." || content === "...") return null;
 	const type = typeof rec.type === "string" && rec.type.trim() ? rec.type.trim() : "discovery";
+	if (type.includes("|")) return null;
 	const topicKey =
 		typeof rec.topic_key === "string" && rec.topic_key.trim()
 			? rec.topic_key.trim()
