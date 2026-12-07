@@ -336,7 +336,7 @@ export function redactSecretValue(raw: string): string {
 	if (urlMatch) {
 		return `${urlMatch[1]}${urlMatch[2]}:[REDACTED]@${urlMatch[4]}`;
 	}
-	if (raw.length <= 10) return "[REDACTED]";
+	if (raw.length < 20) return "[REDACTED]";
 	return `${raw.slice(0, 4)}****${raw.slice(-4)}`;
 }
 

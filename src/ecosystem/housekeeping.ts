@@ -698,6 +698,39 @@ function pruneLogsAndRuntime(
 			}
 		}
 	}
+
+	// Sweep any orphaned runtime *.spec.json files from past runs that are not
+	// active and older than 60s (spec files are transient daemon startup handoffs
+	// and may hold unredacted CLI arguments from older versions).
+	const ORPHAN_SPEC_MIN_AGE_MS = 60_000;
+	for (const name of readdirSafe(runtimeDir)) {
+		const parsed = runtimeRunId(name);
+		if (!parsed || parsed.kind !== "spec.json") continue;
+		if (protectedRunIds.has(parsed.runId) || prunedRunIds.has(parsed.runId)) continue;
+		const specFile = join(runtimeDir, name);
+		let mtimeMs = 0;
+		let size = 0;
+		try {
+			const st = statSync(specFile);
+			mtimeMs = st.mtimeMs;
+			size = st.size;
+		} catch {
+			continue;
+		}
+		if (nowMs - mtimeMs < ORPHAN_SPEC_MIN_AGE_MS) continue;
+		if (dryRun) {
+			report.runtimeFilesPruned += 1;
+			report.reclaimedBytes += size;
+			continue;
+		}
+		try {
+			unlinkSync(specFile);
+			report.runtimeFilesPruned += 1;
+			report.reclaimedBytes += size;
+		} catch (err) {
+			report.errors.push(`runtime ${name}: ${errorMessage(err)}`);
+		}
+	}
 }
 
 export type JsonlRecord = Record<string, unknown>;

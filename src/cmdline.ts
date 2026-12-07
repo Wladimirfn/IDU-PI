@@ -7,6 +7,7 @@ import { NAN_BASE_URL } from "./nan-auth.js";
 import type { IduConfig, IduProfile } from "./types.js";
 import { isUuid } from "./session-ids.js";
 import { canonicalHarnessName } from "./session-policy.js";
+import { buildClaudeDisallowedEngramTools } from "./worker-memory.js";
 
 export interface ResolvedCommand {
 	command: string;
@@ -138,6 +139,8 @@ export interface BuildWorkerArgsOptions {
 	isResumed?: boolean;
 	fork?: boolean;
 	homeDir?: string;
+	/** When false/omitted, block Engram write tools at the harness level where supported. */
+	allowEngramWrite?: boolean;
 }
 
 function hasWorkspacePermissions(profile: IduProfile): boolean {
@@ -201,6 +204,9 @@ export function buildWorkerArgs(
 				args.push("--permission-mode", "bypassPermissions");
 			} else {
 				args.push("--permission-mode", "plan");
+			}
+			if (!sessionOptions.allowEngramWrite) {
+				args.push("--disallowedTools", buildClaudeDisallowedEngramTools());
 			}
 
 			// Claude Code Session Handling:

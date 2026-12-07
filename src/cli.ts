@@ -46,6 +46,7 @@ import {
 	type VideoLanesDocument,
 } from "./video-engine.js";
 import { installPiMcpConfig, installProfilesConfig, resolvePiAgentDir } from "./setup.js";
+import type { BriefRole } from "./brief.js";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -385,6 +386,7 @@ async function main(): Promise<void> {
 			// --force allows resuming a session under a different harness.
 			// Off by default: a cross-harness resume drops the native session.
 			const force = args.includes("--force");
+			const allowEngramWrite = args.includes("--engram-write");
 
 			let workingDirIndex = args.indexOf("--working-dir");
 			if (workingDirIndex === -1) workingDirIndex = args.indexOf("--cwd");
@@ -404,6 +406,7 @@ async function main(): Promise<void> {
 				args.indexOf("--fork"),
 				args.indexOf("--verbose"),
 				args.indexOf("--force"),
+				args.indexOf("--engram-write"),
 			]);
 
 			const taskArgs = args.slice(1).filter((_, i) => !flagsToFilter.has(i + 1));
@@ -423,6 +426,7 @@ async function main(): Promise<void> {
 				workingDir,
 				timeoutMs,
 				verbose,
+				allowEngramWrite,
 			});
 			console.log(JSON.stringify(result, null, 2));
 			break;
@@ -813,6 +817,118 @@ async function main(): Promise<void> {
 			break;
 		}
 
+		case "brief": {
+			const { BRIEF_ROLES, buildWorkerBrief } = await import("./brief.js");
+			const flagVal = (name: string): string | undefined => {
+				const idx = args.indexOf(name);
+				return idx !== -1 && args[idx + 1] ? args[idx + 1] : undefined;
+			};
+			const rawRole = (flagVal("--role") ?? "work").trim().toLowerCase();
+			if (!BRIEF_ROLES.includes(rawRole as BriefRole)) {
+				console.error(`Unknown --role "${rawRole}". Expected: ${BRIEF_ROLES.join(" | ")}.`);
+				process.exit(1);
+			}
+			const task = flagVal("--task");
+			if (!task || !task.trim()) {
+				console.error(
+					'Usage: idu-pi brief --task "<goal>" [--role work|explore|audit|arch|eco] [--odd <path>|--auto-odd] [--files <a,b>] [--tests "<cmd>"] [--forbid "<rule>"]... [--engram-write] [--json]',
+				);
+				process.exit(1);
+			}
+			const cwd = flagVal("--cwd") ?? process.cwd();
+			const filesRaw = flagVal("--files");
+			const files = filesRaw ? filesRaw.split(",").map((s) => s.trim()).filter(Boolean) : [];
+			const forbid: string[] = [];
+			for (let i = 1; i < args.length; i++) {
+				if (args[i] === "--forbid" && args[i + 1]) {
+					forbid.push(args[i + 1]);
+					i++;
+				}
+			}
+			const built = buildWorkerBrief({
+				task,
+				role: rawRole as BriefRole,
+				cwd,
+				oddPath: flagVal("--odd"),
+				autoOdd: args.includes("--auto-odd"),
+				files,
+				tests: flagVal("--tests"),
+				forbid,
+				allowEngramWrite: args.includes("--engram-write"),
+			});
+			if (args.includes("--json")) {
+				console.log(JSON.stringify(built, null, 2));
+			} else {
+				console.log(built.prompt);
+			}
+			break;
+		}
+
+		case "core": {
+			const {
+				inspectFleetCoreBlock,
+				installFleetCoreBlock,
+				removeFleetCoreBlock,
+				renderFleetCoreBlock,
+				resolveCoreTargetPath,
+			} = await import("./core-protocol.js");
+			const sub = args[1] ?? "status";
+			const targetIdx = args.indexOf("--target");
+			const targetArg = targetIdx !== -1 && args[targetIdx + 1] ? args[targetIdx + 1] : "claude";
+			const asJson = args.includes("--json");
+			const dryRun = args.includes("--dry-run");
+			const backup = !args.includes("--no-backup");
+
+			if (sub === "print") {
+				const block = renderFleetCoreBlock();
+				if (asJson) {
+					console.log(JSON.stringify({ bytes: Buffer.byteLength(block, "utf8"), block }, null, 2));
+				} else {
+					console.log(block);
+				}
+				break;
+			}
+
+			const targetPath = resolveCoreTargetPath(targetArg);
+			if (sub === "status") {
+				const info = inspectFleetCoreBlock(targetPath);
+				if (asJson) {
+					console.log(JSON.stringify(info, null, 2));
+				} else {
+					console.log(
+						`${info.targetPath} · installed=${info.installed} · upToDate=${info.upToDate} · block=${info.blockBytes}B · file=${info.fileBytes}B`,
+					);
+				}
+				break;
+			}
+			if (sub === "install") {
+				const res = installFleetCoreBlock(targetPath, { dryRun, backup });
+				if (asJson) {
+					console.log(JSON.stringify(res, null, 2));
+				} else {
+					console.log(
+						`${res.dryRun ? "[dry-run] " : ""}${res.action} <!-- idu-pi:fleet --> (${res.blockBytes}B) in ${res.targetPath}${res.backupPath ? ` (backup: ${res.backupPath})` : ""}`,
+					);
+				}
+				break;
+			}
+			if (sub === "remove") {
+				const res = removeFleetCoreBlock(targetPath, { dryRun, backup });
+				if (asJson) {
+					console.log(JSON.stringify(res, null, 2));
+				} else {
+					console.log(
+						`${res.dryRun ? "[dry-run] " : ""}${res.removed ? "removed" : "not present"} <!-- idu-pi:fleet --> in ${res.targetPath}${res.backupPath ? ` (backup: ${res.backupPath})` : ""}`,
+					);
+				}
+				break;
+			}
+			console.error(
+				"Usage: idu-pi core <print|status|install|remove> [--target claude|opencode|<path>] [--dry-run] [--no-backup] [--json]",
+			);
+			process.exit(1);
+		}
+
 		case "setup": {
 			const sub = args[1];
 			if (sub === "profiles-init") {
@@ -1133,6 +1249,8 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi preflight <request> [--cwd <dir>]   Run preflight safety check");
 	out("  idu-pi preflight <r> --expected-files <a,b>  Declare expected blast radius");
 	out("  idu-pi arbitrate --option <id:desc> ...    Autonomous task decision via Kev/Jev");
+	out("  idu-pi core <print|status|install|remove> [--target claude|opencode|<path>] [--dry-run] Lightweight <=1 KB fleet core block");
+	out('  idu-pi brief --task "<goal>" [--role work|explore|audit|arch|eco] [--odd <file>|--auto-odd] [--files <a,b>] [--tests "<cmd>"]');
 	out("  idu-pi setup mcp-init [--force] [--dry-run]  Write idu-pi into Pi's ~/.pi/agent/mcp.json");
 	out("  idu-pi setup profiles-init [--force] [--dry-run] Seed ~/.idu/profiles.json with default 26-agent fleet");
 	out("  idu-pi delegate <task> --profile <p>       Directly delegate to a worker");

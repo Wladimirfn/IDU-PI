@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import {
 	readFileSync,
+	readdirSync,
 	writeFileSync,
 	openSync,
 	closeSync,
@@ -9,6 +10,7 @@ import {
 	unlinkSync,
 	existsSync,
 } from "node:fs";
+import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import type { RunnerSpec, RunRecord, SessionTreeEntry } from "./types.js";
@@ -35,6 +37,7 @@ import {
 } from "./ecosystem/registry.js";
 import { recordProfileFootprint } from "./ecosystem/admission.js";
 import { resolveEcosystemEnvOverrides } from "./ecosystem/env-overrides.js";
+import { mergeOpenCodeReadOnlyEngramConfig } from "./worker-memory.js";
 
 const ECOSYSTEM_HEARTBEAT_INTERVAL_MS = 60_000;
 
@@ -81,7 +84,36 @@ export function buildWorkerSpawnEnv(
 		if (!merged.GENTLE_PI_AGENTS_CHILD) merged.GENTLE_PI_AGENTS_CHILD = "1";
 		if (!merged.GENTLE_PI_AUTONOMOUS_MODE) merged.GENTLE_PI_AUTONOMOUS_MODE = "1";
 	}
+	if (harness === "opencode" && merged.IDU_WORKER_ENGRAM_WRITE === "false") {
+		merged.OPENCODE_CONFIG_CONTENT = mergeOpenCodeReadOnlyEngramConfig(
+			merged.OPENCODE_CONFIG_CONTENT,
+		);
+	}
 	return merged;
+}
+
+/**
+ * Best-effort sweep of abandoned transient `*.spec.json` files older than 5 min
+ * in the runtime directory so legacy specs never accumulate on disk.
+ */
+function sweepStaleRuntimeSpecs(runtimeDir: string, nowMs = Date.now()): void {
+	const STALE_SPEC_MS = 5 * 60 * 1000;
+	try {
+		for (const name of readdirSync(runtimeDir)) {
+			if (!name.endsWith(".spec.json")) continue;
+			const fullPath = join(runtimeDir, name);
+			try {
+				const st = statSync(fullPath);
+				if (nowMs - st.mtimeMs >= STALE_SPEC_MS) {
+					unlinkSync(fullPath);
+				}
+			} catch {
+				// best effort
+			}
+		}
+	} catch {
+		// best effort
+	}
 }
 
 function parseArgs(): string {
@@ -118,6 +150,7 @@ async function runDaemon(): Promise<void> {
 	} catch {
 		/* best effort; cleanupFiles also retries on exit */
 	}
+	sweepStaleRuntimeSpecs(dirname(specPath));
 
 	const runnerPid = process.pid;
 
