@@ -327,6 +327,7 @@ export async function handleDelegate(args: HandlerArgs): Promise<unknown> {
 	const parentSessionId = args.parent_session_id ? String(args.parent_session_id) : undefined;
 	const fork = Boolean(args.fork);
 	const force = Boolean(args.force);
+	const allowEngramWrite = Boolean(args.allow_engram_write);
 
 	const result = await manager.delegate(
 		{
@@ -345,6 +346,7 @@ export async function handleDelegate(args: HandlerArgs): Promise<unknown> {
 			sessionId,
 			parentSessionId,
 			fork,
+			allowEngramWrite,
 		},
 		asyncExec,
 	);
@@ -373,6 +375,7 @@ export async function handleDelegateParallel(args: HandlerArgs): Promise<unknown
 				sessionId: t.session_id ? String(t.session_id) : undefined,
 				parentSessionId: t.parent_session_id ? String(t.parent_session_id) : undefined,
 				fork: Boolean(t.fork),
+				allowEngramWrite: Boolean(t.allow_engram_write ?? args.allow_engram_write),
 			},
 			true,
 		),

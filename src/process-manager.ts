@@ -29,6 +29,10 @@ import { extractCleanSummary } from "./summary.js";
 import { buildWorkerArgs, checkCliAvailable, unwrapCmdExecutable } from "./cmdline.js";
 import { extractUsage } from "./usage.js";
 import { redactSecretsInText } from "./security-scan.js";
+import {
+	extractMemoryCandidates,
+	WORKER_ENGRAM_READONLY_DIRECTIVE,
+} from "./worker-memory.js";
 import { readQuotaSnapshots } from "./quota.js";
 import { evaluateDelegationAdmission } from "./ecosystem/admission.js";
 import type {
@@ -374,10 +378,15 @@ export class CrossCliProcessManager {
 		}
 
 		// 7. Build command line with session flags
+		const allowEngramWrite = request.allowEngramWrite === true;
+		const effectiveTask =
+			!allowEngramWrite && !request.task.includes("[IDU Memory Policy]")
+				? `${request.task}\n\n${WORKER_ENGRAM_READONLY_DIRECTIVE}`
+				: request.task;
 		const runId = generateRunId(request.profile);
 		const { command: rawCommand, args: rawArgs } = buildWorkerArgs(
 			profile,
-			request.task,
+			effectiveTask,
 			request.contextFiles,
 			config,
 			{
@@ -387,6 +396,7 @@ export class CrossCliProcessManager {
 				parentNativeSessionId,
 				isResumed,
 				fork: Boolean(request.fork),
+				allowEngramWrite,
 			},
 		);
 		const { command, args } = unwrapCmdExecutable(rawCommand, rawArgs);
@@ -438,6 +448,8 @@ export class CrossCliProcessManager {
 			IDU_WORKER: "true",
 			IDU_PARENT: request.parentOrchestrator || "idu-router",
 			IDU_ALLOW_DELEGATION: "false",
+			IDU_WORKER_ENGRAM_WRITE: allowEngramWrite ? "true" : "false",
+			...(!allowEngramWrite ? { ENGRAM_READ_ONLY: "1" } : {}),
 			IDU_RUN_ID: runId,
 			IDU_PROFILE: profileName,
 			IDU_FLEET: effectiveFleet.fleetName,
@@ -868,6 +880,8 @@ export class CrossCliProcessManager {
 		};
 		if (record.resourceFootprint) res.resourceFootprint = record.resourceFootprint;
 		if (record.admission) res.admission = record.admission;
+		const memoryCandidates = extractMemoryCandidates(cleanSummary || safeStdout);
+		if (memoryCandidates.length > 0) res.memoryCandidates = memoryCandidates;
 		if (usage.captured) res.usage = usage;
 		if (verbose) {
 			res.stdout = safeStdout.trim();

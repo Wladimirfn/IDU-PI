@@ -120,6 +120,15 @@ export interface DelegateRequest {
 	sessionId?: string;
 	parentSessionId?: string;
 	fork?: boolean;
+	/** Opt-in escape hatch allowing a delegated worker to write to Engram (default: false / read-only). */
+	allowEngramWrite?: boolean;
+}
+
+export interface MemoryCandidate {
+	title: string;
+	type: string;
+	content: string;
+	topic_key?: string;
 }
 
 /**
@@ -192,6 +201,8 @@ export interface DelegateResult {
 	waitTimedOut?: boolean;
 	/** Liveness health classification observed when returning status/wait snapshot. */
 	health?: RunRecord["health"];
+	/** Structured Engram memory proposals returned by a read-only-memory worker for orchestrator review. */
+	memoryCandidates?: MemoryCandidate[];
 	usage?: UsageReport;
 	/** Sampled child RSS footprint when the runner observed it. */
 	resourceFootprint?: ResourceFootprint;
