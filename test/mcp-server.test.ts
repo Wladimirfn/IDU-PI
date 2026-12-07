@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { handleMcpMethod, TOOLS } from "../src/mcp-server.js";
+import { handleMcpMethod, LEGACY_TOOL_ALIASES, TOOLS } from "../src/mcp-server.js";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -88,26 +88,37 @@ test("MCP tools/list is complete for the orchestrator", async () => {
 	assert.ok(listed.tools.some((t) => t.name === "idu_delegate"));
 });
 
-test("MCP server exposes exactly 18 tools", () => {
-	assert.equal(TOOLS.length, 18);
+test("MCP server exposes exactly 7 permission-bounded canonical tools and routes all legacy aliases silently", async () => {
+	assert.equal(TOOLS.length, 7);
 	const names = TOOLS.map((t) => t.name);
-	assert.ok(names.includes("idu_status"));
-	assert.ok(names.includes("idu_preflight"));
-	assert.ok(names.includes("idu_postflight"));
-	assert.ok(names.includes("idu_decision_record"));
-	assert.ok(names.includes("idu_decision_list"));
-	assert.ok(names.includes("idu_delegate"));
-	assert.ok(names.includes("idu_delegate_parallel"));
-	assert.ok(names.includes("idu_worker_status"));
-	assert.ok(names.includes("idu_worker_result"));
-	assert.ok(names.includes("idu_worker_wait"));
-	assert.ok(names.includes("idu_capabilities"));
-	assert.ok(names.includes("idu_session_list"));
-	assert.ok(names.includes("idu_arbitrate"));
-	assert.ok(names.includes("idu_machine_status"));
-	assert.ok(names.includes("idu_machine_claim"));
-	assert.ok(names.includes("idu_machine_reap"));
-	assert.ok(names.includes("idu_machine_disk_map"));
+	assert.deepEqual(names, [
+		"idu_project",
+		"idu_worker",
+		"idu_delegate",
+		"idu_decide",
+		"idu_machine_inspect",
+		"idu_machine_lease",
+		"idu_machine_reap",
+	]);
+
+	// Legacy aliases are hidden from tools/list (0 tokens) and point to valid canonical tools.
+	assert.equal(Object.keys(LEGACY_TOOL_ALIASES).length, 16);
+	for (const [legacy, spec] of Object.entries(LEGACY_TOOL_ALIASES)) {
+		assert.ok(!names.includes(legacy), `legacy alias ${legacy} must not appear in canonical TOOLS`);
+		assert.ok(names.includes(spec.tool), `legacy alias ${legacy} -> ${spec.tool} must exist in TOOLS`);
+	}
+
+	// Verify canonical schema size stays compact (< 9000 chars ~ < 2400 tokens).
+	const schemaChars = JSON.stringify(TOOLS).length;
+	assert.ok(schemaChars < 9000, `Expected compact 7-tool schema < 9000 chars, got ${schemaChars}`);
+
+	// Verify canonical idu_project(status) works directly.
+	const projRes = (await handleMcpMethod("tools/call", {
+		name: "idu_project",
+		arguments: { action: "status" },
+	})) as { content: Array<{ text: string }> };
+	const parsed = JSON.parse(projRes.content[0].text);
+	assert.equal(parsed.ok, true);
 });
 
 test("MCP initialize returns valid 2024-11-05 protocol", async () => {
@@ -255,7 +266,7 @@ test("buildWorkerArgs enforces fail-closed permissions", async () => {
 	assert.ok(res4.args.includes("bypassPermissions"), "Strict workspace must allow bypass");
 });
 
-test("Protocol Guard: SKILL.md documents exactly the 18 canonical tools with zero ghosts", async () => {
+test("Protocol Guard: SKILL.md documents exactly the 7 canonical tools with zero ghosts", async () => {
 	const { readFileSync } = await import("node:fs");
 	const { resolve } = await import("node:path");
 
@@ -277,7 +288,7 @@ test("Protocol Guard: SKILL.md documents exactly the 18 canonical tools with zer
 	const mentionedTools = Array.from(tableText.matchAll(/`idu_[a-z0-9_]+`/g)).map((m) => m[0].replace(/`/g, ""));
 	const uniqueMentioned = Array.from(new Set(mentionedTools));
 
-	assert.equal(uniqueMentioned.length, 18, `Expected exactly 18 unique tools in SKILL table, found: ${uniqueMentioned.length}`);
+	assert.equal(uniqueMentioned.length, 7, `Expected exactly 7 unique tools in SKILL table, found: ${uniqueMentioned.length}`);
 
 	// Verify byte identity across copies
 	const agentsSkillPath = resolve(".agents/skills/idu-pi-parent-protocol/SKILL.md");
@@ -337,17 +348,17 @@ test("parsePorcelainLine accurately extracts paths preserving fixed XY prefix", 
 	assert.equal(parsePorcelainLine("   "), null);
 });
 
-test("MCP idu_delegate and idu_worker_wait descriptions mandate silent 540s wait and forbid --follow", () => {
+test("MCP idu_delegate and idu_worker descriptions mandate silent 540s wait and forbid --follow", () => {
 	const delegateTool = TOOLS.find((t) => t.name === "idu_delegate");
 	assert.ok(delegateTool, "idu_delegate must exist");
 	const asyncProp = (delegateTool.inputSchema as any).properties.async;
 	assert.ok(asyncProp.description.includes("--timeout 540000"), "idu_delegate async description must mention --timeout 540000");
 	assert.ok(asyncProp.description.includes("do NOT use --follow"), "idu_delegate async description must forbid --follow");
 
-	const waitTool = TOOLS.find((t) => t.name === "idu_worker_wait");
-	assert.ok(waitTool, "idu_worker_wait must exist");
-	assert.ok(waitTool.description.includes("--timeout 540000"), "idu_worker_wait description must mention --timeout 540000");
-	assert.ok(!waitTool.description.includes("--follow"), "idu_worker_wait description must not suggest --follow");
+	const workerTool = TOOLS.find((t) => t.name === "idu_worker");
+	assert.ok(workerTool, "idu_worker must exist");
+	assert.ok(workerTool.description.includes("--timeout 540000"), "idu_worker description must mention --timeout 540000");
+	assert.ok(!workerTool.description.includes("--follow"), "idu_worker description must not suggest --follow");
 });
 
 test("Docs Guard: README profile table matches DEFAULT_PROFILES exactly (zero drift)", async () => {

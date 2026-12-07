@@ -22,20 +22,7 @@ interface JsonRpcResponse {
 }
 
 /**
- * A worker must not see idu-pi at all.
- *
- * The orchestrator hands a worker its own harness and nothing else: Pi keeps
- * gentle-ai, CommandCode keeps its own subagents, every CLI keeps codegraph,
- * engram and the rest. What a worker must never get is a way back into the
- * orchestrator, because that is the loop the ONE ORCHESTRATOR RULE exists to
- * prevent.
- *
- * Hiding the tools is stronger than letting the worker see them and fail at
- * call time. A tool the model cannot see is not a tool it reaches for, and it
- * costs no runtime error when it does try a name it was never offered.
- *
- * The guard in `delegate()` stays: it is the second line, and it still owns the
- * direct CLI path, which never touches this server.
+ * A worker must not see idu-pi at all (ONE ORCHESTRATOR RULE).
  */
 function isWorkerProcess(): boolean {
 	return process.env.IDU_WORKER === "true";
@@ -46,217 +33,85 @@ const WORKER_HIDDEN_TOOL_ERROR =
 	"Workers run on their own harness (native subagents, skills, codegraph, engram) and " +
 	"cannot re-enter the orchestrator. Ask the orchestrator if you need something delegated.";
 
+/**
+ * 7 canonical permission-bounded MCP tools with flat JSON Schemas and
+ * telegraphic descriptions (no oneOf/anyOf). Permission boundaries stay strict:
+ * read-only inspection (`idu_project`, `idu_worker`, `idu_machine_inspect`),
+ * benign leases (`idu_machine_lease`), governance (`idu_decide`), worker
+ * execution (`idu_delegate`), and destructive reclamation (`idu_machine_reap`).
+ */
 export const TOOLS = [
 	{
-		name: "idu_status",
+		name: "idu_project",
 		description:
-			"Returns current workspace status, active Git branch, dirty working tree files, and system health.",
+			"Read-only project inspection & safety checks: workspace status, preflight/postflight blast-radius, CLI capabilities/quotas, and tracked sessions.",
 		inputSchema: {
 			type: "object",
 			properties: {
-				project_path: {
+				action: {
 					type: "string",
-					description: "Optional project path to check (defaults to current working directory).",
+					enum: ["status", "preflight", "postflight", "capabilities", "sessions"],
+					description: "status | preflight | postflight | capabilities | sessions.",
 				},
-				projectPath: {
-					type: "string",
-					description: "Alias for project_path.",
-				},
-			},
-		},
-	},
-	{
-		name: "idu_project_status",
-		description: "Alias for idu_status: reports workspace path, git status, and IDU configuration path.",
-		inputSchema: {
-			type: "object",
-			properties: {
-				project_path: {
-					type: "string",
-					description: "Optional project path to check (defaults to current working directory).",
-				},
-				projectPath: {
-					type: "string",
-					description: "Alias for project_path.",
-				},
-			},
-		},
-	},
-	{
-		name: "idu_preflight",
-		description:
-			"Pre-flight safety analysis before modifying code. Assesses risk, checks uncommitted changes, locked files, and potential blast radius.",
-		inputSchema: {
-			type: "object",
-			properties: {
-				request: {
-					type: "string",
-					description: "Description of the intended change or task.",
-				},
+				project_path: { type: "string", description: "Target repo path (default: cwd)." },
+				projectPath: { type: "string", description: "Alias for project_path." },
+				working_dir: { type: "string", description: "Target workspace dir for preflight/postflight." },
+				cwd: { type: "string", description: "Alias for working_dir." },
+				request: { type: "string", description: "Task description (required for preflight)." },
 				expected_files: {
 					type: "array",
 					items: { type: "string" },
-					description: "List of files expected to be created or modified.",
+					description: "Expected changed files (required for postflight; optional for preflight).",
 				},
 				change_mode: {
 					type: "string",
 					enum: ["additive", "refactor", "modification", "destructive"],
-					description: "The intended mode of change.",
+					description: "Change mode for preflight.",
 				},
-				working_dir: {
-					type: "string",
-					description: "Target workspace directory. If omitted, uses current process directory.",
-				},
-				cwd: {
-					type: "string",
-					description: "Alias for working_dir.",
-				},
+				task_id: { type: "string", description: "Task ID (required for postflight)." },
+				fleet: { type: "string", description: "Named fleet profile (capabilities)." },
+				include_quota: { type: "boolean", description: "Include CLI quota snapshot (cached 10m)." },
+				only_quota: { type: "boolean", description: "Return quota array only (implies include_quota)." },
+				fresh_quota: { type: "boolean", description: "Bypass 10m quota cache." },
 			},
-			required: ["request"],
+			required: ["action"],
 		},
 	},
 	{
-		name: "idu_postflight",
+		name: "idu_worker",
 		description:
-			"Post-flight verification after modifying code. Compares observed git diff against expected files, detects unexpected changes outside the blast radius, and verifies tree hygiene.",
+			"Read-only worker lifecycle (status | wait | result). Non-destructive wait; terminal fallback: `idu-pi wait <runId> --timeout 540000`.",
 		inputSchema: {
 			type: "object",
 			properties: {
-				task_id: {
+				action: {
 					type: "string",
-					description: "Identifier or name of the completed task.",
+					enum: ["status", "wait", "result"],
+					description: "status | wait | result.",
 				},
-				expected_files: {
-					type: "array",
-					items: { type: "string" },
-					description: "Files that were expected to change.",
-				},
-				working_dir: {
-					type: "string",
-					description: "Target workspace directory. If omitted, uses current process directory.",
-				},
-				cwd: {
-					type: "string",
-					description: "Alias for working_dir.",
-				},
+				run_id: { type: "string", description: "Worker run ID returned by idu_delegate (required)." },
+				timeout_ms: { type: "number", description: "Max wait ms for action='wait' (default: 900000)." },
+				verbose: { type: "boolean", description: "Include raw stdout/stderr (default: false)." },
 			},
-			required: ["task_id", "expected_files"],
-		},
-	},
-	{
-		name: "idu_decision_record",
-		description:
-			"Records an architectural, design, or operator decision into the durable IDU decision ledger.",
-		inputSchema: {
-			type: "object",
-			properties: {
-				project_id: { type: "string", description: "Project identifier." },
-				decision: { type: "string", description: "Summary of the decision." },
-				decided_by: { type: "string", description: "Deciding agent or operator name." },
-				target_kind: { type: "string", description: "Target component (e.g. 'mcp', 'router', 'db')." },
-				target_id: { type: "string", description: "Identifier of the target subject." },
-				rationale: { type: "string", description: "Technical justification for the decision." },
-				profile_ref: { type: "string", description: "Optional profile reference." },
-			},
-			required: ["project_id", "decision", "decided_by", "target_kind", "target_id"],
-		},
-	},
-	{
-		name: "idu_decision_list",
-		description: "Retrieves recent decisions from the durable IDU decision ledger.",
-		inputSchema: {
-			type: "object",
-			properties: {
-				project_id: { type: "string", description: "Project identifier filter." },
-				limit: { type: "number", description: "Maximum number of decisions to return (default: 20)." },
-			},
+			required: ["action"],
 		},
 	},
 	{
 		name: "idu_delegate",
-		description:
-			"Cross-CLI Task Delegation: Spawns an external terminal worker (Claude, OpenCode, Codex, Pi) for advisory, audit, or secondary consultation. Enforces the ONE ORCHESTRATOR RULE (IDU_WORKER=true) and blocks external delegation of active SDD work units or primary implementation.",
+		description: "Spawn one or parallel external CLI workers with IDU_WORKER=true.",
 		inputSchema: {
 			type: "object",
 			properties: {
-				task: {
+				action: {
 					type: "string",
-					description: "Instructions and prompt for the delegated worker.",
+					enum: ["run", "parallel"],
+					description: "run (single worker) | parallel (always async batch).",
 				},
-				profile: {
-					type: "string",
-					description:
-						"Target agent slot/profile from the resolved fleet (e.g. 'work-1', 'audit-1', 'explore-1', or legacy names).",
-				},
-				fleet: {
-					type: "string",
-					description:
-						"Optional named fleet profile (e.g. 'perfil-1', 'perfil-20', or 'default') to resolve this agent slot from instead of the active global/project fleet.",
-				},
-				working_dir: {
-					type: "string",
-					description: "Working directory for the target CLI process.",
-				},
-				cwd: {
-					type: "string",
-					description: "Alias for working_dir.",
-				},
-				async: {
-					type: "boolean",
-					description:
-						"If true, starts worker in detached background daemon and returns run_id immediately. Recommended for tasks taking > 15s. IMPORTANT: After calling with async=true, stay blocked in terminal by executing `idu-pi wait <run_id> --timeout 540000` without token bloat (do NOT use --follow). DO NOT end turn prematurely.",
-				},
-				timeout_ms: {
-					type: "number",
-					description: "Maximum execution timeout in milliseconds (default: 300,000ms = 5m).",
-				},
-				context_files: {
-					type: "array",
-					items: { type: "string" },
-					description: "Files to supply as context for the worker.",
-				},
-				verbose: {
-					type: "boolean",
-					description:
-						"If true, includes full raw stdout/stderr logs in the response. Default is false (returns compact summary and logPath only to save tokens and prevent context bloat).",
-				},
-				session_id: {
-					type: "string",
-					description:
-						"Optional session ID (UUID) to resume an existing conversation and leverage prompt caching. If omitted, a fresh session is allocated.",
-				},
-				parent_session_id: {
-					type: "string",
-					description:
-						"Optional parent session ID to track hierarchy in the session tree.",
-				},
-				fork: {
-					type: "boolean",
-					description:
-						"If true, branches/forks from the specified session_id, inheriting prompt cache and conversation context without altering the parent session.",
-				},
-				force: {
-					type: "boolean",
-					description:
-						"If true, allows resuming a session with a profile whose harness differs from the one that created it. Off by default: the guard rejects cross-harness resumes because the new CLI cannot read a transcript it never wrote, which drops native session continuity. Use only when you accept a fresh conversation under the new harness.",
-				},
-			},
-			required: ["task", "profile"],
-		},
-	},
-	{
-		name: "idu_delegate_parallel",
-		description: "Concurrently spawns multiple terminal CLI workers across different profiles.",
-		inputSchema: {
-			type: "object",
-			properties: {
-				fleet: {
-					type: "string",
-					description: "Optional default named fleet profile applied to tasks that do not specify their own fleet.",
-				},
+				task: { type: "string", description: "Worker prompt (required for action='run')." },
+				profile: { type: "string", description: "Fleet slot, e.g. 'explore-1' (required for action='run')." },
 				tasks: {
 					type: "array",
-					description: "Array of task delegation requests.",
+					description: "Batch items (required for action='parallel').",
 					items: {
 						type: "object",
 						properties: {
@@ -272,249 +127,116 @@ export const TOOLS = [
 						required: ["task", "profile"],
 					},
 				},
-			},
-			required: ["tasks"],
-		},
-	},
-	{
-		name: "idu_worker_status",
-		description: "Checks real-time execution status, running duration, and recent logs of a delegated run_id.",
-		inputSchema: {
-			type: "object",
-			properties: {
-				run_id: {
-					type: "string",
-					description: "Unique run ID returned by idu_delegate.",
-				},
-			},
-			required: ["run_id"],
-		},
-	},
-	{
-		name: "idu_worker_result",
-		description: "Retrieves the complete result, output summary, and log transcript for a completed run_id.",
-		inputSchema: {
-			type: "object",
-			properties: {
-				run_id: {
-					type: "string",
-					description: "Unique run ID.",
-				},
-				verbose: {
+				fleet: { type: "string", description: "Named fleet override." },
+				working_dir: { type: "string", description: "Worker cwd." },
+				cwd: { type: "string", description: "Alias for working_dir." },
+				async: {
 					type: "boolean",
-					description:
-						"If true, includes full raw stdout/stderr in the response. Default is false (returns clean summary and logPath only).",
+					description: "Run detached and return runId; wait via idu_worker(wait) or `idu-pi wait <runId> --timeout 540000` (do NOT use --follow).",
 				},
+				timeout_ms: { type: "number", description: "Timeout ms (default: 300000)." },
+				context_files: { type: "array", items: { type: "string" }, description: "Context file paths." },
+				verbose: { type: "boolean", description: "Include raw logs (default: false)." },
+				session_id: { type: "string", description: "Session ID to resume." },
+				parent_session_id: { type: "string", description: "Parent session ID." },
+				fork: { type: "boolean", description: "Fork from session_id." },
+				force: { type: "boolean", description: "Allow cross-harness session resume." },
 			},
-			required: ["run_id"],
+			required: ["action"],
 		},
 	},
 	{
-		name: "idu_worker_wait",
+		name: "idu_decide",
+		description: "Decision ledger (record/list) and Kev/Jev/deterministic option arbitration.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				action: {
+					type: "string",
+					enum: ["record", "list", "arbitrate"],
+					description: "record | list | arbitrate.",
+				},
+				project_id: { type: "string", description: "Project ID (required for record; filter for list)." },
+				decision: { type: "string", description: "Decision summary (required for record)." },
+				decided_by: { type: "string", description: "Decider name (required for record)." },
+				target_kind: { type: "string", description: "Target component (required for record)." },
+				target_id: { type: "string", description: "Target subject ID (required for record)." },
+				rationale: { type: "string", description: "Technical rationale (record)." },
+				profile_ref: { type: "string", description: "Optional profile ref (record)." },
+				limit: { type: "number", description: "Max entries (list, default: 20)." },
+				options: { type: "array", description: "Options to arbitrate: 'id:desc' or {id,description}." },
+				state_summary: { type: "string", description: "Context summary (arbitrate)." },
+				stateSummary: { type: "string", description: "Alias for state_summary." },
+				threshold: { type: "number", description: "Confidence threshold 0..1 (default: 0.85)." },
+				offline: { type: "boolean", description: "Force deterministic offline arbitration." },
+				working_dir: { type: "string", description: "Workspace dir for local .env (arbitrate)." },
+				cwd: { type: "string", description: "Alias for working_dir." },
+			},
+			required: ["action"],
+		},
+	},
+	{
+		name: "idu_machine_inspect",
 		description:
-			"Blocks until a background delegated worker (run_id) finishes (completed, failed, or timeout) and returns the full final result. NOTE: If the wait expires before the worker finishes, the worker process is NOT terminated; it remains active in the background. The caller can safely re-invoke idu_worker_wait to continue waiting, inspect real-time progress via idu_worker_status, or execute `idu-pi wait <run_id> --timeout 540000` in terminal.",
+			"Read-only machine ecosystem inspection: status snapshot, expiring reap plan, Floorplan RAM disk map, SQLite disk queries, and startup audit.",
 		inputSchema: {
 			type: "object",
 			properties: {
-				run_id: {
+				action: {
 					type: "string",
-					description: "Unique run ID returned by idu_delegate.",
+					enum: ["status", "reap_plan", "disk_map", "disk_query", "startup_audit"],
+					description: "status | reap_plan | disk_map | disk_query | startup_audit.",
 				},
-				timeout_ms: {
-					type: "number",
-					description: "Maximum milliseconds to wait before returning current state (default: 900000ms / 15 min).",
-				},
-				verbose: {
-					type: "boolean",
-					description: "If true, includes full raw stdout/stderr in the response.",
-				},
-			},
-			required: ["run_id"],
-		},
-	},
-	{
-		name: "idu_capabilities",
-		description:
-			"Lists available worker profiles in ~/.idu/profiles.json, detects installed terminal CLIs (Claude, OpenCode, Pi, Codex), and reports the active ONE ORCHESTRATOR rule status. With include_quota, also reads each CLI's own account quota (remaining % and reset time per window) so you can avoid dispatching to a model that is nearly exhausted. Off by default: two of the quota sources cost a model call to answer. When you only want the quota, pass only_quota: it returns the quota array alone, without the profile list that is most of the payload.",
-		inputSchema: {
-			type: "object",
-			properties: {
-				only_quota: {
-					type: "boolean",
-					description:
-					"Return ONLY the quota array, dropping the profile list and CLI detection. Measured here, the profile list alone is about 5100 of the 6800 bytes of the full response, so this flag removes roughly three quarters of the payload you did not ask for. Implies include_quota.",
-				},
-				include_quota: {
-					type: "boolean",
-					description:
-					"When true, read each installed CLI's own account quota. Every figure is REMAINING, never used, and a CLI that cannot answer reports unknown with a reason instead of zero. Read from a 10 minute cache by default. stale=true means the reading came FROM that cache and is not expired: capturedAt is when it was taken, and any snapshot older than the TTL is re-read rather than served. fresh_quota re-reads now, which is free for codex and commandcode but costs one model call each for claude and antigravity.",
-				},
-				fresh_quota: {
-					type: "boolean",
-					description:
-						"Ignore the quota cache and query the accounts now. Costs about eleven seconds and, for claude and antigravity, a model call each. Only needed when a cached reading is too old to reason with.",
-				},
-				fleet: {
-					type: "string",
-					description:
-						"Optional named fleet profile (e.g. 'perfil-1', 'perfil-20', or 'default') to inspect instead of the active global/project fleet.",
-				},
-				project_path: {
-					type: "string",
-					description:
-						"Optional project directory used to resolve project-bound or local .idu fleet profiles.",
-				},
-				projectPath: {
-					type: "string",
-					description: "Alias for project_path.",
-				},
-			},
-		},
-	},
-	{
-		name: "idu_session_list",
-		description:
-			"Lists all tracked sessions and their hierarchy (parent/child relationships, turns, profile, and timestamps). Compatible with IDUPI Screen.SESSIONS.",
-		inputSchema: {
-			type: "object",
-			properties: {},
-		},
-	},
-	{
-		name: "idu_arbitrate",
-		description:
-			"Autonomous decision arbitration via TypeSafe Jev (System One Model) or local Kev. Evaluates candidate options probabilistically against a state summary with calibrated confidence and fallback.",
-		inputSchema: {
-			type: "object",
-			properties: {
-				options: {
-					type: "array",
-					description:
-						"List of candidate options to arbitrate between. Each option can be an object with 'id' and 'description' or a string 'id:description'.",
-				},
-				state_summary: {
-					type: "string",
-					description: "Summary of the current state, context, or decision problem.",
-				},
-				stateSummary: {
-					type: "string",
-					description: "Alias for state_summary.",
-				},
-				threshold: {
-					type: "number",
-					description:
-						"Confidence threshold (0.0 to 1.0) above which Jev's choice is accepted without human review (defaults to 0.85).",
-				},
-				offline: {
-					type: "boolean",
-					description:
-						"When true, skips local Kev and cloud Jev and returns the deterministic Risk-First policy with zero network I/O.",
-				},
-				working_dir: {
-					type: "string",
-					description: "Target workspace directory for resolving local .env config.",
-				},
-				cwd: {
-					type: "string",
-					description: "Alias for working_dir.",
-				},
-			},
-			required: ["options"],
-		},
-	},
-	{
-		name: "idu_machine_status",
-		description:
-			"Universal machine-ecosystem overview: hardware and live RAM/GPU metrics, active sessions and claims, the 8-tier process classification, residual processes, and listening ports. Reads the shared probe cache by default so it stays cheap; pass fresh to force an OS probe.",
-		inputSchema: {
-			type: "object",
-			properties: {
 				include: {
 					type: "array",
 					items: {
 						type: "string",
-						enum: [
-							"summary",
-							"hardware",
-							"live",
-							"processes",
-							"residuals",
-							"sessions",
-							"ports",
-							"flags",
-							"warnings",
-						],
+						enum: ["summary", "hardware", "live", "processes", "residuals", "sessions", "ports", "flags", "warnings"],
 					},
-					description:
-						"Sections to return. Defaults to every section except the full process table, which is large and must be requested explicitly.",
+					description: "Sections for action='status' (processes is opt-in).",
 				},
-				project_path: {
+				project_path: { type: "string", description: "Project path echoed in status." },
+				fresh: { type: "boolean", description: "Force fresh OS probe (status)." },
+				scope: {
 					type: "string",
-					description: "Optional project path to echo in the report.",
+					enum: ["residual", "unclaimed", "third-party", "anomaly"],
+					description: "Planning scope for action='reap_plan' (default: residual).",
 				},
-				fresh: {
-					type: "boolean",
-					description:
-						"When true, forces a fresh OS probe instead of the short-lived live snapshot cache.",
+				focus: {
+					type: "string",
+					enum: ["ambiguous", "all", "duplicates", "cold", "caches"],
+					description: "Focus filter for disk_map / disk_query (default: ambiguous).",
 				},
+				node_ids: { type: "array", items: { type: "string" }, description: "Isolate specific Floorplan node IDs." },
+				cold_days: { type: "number", description: "Coldness mtime threshold in days (default: 180)." },
+				open_browser: { type: "boolean", description: "Open browser for disk_map (default: true)." },
+				export_only: { type: "boolean", description: "Return disk_map JSON without binding a port." },
+				idle_timeout_ms: { type: "number", description: "Floorplan server idle close ms (default: 180000)." },
 			},
+			required: ["action"],
 		},
 	},
 	{
-		name: "idu_machine_claim",
-		description:
-			"Machine-ecosystem check-in and resource leases. Registers or heartbeats a session, claims a process/port/artifact so other agents see the ownership, or releases claims. Claiming before spawning, downloading, or binding a port is what keeps reclamation safe.",
+		name: "idu_machine_lease",
+		description: "Benign machine-ecosystem bookkeeping: session check-in, heartbeat, and process/port/artifact claims.",
 		inputSchema: {
 			type: "object",
 			properties: {
 				action: {
 					type: "string",
 					enum: ["register", "heartbeat", "claim", "release"],
-					description:
-						"register: check a session in. heartbeat: refresh its liveness. claim: own a process/port/artifact lease. release: free one claim_id or every open claim of the session.",
+					description: "register | heartbeat | claim | release.",
 				},
-				session_id: {
-					type: "string",
-					description: "Session identifier that owns the claim. Required for every action.",
-				},
-				kind: {
-					type: "string",
-					enum: ["process", "port", "artifact"],
-					description: "Resource kind to claim. Required by action 'claim'.",
-				},
-				claim_id: {
-					type: "string",
-					description: "Claim to release. When omitted, action 'release' frees every open claim of the session.",
-				},
-				pid: {
-					type: "number",
-					description: "Process id to claim. Its full (bootId, pid, startTime, exePath) identity is captured when possible.",
-				},
-				port: {
-					type: "number",
-					description: "Listening port to claim.",
-				},
-				path: {
-					type: "string",
-					description: "Artifact path or directory to claim.",
-				},
-				purpose: {
-					type: "string",
-					description: "Why the resource is claimed. Required by action 'claim'.",
-				},
-				regenerable: {
-					type: "boolean",
-					description: "True when the artifact can be rebuilt from source, so reclaiming it is cheap.",
-				},
-				ttl_ms: {
-					type: "number",
-					description: "Claim TTL in milliseconds (default: 24 hours).",
-				},
-				stop_hint: {
-					type: "string",
-					description:
-						"Optional whitelisted stop command (for example 'gradlew --stop') that a reap may run before escalating.",
-				},
+				session_id: { type: "string", description: "Owning session ID." },
+				kind: { type: "string", enum: ["process", "port", "artifact"], description: "Resource kind (claim)." },
+				claim_id: { type: "string", description: "Single claim to release (omit to release all)." },
+				pid: { type: "number", description: "Process ID to claim." },
+				port: { type: "number", description: "Listening port to claim." },
+				path: { type: "string", description: "Artifact path to claim." },
+				purpose: { type: "string", description: "Claim reason (required for claim)." },
+				regenerable: { type: "boolean", description: "Artifact is cheap to rebuild." },
+				ttl_ms: { type: "number", description: "Lease TTL ms (default: 86400000)." },
+				stop_hint: { type: "string", description: "Whitelisted graceful stop command (e.g. 'gradlew --stop')." },
 			},
 			required: ["action"],
 		},
@@ -522,72 +244,116 @@ export const TOOLS = [
 	{
 		name: "idu_machine_reap",
 		description:
-			"Safe reclamation of machine resources. mode 'plan' returns an expiring plan token listing only plausible residual targets; mode 'apply' revalidates every target's identity and classification against the live machine, then walks a graceful kill ladder (whitelisted stop hint, graceful termination, force tree kill). Non-residual scopes require an explicit include list.",
+			"Destructive two-phase reclamation: execute a validated process reap plan or reversible disk quarantine plan using its expiring plan_token.",
 		inputSchema: {
 			type: "object",
 			properties: {
-				mode: {
+				action: {
 					type: "string",
-					enum: ["plan", "apply"],
-					description: "plan: build and persist an expiring plan. apply: execute a plan token.",
+					enum: ["apply", "disk_apply"],
+					description: "apply (process reap plan) | disk_apply (reversible disk plan).",
 				},
-				plan_token: {
-					type: "string",
-					description: "Token returned by mode 'plan'. Required by mode 'apply'.",
-				},
+				plan_token: { type: "string", description: "Expiring token from reap_plan or disk_map (required)." },
 				include: {
 					type: "array",
 					items: { type: "string" },
-					description:
-						"Target IDs to act on. Required for non-residual scopes; narrows a residual plan when provided.",
-				},
-				scope: {
-					type: "string",
-					enum: ["residual", "unclaimed", "third-party", "anomaly"],
-					description:
-						"Planning scope. 'residual' (default) covers processes whose owner is gone; every other scope is opt-in per target.",
+					description: "Target IDs (required for non-residual process scopes; narrows residual plans).",
 				},
 			},
-			required: ["mode"],
-		},
-	},
-	{
-		name: "idu_machine_disk_map",
-		description:
-			"Serves the RAM-only Floorplan HTML disk map (127.0.0.1, zero temp files, 3m auto-close) for ambiguous disk nodes, or exports the compact JSON payload.",
-		inputSchema: {
-			type: "object",
-			properties: {
-				focus: {
-					type: "string",
-					enum: ["ambiguous", "all", "duplicates", "cold", "caches"],
-					description: "Node focus filter (default 'ambiguous').",
-				},
-				node_ids: {
-					type: "array",
-					items: { type: "string" },
-					description: "Optional node IDs to isolate.",
-				},
-				cold_days: {
-					type: "number",
-					description: "Coldness mtime threshold in days (default 180).",
-				},
-				open_browser: {
-					type: "boolean",
-					description: "Open default browser automatically (default true).",
-				},
-				export_only: {
-					type: "boolean",
-					description: "Return compact JSON payload without binding a port.",
-				},
-				idle_timeout_ms: {
-					type: "number",
-					description: "Auto-shutdown idle timeout in ms (default 180000).",
-				},
-			},
+			required: ["action"],
 		},
 	},
 ];
+
+export interface LegacyToolAlias {
+	tool: string;
+	defaultArgs?: Record<string, unknown>;
+}
+
+/**
+ * Silent backwards-compatibility map: hidden from `tools/list` (0 prompt tokens)
+ * but transparently resolved in `tools/call` so existing scripts, prompts, and
+ * un-updated sessions keep working cleanly during transition.
+ */
+export const LEGACY_TOOL_ALIASES: Record<string, LegacyToolAlias> = {
+	idu_status: { tool: "idu_project", defaultArgs: { action: "status" } },
+	idu_project_status: { tool: "idu_project", defaultArgs: { action: "status" } },
+	idu_preflight: { tool: "idu_project", defaultArgs: { action: "preflight" } },
+	idu_postflight: { tool: "idu_project", defaultArgs: { action: "postflight" } },
+	idu_capabilities: { tool: "idu_project", defaultArgs: { action: "capabilities" } },
+	idu_session_list: { tool: "idu_project", defaultArgs: { action: "sessions" } },
+	idu_worker_status: { tool: "idu_worker", defaultArgs: { action: "status" } },
+	idu_worker_wait: { tool: "idu_worker", defaultArgs: { action: "wait" } },
+	idu_worker_result: { tool: "idu_worker", defaultArgs: { action: "result" } },
+	idu_delegate_parallel: { tool: "idu_delegate", defaultArgs: { action: "parallel" } },
+	idu_decision_record: { tool: "idu_decide", defaultArgs: { action: "record" } },
+	idu_decision_list: { tool: "idu_decide", defaultArgs: { action: "list" } },
+	idu_arbitrate: { tool: "idu_decide", defaultArgs: { action: "arbitrate" } },
+	idu_machine_status: { tool: "idu_machine_inspect", defaultArgs: { action: "status" } },
+	idu_machine_disk_map: { tool: "idu_machine_inspect", defaultArgs: { action: "disk_map" } },
+	idu_machine_claim: { tool: "idu_machine_lease" },
+};
+
+export interface ResolvedToolInvocation {
+	toolName: string;
+	args: Record<string, unknown>;
+	legacyAliasUsed?: string;
+	error?: string;
+}
+
+/**
+ * Translates legacy tool names and legacy parameter shapes (`idu_delegate`
+ * without `action`, `idu_machine_reap` with `mode: "plan" | "apply"`) into the
+ * canonical 7-tool surface before closed-schema validation runs.
+ */
+export function resolveToolInvocation(
+	rawName: string,
+	rawArgs: Record<string, unknown>,
+): ResolvedToolInvocation {
+	const alias = LEGACY_TOOL_ALIASES[rawName];
+	if (alias) {
+		return {
+			toolName: alias.tool,
+			args: { ...(alias.defaultArgs ?? {}), ...rawArgs },
+			legacyAliasUsed: rawName,
+		};
+	}
+
+	// Canonical `idu_delegate` called with legacy shape (omits `action`).
+	if (rawName === "idu_delegate" && rawArgs.action === undefined) {
+		return {
+			toolName: "idu_delegate",
+			args: { action: "run", ...rawArgs },
+			legacyAliasUsed: "idu_delegate(legacy)",
+		};
+	}
+
+	// Canonical `idu_machine_reap` called with legacy `{ mode: "plan" | "apply" }` shape.
+	if (rawName === "idu_machine_reap" && rawArgs.action === undefined && rawArgs.mode !== undefined) {
+		const { mode, ...rest } = rawArgs;
+		if (mode === "plan") {
+			return {
+				toolName: "idu_machine_inspect",
+				args: { action: "reap_plan", ...rest },
+				legacyAliasUsed: "idu_machine_reap(mode=plan)",
+			};
+		}
+		if (mode === "apply") {
+			return {
+				toolName: "idu_machine_reap",
+				args: { action: "apply", ...rest },
+				legacyAliasUsed: "idu_machine_reap(mode=apply)",
+			};
+		}
+		return {
+			toolName: "idu_machine_reap",
+			args: rest,
+			error: `Invalid legacy mode '${String(mode)}' for idu_machine_reap. Use idu_machine_inspect(action='reap_plan') or idu_machine_reap(action='apply').`,
+		};
+	}
+
+	return { toolName: rawName, args: rawArgs };
+}
 
 export function validateToolInput(
 	schema: Record<string, any> | undefined,
@@ -689,13 +455,12 @@ export async function handleMcpMethod(method: string, params: Record<string, unk
 
 		case "tools/list":
 			// A worker gets an empty catalogue. Not a filtered subset, and not an
-			// error: the server answers normally, it simply offers nothing. Other
-			// MCP servers this harness configured are untouched.
+			// error: the server answers normally, it simply offers nothing.
 			return { tools: isWorkerProcess() ? [] : TOOLS };
 
 		case "tools/call": {
-			const name = String(params?.name || "");
-			const args = (params?.arguments || {}) as Record<string, unknown>;
+			const rawName = String(params?.name || "");
+			const rawArgs = (params?.arguments || {}) as Record<string, unknown>;
 
 			// tools/list is advisory. A client that cached the orchestrator's
 			// catalogue can still name a tool by hand, so the call itself is
@@ -707,37 +472,52 @@ export async function handleMcpMethod(method: string, params: Record<string, unk
 				};
 			}
 
-			const tool = TOOLS.find((t) => t.name === name);
-			if (!tool) {
+			const resolved = resolveToolInvocation(rawName, rawArgs);
+			if (resolved.error) {
 				return {
 					isError: true,
-					content: [{ type: "text", text: `Unknown tool: '${name}'` }],
+					content: [{ type: "text", text: resolved.error }],
 				};
 			}
 
-			const validation = validateToolInput(tool.inputSchema, args);
+			const tool = TOOLS.find((t) => t.name === resolved.toolName);
+			if (!tool) {
+				return {
+					isError: true,
+					content: [{ type: "text", text: `Unknown tool: '${rawName}'` }],
+				};
+			}
+
+			const validation = validateToolInput(tool.inputSchema, resolved.args);
 			if (!validation.valid) {
+				const label =
+					resolved.legacyAliasUsed && rawName !== resolved.toolName
+						? `'${rawName}' (canonical '${resolved.toolName}')`
+						: `'${resolved.toolName}'`;
 				return {
 					isError: true,
 					content: [
 						{
 							type: "text",
-							text: `Schema validation failed for tool '${name}':\n- ${validation.errors.join("\n- ")}`,
+							text: `Schema validation failed for tool ${label}:\n- ${validation.errors.join("\n- ")}`,
 						},
 					],
 				};
 			}
 
-			const handler = TOOL_HANDLERS[name];
+			const handler = TOOL_HANDLERS[resolved.toolName];
 			if (!handler) {
-				// Registered in TOOLS but not dispatched: a server defect, not a
-				// client mistake, so it must not read like one.
 				return {
 					isError: true,
-					content: [{ type: "text", text: `Tool '${name}' is registered but has no handler (server defect).` }],
+					content: [
+						{
+							type: "text",
+							text: `Tool '${resolved.toolName}' is registered but has no handler (server defect).`,
+						},
+					],
 				};
 			}
-			return handler(args);
+			return handler(resolved.args);
 		}
 
 		default:

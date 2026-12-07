@@ -31,11 +31,11 @@ Skill locations (kept strictly byte-identical):
 
 ## Standard Workflow
 
-1. **Session Start**: Call `idu_status` to inspect workspace health, active branch, and dirty tree.
-2. **Before Changes**: Call `idu_preflight` with your task and expected files to assess blast radius.
+1. **Session Start**: Call `idu_project(action: "status")` to inspect workspace health, active branch, and dirty tree.
+2. **Before Changes**: Call `idu_project(action: "preflight")` with your task and expected files to assess blast radius.
 3. **Local Implementation**: Implement code and execute changes directly in the active orchestrator (Pi, OpenCode, Claude Code, Codex, Antigravity, Command Code) using local edit tools and native SDD workflows (`sdd-apply`, `sdd-verify`) where available. NEVER delegate primary coding away.
-4. **Delegation**: Call `idu_delegate` for exploration, consultation, architecture review, cross-audits and bounded design/icon artifacts (e.g. `--profile arch-claude`). Workers stay within their role; the active orchestrator remains the sole implementer of core code.
-   - If running asynchronously, wait with `idu_worker_wait` or `idu-pi wait <runId> --timeout 540000`. Never use `node dist/src/cli.js`.
+4. **Delegation**: Call `idu_delegate(action: "run" | "parallel")` for exploration, consultation, architecture review, cross-audits and bounded design/icon artifacts (e.g. `profile: "arch-1"`). Workers stay within their role; the active orchestrator remains the sole implementer of core code.
+   - If running asynchronously, wait with `idu_worker(action: "wait", run_id)` or `idu-pi wait <runId> --timeout 540000`. Never use `node dist/src/cli.js`.
    - Profile governance: modify existing profiles freely, but never create roles or profiles without explicit user approval.
-5. **After Changes**: Always run `idu_postflight` to verify actual git diffs match expected files.
-6. **Decisions**: Record key architectural or governance choices via `idu_decision_record`.
+5. **After Changes**: Always run `idu_project(action: "postflight")` to verify actual git diffs match expected files.
+6. **Decisions**: Record key architectural or governance choices via `idu_decide(action: "record")`.

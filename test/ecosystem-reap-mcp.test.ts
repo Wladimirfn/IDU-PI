@@ -988,10 +988,10 @@ test("the default terminator only executes bare canonical stop hints with shell 
 	assert.equal(calls[0]?.shell, false, "stop hints must never be executed through a shell");
 });
 
-test("MCP exposes 18 tools including the machine-ecosystem quartet, hidden from workers", async () => {
-	assert.equal(TOOLS.length, 18);
+test("MCP exposes 7 canonical tools including the machine-ecosystem trio, hidden from workers (incl. legacy aliases)", async () => {
+	assert.equal(TOOLS.length, 7);
 	const names = TOOLS.map((tool) => tool.name);
-	for (const name of ["idu_machine_status", "idu_machine_claim", "idu_machine_reap", "idu_machine_disk_map"]) {
+	for (const name of ["idu_machine_inspect", "idu_machine_lease", "idu_machine_reap"]) {
 		assert.ok(names.includes(name), `${name} must be registered`);
 	}
 
@@ -1000,7 +1000,14 @@ test("MCP exposes 18 tools including the machine-ecosystem quartet, hidden from 
 		const listed = (await handleMcpMethod("tools/list", undefined)) as { tools: unknown[] };
 		assert.deepEqual(listed.tools, []);
 
-		for (const name of ["idu_machine_status", "idu_machine_claim", "idu_machine_reap", "idu_machine_disk_map"]) {
+		for (const name of [
+			"idu_machine_inspect",
+			"idu_machine_lease",
+			"idu_machine_reap",
+			"idu_machine_status",
+			"idu_machine_claim",
+			"idu_machine_disk_map",
+		]) {
 			const refused = (await handleMcpMethod("tools/call", {
 				name,
 				arguments: {},
@@ -1032,9 +1039,9 @@ test("MCP machine tools enforce their closed schemas", async () => {
 	assert.equal(unknownArg.isError, true);
 	assert.match(unknownArg.content[0].text, /Unknown parameter 'bogus'/);
 
-	const missingMode = await call("idu_machine_reap", {});
-	assert.equal(missingMode.isError, true);
-	assert.match(missingMode.content[0].text, /Missing required parameter: 'mode'/);
+	const missingActionReap = await call("idu_machine_reap", {});
+	assert.equal(missingActionReap.isError, true);
+	assert.match(missingActionReap.content[0].text, /Missing required parameter: 'action'/);
 
 	const badScope = await call("idu_machine_reap", { mode: "plan", scope: "everything" });
 	assert.equal(badScope.isError, true);
@@ -1044,11 +1051,11 @@ test("MCP machine tools enforce their closed schemas", async () => {
 	assert.equal(statusUnknown.isError, true);
 	assert.match(statusUnknown.content[0].text, /Unknown parameter 'deep_scan'/);
 
-	const statusTool = TOOLS.find((tool) => tool.name === "idu_machine_status") as unknown as
+	const inspectTool = TOOLS.find((tool) => tool.name === "idu_machine_inspect") as unknown as
 		| { inputSchema: { properties: { include: { items: { enum: string[] } } } } }
 		| undefined;
-	assert.ok(statusTool);
-	assert.deepEqual(statusTool.inputSchema.properties.include.items.enum, [
+	assert.ok(inspectTool);
+	assert.deepEqual(inspectTool.inputSchema.properties.include.items.enum, [
 		"summary",
 		"hardware",
 		"live",
@@ -1060,10 +1067,10 @@ test("MCP machine tools enforce their closed schemas", async () => {
 		"warnings",
 	]);
 	const reapTool = TOOLS.find((tool) => tool.name === "idu_machine_reap") as unknown as
-		| { inputSchema: { properties: { mode: { enum: string[] } } } }
+		| { inputSchema: { properties: { action: { enum: string[] } } } }
 		| undefined;
 	assert.ok(reapTool);
-	assert.deepEqual(reapTool.inputSchema.properties.mode.enum, ["plan", "apply"]);
+	assert.deepEqual(reapTool.inputSchema.properties.action.enum, ["apply", "disk_apply"]);
 });
 
 test("MCP machine claim runs the check-in/lease lifecycle inside the isolated home", async () => {

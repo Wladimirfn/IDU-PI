@@ -23,6 +23,20 @@ import {
 	startDiskMapServer,
 	type DiskMapFocus,
 } from "./ecosystem/disk/map.js";
+import { openDiskIndex } from "./ecosystem/disk/index.js";
+import { applyDiskPlan } from "./ecosystem/disk/plan.js";
+import {
+	queryColdCandidates,
+	queryDuplicatedKnownFolders,
+	queryLargestDirectories,
+	queryStaleGitRepos,
+	queryToolCaches,
+} from "./ecosystem/disk/query.js";
+import {
+	auditStartupEntries,
+	collectHostStartupEntries,
+	collectRunningProcesses,
+} from "./ecosystem/startup.js";
 import { buildMachineStatusSnapshot } from "./ecosystem/status.js";
 import type { EcosystemClaimKind } from "./ecosystem/types.js";
 import { listFleets, resolveEffectiveFleet } from "./fleets.js";
@@ -700,23 +714,171 @@ export async function handleMachineDiskMap(args: HandlerArgs): Promise<unknown> 
 	}
 }
 
+export async function handleProject(args: HandlerArgs): Promise<unknown> {
+	const action = String(args.action ?? "");
+	if (action === "status") return handleStatus(args);
+	if (action === "preflight") {
+		if (!args.request || !String(args.request).trim()) {
+			return toolError("Missing required parameter: 'request' for idu_project(action='preflight').");
+		}
+		return handlePreflight(args);
+	}
+	if (action === "postflight") {
+		if (!args.task_id || !String(args.task_id).trim()) {
+			return toolError("Missing required parameter: 'task_id' for idu_project(action='postflight').");
+		}
+		if (!Array.isArray(args.expected_files)) {
+			return toolError(
+				"Missing required parameter: 'expected_files' (string array) for idu_project(action='postflight').",
+			);
+		}
+		return handlePostflight(args);
+	}
+	if (action === "capabilities") return handleCapabilities(args);
+	if (action === "sessions") return handleSessionList(args);
+	return toolError(
+		`Unknown idu_project action '${action}'. Expected: status | preflight | postflight | capabilities | sessions.`,
+	);
+}
+
+export async function handleWorker(args: HandlerArgs): Promise<unknown> {
+	const action = String(args.action ?? "");
+	if (!args.run_id || !String(args.run_id).trim()) {
+		return toolError(`idu_worker action '${action || "?"}' requires 'run_id'.`);
+	}
+	if (action === "status") return handleWorkerStatus(args);
+	if (action === "wait") return handleWorkerWait(args);
+	if (action === "result") return handleWorkerResult(args);
+	return toolError(`Unknown idu_worker action '${action}'. Expected: status | wait | result.`);
+}
+
+export async function handleDelegateDomain(args: HandlerArgs): Promise<unknown> {
+	const action = String(args.action ?? "run");
+	if (action === "run") {
+		if (!args.task || !String(args.task).trim()) {
+			return toolError("idu_delegate action 'run' requires 'task'.");
+		}
+		if (!args.profile || !String(args.profile).trim()) {
+			return toolError("idu_delegate action 'run' requires 'profile' (e.g. 'explore-1', 'audit-1').");
+		}
+		return handleDelegate(args);
+	}
+	if (action === "parallel") {
+		if (!Array.isArray(args.tasks) || args.tasks.length === 0) {
+			return toolError("idu_delegate action 'parallel' requires non-empty 'tasks' array.");
+		}
+		return handleDelegateParallel(args);
+	}
+	return toolError(`Unknown idu_delegate action '${action}'. Expected: run | parallel.`);
+}
+
+export async function handleDecide(args: HandlerArgs): Promise<unknown> {
+	const action = String(args.action ?? "");
+	if (action === "record") {
+		const missing = ["project_id", "decision", "decided_by", "target_kind", "target_id"].filter(
+			(k) => !args[k] || !String(args[k]).trim(),
+		);
+		if (missing.length > 0) {
+			return toolError(`idu_decide action 'record' requires: ${missing.join(", ")}.`);
+		}
+		return handleDecisionRecord(args);
+	}
+	if (action === "list") return handleDecisionList(args);
+	if (action === "arbitrate") {
+		if (!Array.isArray(args.options) || args.options.length === 0) {
+			return toolError("idu_decide action 'arbitrate' requires non-empty 'options' array.");
+		}
+		return handleArbitrate(args);
+	}
+	return toolError(`Unknown idu_decide action '${action}'. Expected: record | list | arbitrate.`);
+}
+
+export async function handleMachineInspect(args: HandlerArgs): Promise<unknown> {
+	const action = String(args.action ?? "");
+	const iduHome = getIduHome();
+	if (action === "status") return handleMachineStatus(args);
+	if (action === "reap_plan") {
+		return handleMachineReap({ ...args, mode: "plan" });
+	}
+	if (action === "disk_map") return handleMachineDiskMap(args);
+	if (action === "disk_query") {
+		const coldDays = typeof args.cold_days === "number" ? args.cold_days : 180;
+		const focus = args.focus ? String(args.focus) : "all";
+		const handle = openDiskIndex({ iduHome });
+		try {
+			const payload: Record<string, unknown> = { ok: true, dbPath: handle.dbPath, focus };
+			if (focus === "all" || focus === "ambiguous") {
+				payload.largestDirectories = queryLargestDirectories(handle.db, { limit: 20, minBytes: 1 });
+			}
+			if (focus === "all" || focus === "ambiguous" || focus === "duplicates") {
+				payload.duplicatedKnownFolders = queryDuplicatedKnownFolders(handle.db);
+			}
+			if (focus === "all" || focus === "ambiguous" || focus === "caches") {
+				payload.toolCaches = queryToolCaches(handle.db);
+			}
+			if (focus === "all" || focus === "ambiguous" || focus === "cold") {
+				payload.staleGitRepos = await queryStaleGitRepos(handle.db, {});
+				payload.coldCandidates = queryColdCandidates(handle.db, { olderThanDays: coldDays });
+			}
+			return toolText(payload);
+		} finally {
+			handle.close();
+		}
+	}
+	if (action === "startup_audit") {
+		try {
+			const [entries, processes] = await Promise.all([
+				collectHostStartupEntries(),
+				collectRunningProcesses(),
+			]);
+			const items = auditStartupEntries(entries, processes);
+			return toolText({ ok: true, count: items.length, items });
+		} catch (err) {
+			return toolError(
+				`idu_machine_inspect startup_audit failed: ${err instanceof Error ? err.message : String(err)}`,
+			);
+		}
+	}
+	return toolError(
+		`Unknown idu_machine_inspect action '${action}'. Expected: status | reap_plan | disk_map | disk_query | startup_audit.`,
+	);
+}
+
+export async function handleMachineLease(args: HandlerArgs): Promise<unknown> {
+	return handleMachineClaim(args);
+}
+
+export async function handleMachineReapDomain(args: HandlerArgs): Promise<unknown> {
+	const action = String(args.action ?? "");
+	const iduHome = getIduHome();
+	if (action === "apply") {
+		if (!args.plan_token || !String(args.plan_token).trim()) {
+			return toolError(
+				"idu_machine_reap action 'apply' requires 'plan_token' obtained from idu_machine_inspect(action='reap_plan').",
+			);
+		}
+		return handleMachineReap({ ...args, mode: "apply" });
+	}
+	if (action === "disk_apply") {
+		const planToken = args.plan_token ? String(args.plan_token).trim() : "";
+		if (!planToken) {
+			return toolError(
+				"idu_machine_reap action 'disk_apply' requires 'plan_token' obtained from idu_machine_inspect(action='disk_map').",
+			);
+		}
+		const report = applyDiskPlan({ planToken, iduHome });
+		if (!report.ok) return toolError(JSON.stringify(report, null, 2));
+		return toolText(report);
+	}
+	return toolError(`Unknown idu_machine_reap action '${action}'. Expected: apply | disk_apply.`);
+}
+
 export const TOOL_HANDLERS: Record<string, (args: HandlerArgs) => Promise<unknown>> = {
-	idu_status: handleStatus,
-	idu_project_status: handleStatus,
-	idu_preflight: handlePreflight,
-	idu_postflight: handlePostflight,
-	idu_decision_record: handleDecisionRecord,
-	idu_decision_list: handleDecisionList,
-	idu_capabilities: handleCapabilities,
-	idu_delegate: handleDelegate,
-	idu_delegate_parallel: handleDelegateParallel,
-	idu_worker_status: handleWorkerStatus,
-	idu_worker_result: handleWorkerResult,
-	idu_worker_wait: handleWorkerWait,
-	idu_session_list: handleSessionList,
-	idu_arbitrate: handleArbitrate,
-	idu_machine_status: handleMachineStatus,
-	idu_machine_claim: handleMachineClaim,
-	idu_machine_reap: handleMachineReap,
-	idu_machine_disk_map: handleMachineDiskMap,
+	idu_project: handleProject,
+	idu_worker: handleWorker,
+	idu_delegate: handleDelegateDomain,
+	idu_decide: handleDecide,
+	idu_machine_inspect: handleMachineInspect,
+	idu_machine_lease: handleMachineLease,
+	idu_machine_reap: handleMachineReapDomain,
 };
