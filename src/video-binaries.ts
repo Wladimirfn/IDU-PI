@@ -36,6 +36,7 @@ function readWindowsRegistryPathDirs(): string[] {
 		const res = spawnSync("reg", ["query", key, "/v", "Path"], {
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "ignore"],
+			windowsHide: true,
 		});
 		if (res.status !== 0 || !res.stdout) continue;
 		const match = res.stdout.match(/^\s*Path\s+REG_(?:EXPAND_)?SZ\s+(.+)$/im);
@@ -107,6 +108,7 @@ function readFirstLineVersion(cmd: string, args: string[], env?: NodeJS.ProcessE
 			env: env ?? process.env,
 			stdio: ["ignore", "pipe", "pipe"],
 			timeout: 10_000,
+			windowsHide: true,
 		});
 		if (res.status !== 0) return null;
 		const text = `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim();
@@ -246,6 +248,7 @@ function hasPythonModule(pythonExe: string, moduleName: string): boolean {
 		env: { ...process.env, PYTHONNOUSERSITE: "1" },
 		stdio: "ignore",
 		timeout: 10_000,
+		windowsHide: true,
 	});
 	return res.status === 0;
 }
@@ -273,6 +276,7 @@ export function resolveSystemPython(requiredModule?: string): string | null {
 		const res = spawnSync(cand, ["-c", `import ${requiredModule}`], {
 			stdio: "ignore",
 			timeout: 10_000,
+			windowsHide: true,
 		});
 		if (res.status === 0) return cand;
 	}

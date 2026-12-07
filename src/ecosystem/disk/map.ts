@@ -348,8 +348,38 @@ export async function buildDiskMapPayload(
 		}
 
 		if (wantHeavy || rawNodes.length === 0) {
-			const heavy = queryLargestDirectories(db, { limit: maxNodes, minBytes: 1 });
-			for (const dir of heavy.directories) {
+			const heavy = queryLargestDirectories(db, { limit: maxNodes * 4, minBytes: 1 });
+			// Deduplicate overlapping ancestor/descendant directories so a parent
+			// and its nested children are never both plotted as sibling treemap
+			// blocks (which would double-count bytes). If one child accounts for
+			// >= 90% of a wrapper directory, skip the wrapper to surface the real payload.
+			const normDir = (p: string) =>
+				p
+					.replace(/\\/g, "/")
+					.replace(/\/+$/, "")
+					.toLowerCase();
+			const isChildOf = (child: string, parent: string) =>
+				child !== parent && child.startsWith(`${parent}/`);
+			const nonOverlapping: typeof heavy.directories = [];
+			const sortedHeavy = heavy.directories.map((d) => ({ dir: d, norm: normDir(d.path) }));
+			for (const entry of sortedHeavy) {
+				// Skip single-child wrapper directories (>= 90% of size inside one direct/nested child)
+				const dominantChild = sortedHeavy.find(
+					(other) =>
+						isChildOf(other.norm, entry.norm) &&
+						other.dir.sizeBytes >= entry.dir.sizeBytes * 0.9,
+				);
+				if (dominantChild) continue;
+				// Skip if an already-kept ancestor or descendant overlaps this path
+				const overlaps = nonOverlapping.some((kept) => {
+					const kn = normDir(kept.path);
+					return kn === entry.norm || isChildOf(entry.norm, kn) || isChildOf(kn, entry.norm);
+				});
+				if (overlaps) continue;
+				nonOverlapping.push(entry.dir);
+				if (nonOverlapping.length >= maxNodes) break;
+			}
+			for (const dir of nonOverlapping) {
 				pushNode({
 					id: makeNodeId("heavy-dir", dir.path),
 					label: basename(dir.path) || dir.path,

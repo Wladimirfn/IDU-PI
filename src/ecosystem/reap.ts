@@ -529,6 +529,7 @@ export interface ReapCommandExecution {
 	stdio: "ignore";
 	timeout: number;
 	shell: false;
+	windowsHide?: boolean;
 }
 
 export type ReapCommandRunner = (
@@ -567,6 +568,7 @@ export function createDefaultReapTerminator(
 					stdio: "ignore",
 					timeout: timeoutMs,
 					shell: false,
+					windowsHide: true,
 				});
 				return true;
 			} catch {
@@ -579,6 +581,7 @@ export function createDefaultReapTerminator(
 					execFileSync("taskkill", ["/PID", String(target.pid)], {
 						stdio: "ignore",
 						timeout: 10_000,
+						windowsHide: true,
 					});
 				} else {
 					process.kill(target.pid, "SIGTERM");

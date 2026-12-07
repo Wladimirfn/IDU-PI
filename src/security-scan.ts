@@ -310,6 +310,7 @@ export function defaultCommandRunner(
 		shell: false,
 		timeout: options.timeoutMs,
 		maxBuffer: 10 * 1024 * 1024,
+		windowsHide: true,
 	});
 	const errorCode = (res.error as NodeJS.ErrnoException | undefined)?.code;
 	return {

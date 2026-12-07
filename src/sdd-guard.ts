@@ -49,6 +49,7 @@ export function checkActiveSddAttempt(workingDir: string, taskPrompt?: string): 
 					encoding: "utf8",
 					timeout: SDD_PROBE_TIMEOUT_MS,
 					stdio: ["ignore", "pipe", "ignore"],
+					windowsHide: true,
 				});
 				const status = JSON.parse(stdout);
 				if (status.active_attempt && status.active_attempt.outcome === "running") {

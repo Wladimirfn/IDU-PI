@@ -130,8 +130,8 @@ export async function handleStatus(args: HandlerArgs): Promise<unknown> {
 	let branch = "unknown";
 	let dirtyFiles: string[] = [];
 	try {
-		branch = execSync("git rev-parse --abbrev-ref HEAD", { cwd, encoding: "utf8" }).trim();
-		const statusOut = execSync("git status --porcelain", { cwd, encoding: "utf8" }).trim();
+		branch = execSync("git rev-parse --abbrev-ref HEAD", { cwd, encoding: "utf8", windowsHide: true }).trim();
+		const statusOut = execSync("git status --porcelain", { cwd, encoding: "utf8", windowsHide: true }).trim();
 		dirtyFiles = statusOut ? statusOut.split("\n").map((l) => l.trim()) : [];
 	} catch {
 		// Git unavailable or not initialized
