@@ -13,7 +13,7 @@ import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import type { RunnerSpec, RunRecord, SessionTreeEntry } from "./types.js";
 import {
-	writeJsonAtomic,
+	writeSessionRecordAtomic,
 	loadSessionTree,
 	upsertSessionTreeEntry,
 } from "./process-manager.js";
@@ -94,6 +94,8 @@ function parseArgs(): string {
 	return args[specIndex + 1];
 }
 
+let lastKnownSessionPath: string | null = null;
+
 async function runDaemon(): Promise<void> {
 	const specPath = parseArgs();
 	if (!existsSync(specPath)) {
@@ -107,6 +109,14 @@ async function runDaemon(): Promise<void> {
 	} catch (err) {
 		console.error(`Error: Failed to parse spec file: ${errorMessage(err)}`);
 		process.exit(1);
+	}
+	lastKnownSessionPath = spec.sessionPath ?? null;
+	// Remove temporary runtime spec immediately after reading it into memory so
+	// unredacted CLI arguments never linger on disk while the worker runs.
+	try {
+		unlinkSync(specPath);
+	} catch {
+		/* best effort; cleanupFiles also retries on exit */
 	}
 
 	const runnerPid = process.pid;
@@ -131,7 +141,7 @@ async function runDaemon(): Promise<void> {
 	}
 
 	record.runnerPid = runnerPid;
-	writeJsonAtomic(spec.sessionPath, record);
+	writeSessionRecordAtomic(spec.sessionPath, record);
 
 	// Machine-wide ecosystem registry is advisory. Every call is guarded: a
 	// registry failure (disk full, permissions, torn log) must never prevent
@@ -182,7 +192,7 @@ async function runDaemon(): Promise<void> {
 		record.status = "failed";
 		record.error = `Failed to open log file: ${errorMessage(err)}`;
 		record.completedAt = new Date().toISOString();
-		writeJsonAtomic(spec.sessionPath, record);
+		writeSessionRecordAtomic(spec.sessionPath, record);
 		releaseEcosystem();
 		process.exit(1);
 	}
@@ -225,7 +235,7 @@ async function runDaemon(): Promise<void> {
 		record.status = "failed";
 		record.error = errorMessage(spawnErr);
 		record.completedAt = new Date().toISOString();
-		writeJsonAtomic(spec.sessionPath, record);
+		writeSessionRecordAtomic(spec.sessionPath, record);
 		releaseEcosystem();
 		cleanupFiles(spec);
 		try {
@@ -238,7 +248,7 @@ async function runDaemon(): Promise<void> {
 	if (childPid) claimEcosystemProcess();
 	record.pid = childPid;
 	record.status = "running";
-	writeJsonAtomic(spec.sessionPath, record);
+	writeSessionRecordAtomic(spec.sessionPath, record);
 
 	if (childPid) {
 		try {
@@ -406,7 +416,7 @@ async function runDaemon(): Promise<void> {
 			}
 		}
 
-		writeJsonAtomic(spec.sessionPath, record);
+		writeSessionRecordAtomic(spec.sessionPath, record);
 
 		releaseEcosystem();
 
@@ -452,7 +462,7 @@ async function runDaemon(): Promise<void> {
 
 		if (now - lastDiskSync > DISK_SYNC_INTERVAL_MS) {
 			lastDiskSync = now;
-			writeJsonAtomic(spec.sessionPath, record);
+			writeSessionRecordAtomic(spec.sessionPath, record);
 		}
 
 		// The registry heartbeat rides the watchdog at roughly one beat per
@@ -585,15 +595,17 @@ if (isMainModule) void runDaemon().catch((err) => {
 	console.error("Fatal runner daemon error:", err);
 	try {
 		const specPath = parseArgs();
-		if (existsSync(specPath)) {
+		let sessionPath = lastKnownSessionPath;
+		if (!sessionPath && existsSync(specPath)) {
 			const spec = JSON.parse(readFileSync(specPath, "utf8"));
-			if (spec.sessionPath && existsSync(spec.sessionPath)) {
-				const rec = JSON.parse(readFileSync(spec.sessionPath, "utf8"));
-				rec.status = "failed";
-				rec.error = `Fatal runner daemon error: ${err?.message || err}`;
-				rec.completedAt = new Date().toISOString();
-				writeJsonAtomic(spec.sessionPath, rec);
-			}
+			sessionPath = spec.sessionPath ?? null;
+		}
+		if (sessionPath && existsSync(sessionPath)) {
+			const rec = JSON.parse(readFileSync(sessionPath, "utf8"));
+			rec.status = "failed";
+			rec.error = `Fatal runner daemon error: ${err?.message || err}`;
+			rec.completedAt = new Date().toISOString();
+			writeSessionRecordAtomic(sessionPath, rec);
 		}
 	} catch {
 		// best effort

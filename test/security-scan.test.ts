@@ -385,3 +385,24 @@ test("redactSecretsInText masks keys, PEM blocks, Bearer/JWT, DB URLs, and env/J
 	assert.ok(redacted.includes("your-example-key-value"));
 	assert.ok(redacted.includes("postgres://user:pass@localhost:5432/dev"));
 });
+
+test("redactSecretsInText also masks Basic auth, query-string tokens, and generic *_SECRET/*_TOKEN while preserving paths", () => {
+	const synthBasic = "dXNlcjpTdXAzclMzY3JldFBhc3M=";
+	const synthQuery = "Pr0dQueryToken987654";
+	const synthWebhook = "whsec_LiveSigningSecret9876";
+	const sample = [
+		`Authorization: Basic ${synthBasic}`,
+		`https://api.example.com/v1/items?api_key=${synthQuery}&page=2`,
+		`WEBHOOK_SECRET=${synthWebhook}`,
+		`TOKEN_PATH=/home/user/tokens/my-token-file`,
+		`{"webhook_secret": "${synthWebhook}", "token_file": "C:\\\\Users\\\\demo\\\\token.txt"}`,
+	].join("\n");
+
+	const out = redactSecretsInText(sample);
+	assert.ok(!out.includes(synthBasic));
+	assert.ok(!out.includes(synthQuery));
+	assert.ok(!out.includes(synthWebhook));
+	assert.ok(out.includes("Basic [REDACTED]"));
+	assert.ok(out.includes("TOKEN_PATH=/home/user/tokens/my-token-file"));
+	assert.ok(out.includes("C:\\\\Users\\\\demo\\\\token.txt"));
+});

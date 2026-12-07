@@ -56,7 +56,7 @@ The IDU-PI MCP server exposes the same tool surface per harness. The table lists
 | Base Tool | Purpose | Required | Key optional |
 |---|---|---|---|
 | `idu_project` | Read-only project & safety checks (`status`, `preflight`, `postflight`, `capabilities`, `sessions`). | `action` | `project_path`, `working_dir`, `request`, `expected_files`, `change_mode`, `task_id`, `fleet`, `include_quota`, `only_quota`, `fresh_quota` |
-| `idu_worker` | Read-only worker lifecycle (`status`, `wait`, `result`). | `action` | `run_id`, `timeout_ms`, `verbose` |
+| `idu_worker` | Read-only worker lifecycle (`status`, `wait`, `result`). | `action` | `run_id`, `run_ids`, `timeout_ms`, `verbose` |
 | `idu_delegate` | Execution: spawn one (`run`) or concurrent (`parallel`) CLI workers with `IDU_WORKER=true`. | `action` | `task`, `profile`, `tasks`, `fleet`, `working_dir`, `async`, `timeout_ms`, `context_files`, `verbose`, `session_id`, `parent_session_id`, `fork`, `force` |
 | `idu_decide` | Governance & arbitration (`record`, `list`, `arbitrate`). | `action` | `project_id`, `decision`, `decided_by`, `target_kind`, `target_id`, `rationale`, `profile_ref`, `limit`, `options`, `state_summary`, `threshold`, `offline`, `working_dir` |
 | `idu_machine_inspect` | Read-only machine ecosystem (`status`, `reap_plan`, `disk_map`, `disk_query`, `startup_audit`). | `action` | `include`, `project_path`, `fresh`, `scope`, `focus`, `node_ids`, `cold_days`, `open_browser`, `export_only`, `idle_timeout_ms` |

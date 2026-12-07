@@ -350,18 +350,29 @@ export function sanitizeSnippet(line: string, maxLen = 120): string {
 
 const PEM_BLOCK_RE =
 	/-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/g;
-const BEARER_HEADER_RE = /\b(Bearer\s+)([A-Za-z0-9._~+/=-]{16,})/gi;
+const AUTH_HEADER_RE = /\b((?:Bearer|Basic)\s+)([A-Za-z0-9._~+/=-]{12,})/gi;
 const JWT_TOKEN_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+const QUERY_SECRET_RE =
+	/([?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|client[_-]?secret|password|key)=)([^&\s'"`<>]{10,})/gi;
 const ENV_SECRET_ASSIGN_RE =
-	/\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|REFRESH_TOKEN|PASSWORD|PASSWD))\s*(=)\s*(['"]?)([^\s'"`,;]{12,})\3/g;
+	/\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|CLIENT_SECRET|REFRESH_TOKEN|SIGNING_KEY|ENCRYPTION_KEY|WEBHOOK_SECRET|JWT_SECRET|PASSWORD|PASSWD|_SECRET|_TOKEN))\s*(=)\s*(['"]?)([^\s'"`,;]{10,})\3/g;
 const JSON_SECRET_FIELD_RE =
-	/("(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|refresh[_-]?token|password|passwd|bearer[_-]?token)")(\s*:\s*")([^"\\\r\n]{12,})(")/gi;
+	/("(?:[a-z0-9_-]*(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|refresh[_-]?token|signing[_-]?key|encryption[_-]?key|webhook[_-]?secret|jwt[_-]?secret|bearer[_-]?token)|password|passwd|secret|token)")(\s*:\s*")([^"\\\r\n]{10,})(")/gi;
+
+function isPathLikeValue(val: string): boolean {
+	return (
+		val.startsWith("/") ||
+		val.startsWith("./") ||
+		val.startsWith("../") ||
+		/^[A-Za-z]:[\\/]/.test(val)
+	);
+}
 
 /**
- * Redacts credentials, API keys, private key blocks, Bearer/JWT tokens, and
- * sensitive key/password assignments from arbitrary text (such as worker logs,
- * summaries, and errors) while leaving normal text, JSON structure, and
- * documented placeholders intact.
+ * Redacts credentials, API keys, private key blocks, Bearer/Basic/JWT tokens,
+ * URL query secrets, and sensitive key/password assignments from arbitrary text
+ * (such as worker logs, session JSON, summaries, and errors) while leaving
+ * normal text, JSON structure, paths, and documented placeholders intact.
  */
 export function redactSecretsInText(text: string): string {
 	if (!text) return text;
@@ -374,7 +385,7 @@ export function redactSecretsInText(text: string): string {
 		);
 	}
 
-	out = out.replace(BEARER_HEADER_RE, (_full, prefix: string, token: string) =>
+	out = out.replace(AUTH_HEADER_RE, (_full, prefix: string, token: string) =>
 		isPlaceholderSecret(token) ? `${prefix}${token}` : `${prefix}[REDACTED]`,
 	);
 
@@ -382,10 +393,15 @@ export function redactSecretsInText(text: string): string {
 		isPlaceholderSecret(token) ? token : "[REDACTED_JWT]",
 	);
 
+	out = out.replace(QUERY_SECRET_RE, (full, prefix: string, val: string) => {
+		if (isPlaceholderSecret(val) || val.includes("[REDACTED")) return full;
+		return `${prefix}${redactSecretValue(val)}`;
+	});
+
 	out = out.replace(
 		ENV_SECRET_ASSIGN_RE,
 		(full, key: string, sep: string, quote: string, val: string) => {
-			if (isPlaceholderSecret(val) || val.startsWith("/") || val.includes("[REDACTED")) {
+			if (isPlaceholderSecret(val) || isPathLikeValue(val) || val.includes("[REDACTED")) {
 				return full;
 			}
 			return `${key}${sep}${quote}${redactSecretValue(val)}${quote}`;
@@ -395,7 +411,7 @@ export function redactSecretsInText(text: string): string {
 	out = out.replace(
 		JSON_SECRET_FIELD_RE,
 		(full, key: string, sep: string, val: string, endQuote: string) => {
-			if (isPlaceholderSecret(val) || val.startsWith("/") || val.includes("[REDACTED")) {
+			if (isPlaceholderSecret(val) || isPathLikeValue(val) || val.includes("[REDACTED")) {
 				return full;
 			}
 			return `${key}${sep}${redactSecretValue(val)}${endQuote}`;
