@@ -6,6 +6,7 @@ import type { DatabaseSync } from "node:sqlite";
 
 import { errorCode } from "../../errors.js";
 import { readJsonFile } from "../../json-file.js";
+import type { VolumeInfo } from "../types.js";
 import {
 	deleteEntries,
 	getIndexedDirectories,
@@ -85,17 +86,82 @@ function deriveVolumeId(path: string): string {
 	return sep;
 }
 
-function normalizeSkipSet(skipDirs: string[] | undefined): Set<string> {
+function normalizeSkipKey(entry: string, platform: NodeJS.Platform = process.platform): string {
+	const cleaned = entry.replace(/[\\/]+$/, "");
+	return platform === "win32" ? cleaned.toLowerCase() : cleaned;
+}
+
+function normalizeSkipSet(
+	skipDirs: string[] | undefined,
+	platform: NodeJS.Platform = process.platform,
+): Set<string> {
 	const set = new Set<string>();
 	for (const entry of skipDirs ?? []) {
-		set.add(entry);
-		set.add(resolve(entry));
+		set.add(normalizeSkipKey(entry, platform));
+		if (isAbsolute(entry)) {
+			set.add(normalizeSkipKey(resolve(entry), platform));
+		}
 	}
 	return set;
 }
 
-function shouldSkipDir(skip: Set<string>, childPath: string, name: string): boolean {
-	return skip.has(name) || skip.has(childPath) || skip.has(resolve(childPath));
+function shouldSkipDir(
+	skip: Set<string>,
+	childPath: string,
+	name: string,
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	return (
+		skip.has(normalizeSkipKey(name, platform)) ||
+		skip.has(normalizeSkipKey(childPath, platform)) ||
+		skip.has(normalizeSkipKey(resolve(childPath), platform))
+	);
+}
+
+/**
+ * Returns true when `dirPath` points to a filesystem volume root (`C:\`, `/`).
+ */
+export function isVolumeRootPath(
+	dirPath: string,
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	const trimmed = dirPath.trim();
+	if (platform === "win32") {
+		return /^[A-Za-z]:[\\/]?$/.test(trimmed);
+	}
+	return trimmed === "/";
+}
+
+/**
+ * Returns anchored OS/system directories to skip when scanning a volume root so
+ * full-drive indexing stays fast, read-only, and free of OS-internal noise
+ * without ever skipping identically named user project folders (e.g. `src/windows`).
+ */
+export function getDefaultSystemSkipDirs(
+	rootPath: string,
+	platform: NodeJS.Platform = process.platform,
+): string[] {
+	if (!isVolumeRootPath(rootPath, platform)) return [];
+	if (platform === "win32") {
+		const drive = rootPath.trim().slice(0, 2).toUpperCase();
+		const root = `${drive}\\`;
+		return [
+			`${root}System Volume Information`,
+			`${root}$RECYCLE.BIN`,
+			`${root}$Recycle.Bin`,
+			`${root}Windows`,
+			`${root}Recovery`,
+			`${root}Config.Msi`,
+			`${root}PerfLogs`,
+			`${root}MSOCache`,
+			`${root}Documents and Settings`,
+			`${root}Program Files\\WindowsApps`,
+		];
+	}
+	if (platform === "darwin") {
+		return ["/System", "/dev", "/private/var/vm", "/Volumes"];
+	}
+	return ["/proc", "/sys", "/dev", "/run", "/snap"];
 }
 
 function entryTypeOf(stats: {
@@ -336,7 +402,8 @@ export async function scanSection(options: ScanSectionOptions): Promise<ScanResu
 	const sectionPath = resolve(options.rootPath);
 	const volId = options.volId ?? deriveVolumeId(sectionPath);
 	const concurrency = Math.min(4, Math.max(2, options.maxConcurrency ?? DEFAULT_CONCURRENCY));
-	const skip = normalizeSkipSet(options.skipDirs);
+	const effectiveSkipDirs = options.skipDirs ?? getDefaultSystemSkipDirs(sectionPath);
+	const skip = normalizeSkipSet(effectiveSkipDirs);
 	const signal = options.signal;
 
 	const isPaused = makePauseChecker(options);
@@ -745,4 +812,50 @@ export function getDefaultPrioritySections(homeDir: string = homedir()): string[
 				return false;
 			}
 		});
+}
+
+export interface ScanAllVolumesOptions {
+	volumes: readonly VolumeInfo[];
+	dbPath?: string;
+	iduHome?: string;
+	includeRemovable?: boolean;
+	maxConcurrency?: number;
+	signal?: AbortSignal;
+	lowPriority?: boolean;
+	platform?: NodeJS.Platform;
+	onVolumeStart?: (volume: VolumeInfo) => void;
+	onVolumeProgress?: (volume: VolumeInfo, progress: ScanProgress) => void;
+	onVolumeComplete?: (volume: VolumeInfo, result: ScanResult) => void;
+}
+
+/**
+ * Sequentially indexes all non-network physical volumes using safe anchored OS
+ * skip defaults and low CPU priority. Respects `AbortSignal` between volumes
+ * and mid-directory so callers can cancel cleanly without leaving corrupt state.
+ */
+export async function scanAllVolumes(options: ScanAllVolumesOptions): Promise<ScanResult[]> {
+	const platform = options.platform ?? process.platform;
+	const includeRemovable = options.includeRemovable ?? true;
+	const targets = options.volumes.filter(
+		(v) => !v.isNetwork && (includeRemovable || !v.isRemovable),
+	);
+	const results: ScanResult[] = [];
+	for (const vol of targets) {
+		if (options.signal?.aborted) break;
+		options.onVolumeStart?.(vol);
+		const result = await scanSection({
+			rootPath: vol.mount,
+			volId: vol.id,
+			dbPath: options.dbPath,
+			iduHome: options.iduHome,
+			maxConcurrency: options.maxConcurrency,
+			signal: options.signal,
+			lowPriority: options.lowPriority ?? true,
+			skipDirs: getDefaultSystemSkipDirs(vol.mount, platform),
+			onProgress: (progress) => options.onVolumeProgress?.(vol, progress),
+		});
+		options.onVolumeComplete?.(vol, result);
+		results.push(result);
+	}
+	return results;
 }

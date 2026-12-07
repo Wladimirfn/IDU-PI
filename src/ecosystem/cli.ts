@@ -29,7 +29,13 @@ import {
 	type DiskMapFocus,
 } from "./disk/map.js";
 import { applyDiskPlan } from "./disk/plan.js";
-import { getDefaultPrioritySections, refreshSection, scanSection } from "./disk/scan.js";
+import {
+	getDefaultPrioritySections,
+	getDefaultSystemSkipDirs,
+	refreshSection,
+	scanAllVolumes,
+	scanSection,
+} from "./disk/scan.js";
 import {
 	auditStartupEntries,
 	collectHostStartupEntries,
@@ -721,6 +727,56 @@ async function runMachineDiskCli(args: string[], asJson: boolean): Promise<void>
 	const targetPath = readPathFlag(args);
 
 	if (action === "scan") {
+		const scanAll = args.includes("--all");
+		const volFlag = flagValue(args, "--volume");
+		if (scanAll) {
+			const hardware = await getHardwareProfile({});
+			const includeRemovable = !args.includes("--no-removable");
+			const results = await scanAllVolumes({
+				volumes: hardware.volumes,
+				includeRemovable,
+				lowPriority: true,
+				onVolumeStart: (v) => {
+					if (!asJson) console.log(`Scanning ${v.id} (${v.mount})...`);
+				},
+			});
+			if (asJson) {
+				console.log(JSON.stringify({ ok: true, results }, null, 2));
+				return;
+			}
+			for (const r of results) {
+				console.log(
+					`Scanned ${r.sectionPath} (${r.volId}) — ${r.status} · ${r.dirsScanned} dirs · ${r.filesScanned} files · ${formatBytes(r.totalBytes)}`,
+				);
+			}
+			return;
+		}
+		if (volFlag) {
+			const hardware = await getHardwareProfile({});
+			const matched = hardware.volumes.find(
+				(v) => !v.isNetwork && v.id.toLowerCase() === volFlag.trim().toLowerCase(),
+			);
+			if (!matched) {
+				console.error(
+					`Unknown volume "${volFlag}". Detected: ${hardware.volumes.filter((v) => !v.isNetwork).map((v) => v.id).join(", ") || "none"}`,
+				);
+				process.exit(1);
+			}
+			const result = await scanSection({
+				rootPath: matched.mount,
+				volId: matched.id,
+				lowPriority: true,
+				skipDirs: getDefaultSystemSkipDirs(matched.mount),
+			});
+			if (asJson) {
+				console.log(JSON.stringify(result, null, 2));
+				return;
+			}
+			console.log(
+				`Scanned ${result.sectionPath} (${result.volId}) — ${result.status} · ${result.dirsScanned} dirs · ${result.filesScanned} files · ${formatBytes(result.totalBytes)}`,
+			);
+			return;
+		}
 		const rootPath = targetPath ?? process.cwd();
 		const result = await scanSection({ rootPath, lowPriority: true });
 		if (asJson) {
@@ -757,21 +813,53 @@ async function runMachineDiskCli(args: string[], asJson: boolean): Promise<void>
 		} finally {
 			handle.close();
 		}
+		let hardware = null;
+		try {
+			hardware = await getHardwareProfile({});
+		} catch {
+			hardware = null;
+		}
+		const volumes = (hardware?.volumes ?? [])
+			.filter((v) => !v.isNetwork)
+			.map((v) => {
+				const matched = states.filter(
+					(s) => s.volId && s.volId.toLowerCase() === v.id.toLowerCase(),
+				);
+				return {
+					id: v.id,
+					mount: v.mount,
+					label: v.label,
+					freeBytes: v.freeBytes,
+					totalBytes: v.totalBytes,
+					indexedSections: matched.length,
+					status: matched.length === 0 ? "unindexed" : "indexed",
+				};
+			});
 
 		if (asJson) {
 			console.log(
-				JSON.stringify({ dbPath: resolveDiskIndexPath({}), sections: states }, null, 2),
+				JSON.stringify({ dbPath: resolveDiskIndexPath({}), volumes, sections: states }, null, 2),
 			);
 			return;
 		}
 
 		console.log(`Disk index: ${resolveDiskIndexPath({})}`);
+		if (volumes.length > 0) {
+			console.log("Volumes:");
+			for (const v of volumes) {
+				const tag = v.status === "indexed" ? `indexed (${v.indexedSections} section(s))` : "unindexed";
+				console.log(
+					`  ${v.id.padEnd(5)} ${formatGiB(v.freeBytes).padStart(9)} free / ${formatGiB(v.totalBytes).padStart(9)} · ${tag}${v.label ? ` · ${v.label}` : ""}`,
+				);
+			}
+		}
 		if (states.length === 0) {
 			console.log(
-				`No sections indexed yet. Hot sections: ${getDefaultPrioritySections().join(", ") || "none detected"}`,
+				`No sections indexed yet. Run 'idu-pi machine disk scan --all' or scan hot sections: ${getDefaultPrioritySections().join(", ") || "none detected"}`,
 			);
 			return;
 		}
+		console.log("Indexed sections:");
 		for (const state of states) {
 			const scannedAt = state.scannedAt ?? "never";
 			console.log(

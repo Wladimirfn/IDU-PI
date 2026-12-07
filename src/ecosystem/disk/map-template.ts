@@ -76,7 +76,7 @@ html, body {
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   font-size: 13px; line-height: 1.4; overflow: hidden;
 }
-.app { display: grid; grid-template-rows: 52px 38px 1fr 56px; height: 100vh; }
+.app { display: grid; grid-template-rows: 52px auto 38px 1fr 56px; height: 100vh; }
 header {
   display: flex; align-items: center; justify-content: space-between;
   padding: 0 18px; background: var(--panel); border-bottom: 1px solid var(--border);
@@ -113,7 +113,60 @@ header {
 .crumb:hover { background: var(--panel-2); color: var(--text); }
 .crumb.current { color: var(--text); background: var(--panel-2); border-color: var(--border); cursor: default; }
 .crumb-sep { color: #566078; user-select: none; }
-.crumb-meta { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.crumb-meta { font-size: 11px; color: var(--muted); white-space: nowrap; display: flex; align-items: center; gap: 8px; }
+
+.volbar {
+  display: flex; align-items: stretch; gap: 8px; padding: 8px 18px;
+  background: #121620; border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+}
+.volbar.hidden { display: none; }
+.vol-card {
+  flex: 0 0 auto; min-width: 168px; max-width: 225px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+  padding: 7px 10px; cursor: pointer; text-align: left; color: var(--text);
+  display: flex; flex-direction: column; gap: 4px;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.vol-card:hover { border-color: rgba(122,162,247,.65); background: var(--panel-2); }
+.vol-card.active { border-color: var(--accent); background: var(--panel-2); box-shadow: 0 0 0 1px var(--accent); }
+.vol-card.alert { border-color: rgba(244,63,94,.65); }
+.vol-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; }
+.vol-name { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vol-role {
+  font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: .3px;
+  padding: 1px 5px; border-radius: 4px; background: rgba(122,162,247,.16); color: var(--accent);
+  flex-shrink: 0;
+}
+.vol-role.cold { background: rgba(52,211,153,.16); color: var(--age-active); }
+.vol-role.scratch { background: rgba(245,158,11,.16); color: var(--age-aging); }
+.vol-bar { height: 5px; border-radius: 999px; background: rgba(255,255,255,.08); overflow: hidden; }
+.vol-bar-fill { height: 100%; border-radius: 999px; background: var(--age-active); transition: width 260ms ease; }
+.vol-bar-fill.warn { background: var(--age-aging); }
+.vol-bar-fill.crit { background: var(--age-cold); }
+.vol-sub { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 10px; color: var(--muted); white-space: nowrap; }
+.vol-st { font-weight: 600; }
+.vol-st.complete { color: var(--age-active); }
+.vol-st.partial { color: var(--age-aging); }
+.vol-st.unindexed { color: var(--muted); }
+.vol-st.scanning { color: var(--accent); }
+.vol-actions { display: flex; align-items: center; margin-left: auto; flex-shrink: 0; }
+.scan-btn {
+  background: rgba(122,162,247,.14); color: var(--accent); border: 1px solid rgba(122,162,247,.45);
+  border-radius: 7px; padding: 6px 11px; font-weight: 700; font-size: 11px; cursor: pointer;
+  white-space: nowrap;
+}
+.scan-btn:hover:not(:disabled) { background: var(--accent); color: #0b0e14; }
+.scan-btn:disabled { opacity: .45; cursor: not-allowed; }
+.scan-btn.primary { background: var(--accent); color: #0b0e14; padding: 9px 16px; font-size: 13px; }
+.scan-btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
+.scan-card {
+  max-width: 460px; width: 100%; background: var(--panel); border: 1px solid var(--border);
+  border-radius: 12px; padding: 22px; text-align: left; display: flex; flex-direction: column; gap: 12px;
+}
+.scan-card h2 { margin: 0; font-size: 16px; }
+.scan-card p { margin: 0; color: var(--muted); font-size: 12px; }
+.scan-progress { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; color: var(--accent); word-break: break-all; }
 
 main { display: grid; grid-template-columns: 1fr 370px; min-height: 0; }
 .stage-wrap {
@@ -126,6 +179,7 @@ main { display: grid; grid-template-columns: 1fr 370px; min-height: 0; }
   transition: transform 380ms cubic-bezier(.22,1,.36,1), width 320ms ease, height 320ms ease;
   transform-style: preserve-3d;
 }
+.stage.is-empty { display: flex; align-items: center; justify-content: center; }
 .stage.is-3d {
   width: 72%; height: 70%;
   transform: perspective(1350px) rotateX(54deg) rotateZ(-34deg) translateY(8px);
@@ -319,6 +373,7 @@ footer {
       </div>
     </div>
   </header>
+  <section class="volbar" id="volbar" aria-label="Machine storage volumes"></section>
   <div class="crumbbar">
     <div class="crumbs" id="crumbs"></div>
     <div class="crumb-meta" id="crumbMeta"></div>
@@ -346,14 +401,25 @@ footer {
   </div>
 </div>
 <script>
-const DATA = ${safePayload};
+const INITIAL_DATA = ${safePayload};
 const ACTION_TOKEN = ${safeToken};
+let DATA = INITIAL_DATA;
 const decisions = new Map();
 const nodeRegistry = new Map();
 for (const n of DATA.nodes) nodeRegistry.set(n.id, n);
 
+let activeVolId = DATA.volId || null;
+let scanPollTimer = null;
+let scanState = { scanning: false, activeVolId: null, queue: [], completed: [], progress: null, error: null };
+
+function rootLabelFor(volId) {
+  if (!volId) return "Todos los discos";
+  const vol = (DATA.volumes || []).find((v) => v.id === volId);
+  return vol && vol.label ? vol.id + " (" + vol.label + ")" : volId;
+}
+
 const viewStack = [{
-  label: "Raíz",
+  label: rootLabelFor(activeVolId),
   path: null,
   nodes: DATA.nodes,
   totalBytes: DATA.totalBytes,
@@ -380,7 +446,8 @@ const AGE_META = {
 function currentView() { return viewStack[viewStack.length - 1]; }
 
 function fmtBytes(b) {
-  const GiB = 1024 ** 3, MiB = 1024 ** 2;
+  const TiB = 1024 ** 4, GiB = 1024 ** 3, MiB = 1024 ** 2;
+  if (b >= TiB) return (b / TiB).toFixed(2) + " TiB";
   if (b >= GiB) return (b / GiB).toFixed(2) + " GiB";
   if (b >= MiB) return (b / MiB).toFixed(1) + " MiB";
   if (b >= 1024) return (b / 1024).toFixed(1) + " KiB";
@@ -591,6 +658,173 @@ function hideTooltip() {
   document.getElementById("tooltip").classList.remove("show");
 }
 
+function activeVolumeSummary() {
+  if (!activeVolId) return null;
+  return (DATA.volumes || []).find((v) => v.id === activeVolId) || null;
+}
+
+async function selectVolume(volId) {
+  const target = volId || null;
+  const focusParam = target ? "all" : INITIAL_DATA.focus;
+  const qs = "vol=" + encodeURIComponent(target || "all") + "&focus=" + encodeURIComponent(focusParam);
+  try {
+    const res = await fetch("/payload?" + qs, {
+      headers: { "X-Idu-Action-Token": ACTION_TOKEN },
+    });
+    if (!res.ok) return;
+    const next = await res.json();
+    DATA = next;
+    activeVolId = target;
+    for (const n of DATA.nodes) {
+      if (!n.isAggregate) nodeRegistry.set(n.id, n);
+    }
+    viewStack.length = 0;
+    viewStack.push({
+      label: rootLabelFor(activeVolId),
+      path: null,
+      nodes: DATA.nodes,
+      totalBytes: DATA.totalBytes,
+    });
+    selectedId = DATA.nodes[0] ? DATA.nodes[0].id : null;
+    document.getElementById("focusPill").textContent = "focus: " + DATA.focus;
+    renderAll();
+  } catch {
+    /* ignore transient fetch error */
+  }
+}
+
+async function triggerScan(payloadBody) {
+  if (scanState.scanning) return;
+  try {
+    const res = await fetch("/scan", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Idu-Action-Token": ACTION_TOKEN,
+      },
+      body: JSON.stringify(payloadBody),
+    });
+    const body = await res.json();
+    if (body && body.status) {
+      scanState = body.status;
+    }
+    renderVolBar();
+    renderCrumbs();
+    renderStage();
+    startScanPolling();
+  } catch {
+    /* ignore transient scan start error */
+  }
+}
+
+function startScanPolling() {
+  if (scanPollTimer) clearInterval(scanPollTimer);
+  scanPollTimer = setInterval(async () => {
+    try {
+      const res = await fetch("/scan-status", {
+        headers: { "X-Idu-Action-Token": ACTION_TOKEN },
+      });
+      if (!res.ok) return;
+      const st = await res.json();
+      const wasScanning = scanState.scanning;
+      scanState = st;
+      renderVolBar();
+      renderCrumbs();
+      if (activeVolumeSummary() && activeVolumeSummary().scanStatus === "unindexed") {
+        renderStage();
+      }
+      if (wasScanning && !st.scanning) {
+        clearInterval(scanPollTimer);
+        scanPollTimer = null;
+        await selectVolume(activeVolId);
+      }
+    } catch {
+      /* ignore transient poll error */
+    }
+  }, 700);
+}
+
+function roleLabel(role) {
+  if (role === "primary_os") return { text: "OS", cls: "" };
+  if (role === "fast_scratch") return { text: "SCRATCH", cls: "scratch" };
+  if (role === "cold_vault") return { text: "VAULT", cls: "cold" };
+  return null;
+}
+
+function statusLabel(v) {
+  if (scanState.scanning && scanState.activeVolId === v.id) {
+    return { text: "⟳ Escaneando…", cls: "scanning" };
+  }
+  if (v.scanStatus === "complete") return { text: "● Indexado", cls: "complete" };
+  if (v.scanStatus === "partial") return { text: "◐ Parcial", cls: "partial" };
+  return { text: "○ Sin indexar", cls: "unindexed" };
+}
+
+function renderVolBar() {
+  const bar = document.getElementById("volbar");
+  const vols = DATA.volumes || [];
+  if (!vols.length) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+  bar.classList.remove("hidden");
+  bar.innerHTML = "";
+
+  const totals = DATA.machineTotals || {
+    totalBytes: 0, freeBytes: 0, usedBytes: 0, indexedBytes: 0,
+    volumeCount: vols.length, indexedVolumeCount: 0,
+  };
+  const allPct = totals.totalBytes > 0 ? Math.round((totals.usedBytes / totals.totalBytes) * 100) : 0;
+  const allCard = document.createElement("button");
+  allCard.type = "button";
+  allCard.className = "vol-card" + (activeVolId === null ? " active" : "");
+  allCard.innerHTML =
+    '<div class="vol-top"><span class="vol-name">Todos (' + vols.length + ' discos)</span>' +
+    '<span class="vol-role">' + totals.indexedVolumeCount + '/' + vols.length + '</span></div>' +
+    '<div class="vol-bar"><div class="vol-bar-fill ' + (allPct >= 85 ? "crit" : allPct >= 75 ? "warn" : "") + '" style="width:' + Math.min(100, allPct) + '%"></div></div>' +
+    '<div class="vol-sub"><span>' + (totals.totalBytes > 0 ? fmtBytes(totals.freeBytes) + ' libres / ' + fmtBytes(totals.totalBytes) : fmtBytes(totals.indexedBytes) + ' indexados') + '</span></div>';
+  allCard.addEventListener("click", () => { void selectVolume(null); });
+  bar.appendChild(allCard);
+
+  for (const v of vols) {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "vol-card" + (activeVolId === v.id ? " active" : "") + (v.alert ? " alert" : "");
+    const role = roleLabel(v.role);
+    const st = statusLabel(v);
+    const pct = Math.min(100, Math.round(v.usedPct || 0));
+    const fillCls = v.alert || pct >= 85 ? "crit" : pct >= 75 ? "warn" : "";
+    const title = v.label ? v.id + " " + v.label : v.id + (v.busType ? " (" + v.busType + ")" : "");
+    const capText = v.totalBytes > 0
+      ? fmtBytes(v.freeBytes) + " / " + fmtBytes(v.totalBytes)
+      : fmtBytes(v.indexedBytes) + " idx";
+    card.innerHTML =
+      '<div class="vol-top"><span class="vol-name" title="' + escapeHtml(title) + '">' + escapeHtml(title) + '</span>' +
+      (role ? '<span class="vol-role ' + role.cls + '">' + role.text + '</span>' : '') + '</div>' +
+      '<div class="vol-bar"><div class="vol-bar-fill ' + fillCls + '" style="width:' + pct + '%"></div></div>' +
+      '<div class="vol-sub"><span>' + capText + '</span><span class="vol-st ' + st.cls + '">' + st.text + '</span></div>';
+    card.addEventListener("click", () => { void selectVolume(v.id); });
+    bar.appendChild(card);
+  }
+
+  const hasPending = vols.some((v) => v.scanStatus !== "complete");
+  if (hasPending || scanState.scanning) {
+    const act = document.createElement("div");
+    act.className = "vol-actions";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "scan-btn";
+    btn.disabled = scanState.scanning;
+    btn.textContent = scanState.scanning
+      ? "Escaneando " + (scanState.activeVolId || "...") + "…"
+      : "Escanear todos";
+    btn.addEventListener("click", () => { void triggerScan({ all: true }); });
+    act.appendChild(btn);
+    bar.appendChild(act);
+  }
+}
+
 function renderLegend() {
   const box = document.getElementById("legendBox");
   const map = colorMode === "age" ? AGE_META : KIND_META;
@@ -625,7 +859,27 @@ function renderCrumbs() {
     }
     bar.appendChild(btn);
   });
-  meta.textContent = view.nodes.length + " elementos · " + fmtBytes(view.totalBytes);
+  meta.innerHTML = "";
+  const infoSpan = document.createElement("span");
+  if (scanState.scanning && scanState.progress) {
+    infoSpan.textContent =
+      "⟳ Escaneando " + (scanState.activeVolId || "") + " · " +
+      scanState.progress.dirsScanned.toLocaleString() + " dirs · " +
+      scanState.progress.filesScanned.toLocaleString() + " archivos · " +
+      fmtBytes(scanState.progress.totalBytes);
+  } else {
+    infoSpan.textContent = view.nodes.length + " elementos · " + fmtBytes(view.totalBytes);
+  }
+  meta.appendChild(infoSpan);
+  const activeVol = activeVolumeSummary();
+  if (activeVol && activeVol.scanStatus === "partial" && !scanState.scanning) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "scan-btn";
+    btn.textContent = "Escanear " + activeVol.id + " completo";
+    btn.addEventListener("click", () => { void triggerScan({ volId: activeVol.id }); });
+    meta.appendChild(btn);
+  }
 }
 
 function renderStage() {
@@ -635,6 +889,36 @@ function renderStage() {
   const view = currentView();
   const displayNodes = prepareDisplayNodes(view.nodes);
   if (!displayNodes.length) {
+    stage.className = "stage is-empty";
+    const vol = activeVolumeSummary();
+    if (vol) {
+      const pct = Math.min(100, Math.round(vol.usedPct || 0));
+      const fillCls = vol.alert || pct >= 85 ? "crit" : pct >= 75 ? "warn" : "";
+      const isThisScanning = scanState.scanning && scanState.activeVolId === vol.id;
+      const progText = isThisScanning && scanState.progress
+        ? scanState.progress.dirsScanned.toLocaleString() + " carpetas · " +
+          scanState.progress.filesScanned.toLocaleString() + " archivos · " +
+          fmtBytes(scanState.progress.totalBytes) + " · " + scanState.progress.currentPath
+        : "";
+      const card = document.createElement("div");
+      card.className = "scan-card";
+      card.innerHTML =
+        '<h2>' + escapeHtml(vol.id + (vol.label ? " · " + vol.label : "")) + '</h2>' +
+        '<p>' + (vol.totalBytes > 0
+          ? fmtBytes(vol.usedBytes) + " usados · " + fmtBytes(vol.freeBytes) + " libres de " + fmtBytes(vol.totalBytes) + " (" + pct + "%)"
+          : "Volumen detectado sin datos indexados.") + '</p>' +
+        '<div class="vol-bar"><div class="vol-bar-fill ' + fillCls + '" style="width:' + pct + '%"></div></div>' +
+        '<p>Este disco ya está detectado en el perfil de hardware, pero todavía no tiene sus carpetas indexadas en <code>storage_index.db</code>. El escaneo es de solo lectura, baja prioridad y omite carpetas internas del sistema.</p>' +
+        (progText ? '<div class="scan-progress">' + escapeHtml(progText) + '</div>' : '') +
+        (scanState.error ? '<div class="scan-progress" style="color:var(--age-cold)">Error: ' + escapeHtml(scanState.error) + '</div>' : '') +
+        '<div><button id="scanVolBtn" class="scan-btn primary" type="button" ' + (scanState.scanning ? "disabled" : "") + '>' +
+          (isThisScanning ? "Escaneando " + escapeHtml(vol.id) + "…" : "Escanear " + escapeHtml(vol.id) + " ahora") +
+        '</button></div>';
+      stage.appendChild(card);
+      const sbtn = document.getElementById("scanVolBtn");
+      if (sbtn) sbtn.addEventListener("click", () => { void triggerScan({ volId: vol.id }); });
+      return;
+    }
     stage.innerHTML = '<div class="empty">No disk nodes found at this level.</div>';
     return;
   }
@@ -768,6 +1052,7 @@ function renderFooter() {
 }
 
 function renderAll() {
+  renderVolBar();
   renderLegend();
   renderCrumbs();
   renderStage();

@@ -24,7 +24,8 @@ import {
 	startDiskMapServer,
 } from "../src/ecosystem/disk/map.js";
 import { renderFloorplanHtml } from "../src/ecosystem/disk/map-template.js";
-import type { LiveSnapshot, OsAdapter } from "../src/ecosystem/types.js";
+import { getDefaultSystemSkipDirs, isVolumeRootPath } from "../src/ecosystem/disk/scan.js";
+import type { HardwareProfile, LiveSnapshot, OsAdapter } from "../src/ecosystem/types.js";
 import { buildWorkerSpawnEnv } from "../src/runner.js";
 import { createTuiState, reduceTuiState, renderAgentTui, type AgentTuiSnapshot } from "../src/tui.js";
 import { handleMcpMethod } from "../src/mcp-server.js";
@@ -783,6 +784,321 @@ test("Floorplan v2: classifyContentKind, single-child chain collapse, /children 
 			const decideJson = (await decide.json()) as { exclusionsAdded: Array<{ path: string }> };
 			assert.equal(decideJson.exclusionsAdded.length, 1);
 			assert.equal(decideJson.exclusionsAdded[0]?.path, "C:\\root\\onlyA\\onlyB\\sdk");
+		} finally {
+			await running.close();
+		}
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("getDefaultSystemSkipDirs anchors OS folders to volume roots without affecting user subdirs", () => {
+	assert.equal(isVolumeRootPath("C:\\", "win32"), true);
+	assert.equal(isVolumeRootPath("d:", "win32"), true);
+	assert.equal(isVolumeRootPath("C:\\Users\\demo", "win32"), false);
+	assert.equal(isVolumeRootPath("/", "linux"), true);
+	assert.equal(isVolumeRootPath("/home/demo", "linux"), false);
+
+	const winSkips = getDefaultSystemSkipDirs("C:\\", "win32");
+	assert.ok(winSkips.includes("C:\\Windows"));
+	assert.ok(winSkips.includes("C:\\System Volume Information"));
+	assert.ok(winSkips.includes("C:\\$RECYCLE.BIN"));
+	// Never bare "Windows" so project folders like src/windows are preserved.
+	assert.ok(!winSkips.includes("Windows"));
+	assert.deepEqual(getDefaultSystemSkipDirs("C:\\Users\\demo", "win32"), []);
+
+	const linuxSkips = getDefaultSystemSkipDirs("/", "linux");
+	assert.ok(linuxSkips.includes("/proc"));
+	assert.ok(linuxSkips.includes("/sys"));
+});
+
+test("Floorplan multi-volume payload, GET /payload filter, and allowlisted POST /scan security", async () => {
+	const home = makeTempHome("idu-s9-multivol-");
+	const now = Date.now();
+	const hardware: HardwareProfile = {
+		schemaVersion: 1,
+		capturedAt: new Date(now).toISOString(),
+		platform: "win32",
+		arch: "x64",
+		bootId: "test-boot",
+		cpu: {
+			vendor: "amd",
+			model: "Test CPU",
+			physicalCores: 6,
+			logicalCores: 12,
+			temperatureC: null,
+			temperatureReason: null,
+		},
+		memory: { totalBytes: 16 * 1024 ** 3, availableBytes: 8 * 1024 ** 3, usedPercent: 50 },
+		gpus: [],
+		volumes: [
+			{
+				id: "C:",
+				mount: "C:\\",
+				label: "System",
+				filesystem: "NTFS",
+				totalBytes: 500 * 1024 ** 3,
+				freeBytes: 80 * 1024 ** 3,
+				isSystem: true,
+				isRemovable: false,
+				isNetwork: false,
+				mediaType: "nvme",
+				mediaTypeReason: null,
+				busType: "NVMe",
+			},
+			{
+				id: "D:",
+				mount: "D:\\",
+				label: "Projects",
+				filesystem: "NTFS",
+				totalBytes: 500 * 1024 ** 3,
+				freeBytes: 300 * 1024 ** 3,
+				isSystem: false,
+				isRemovable: false,
+				isNetwork: false,
+				mediaType: "ssd",
+				mediaTypeReason: null,
+				busType: "SATA",
+			},
+			{
+				id: "G:",
+				mount: "G:\\",
+				label: "ColdVault",
+				filesystem: "NTFS",
+				totalBytes: 2000 * 1024 ** 3,
+				freeBytes: 1500 * 1024 ** 3,
+				isSystem: false,
+				isRemovable: true,
+				isNetwork: false,
+				mediaType: null,
+				mediaTypeReason: "unspecified_usb_enclosure",
+				busType: "USB",
+			},
+		],
+		volumeRoles: { primaryOs: "C:", fastScratch: "D:", coldVault: "G:" },
+		thresholds: {
+			ramAlertFraction: 0.9,
+			ramSustainedMs: 120000,
+			diskAlertFreeFraction: 0.15,
+			diskAlertMinFreeBytes: 40 * 1024 ** 3,
+			gpuTempAlertC: 85,
+		},
+	};
+
+	try {
+		const handle = openDiskIndex({ iduHome: home });
+		try {
+			// C: is partially indexed (Downloads only), D: is completely indexed (root), G: is unindexed.
+			upsertEntriesBatch(handle.db, [
+				{
+					volId: "C:",
+					path: "C:\\Users\\demo\\Downloads",
+					parentPath: "C:\\Users\\demo",
+					name: "Downloads",
+					entryType: "dir",
+					sizeBytes: 0,
+					allocBytes: 0,
+					mtimeMs: now,
+					atimeMs: now,
+					birthtimeMs: now,
+					nlink: 1,
+					ino: "1",
+					lastSeenMs: now,
+				},
+				{
+					volId: "C:",
+					path: "C:\\Users\\demo\\Downloads\\setup.exe",
+					parentPath: "C:\\Users\\demo\\Downloads",
+					name: "setup.exe",
+					entryType: "file",
+					sizeBytes: 100_000_000,
+					allocBytes: 100_000_000,
+					mtimeMs: now,
+					atimeMs: now,
+					birthtimeMs: now,
+					nlink: 1,
+					ino: "2",
+					lastSeenMs: now,
+				},
+				{
+					volId: "D:",
+					path: "D:\\Work",
+					parentPath: "D:\\",
+					name: "Work",
+					entryType: "dir",
+					sizeBytes: 0,
+					allocBytes: 0,
+					mtimeMs: now,
+					atimeMs: now,
+					birthtimeMs: now,
+					nlink: 1,
+					ino: "3",
+					lastSeenMs: now,
+				},
+				{
+					volId: "D:",
+					path: "D:\\Work\\bundle.zip",
+					parentPath: "D:\\Work",
+					name: "bundle.zip",
+					entryType: "file",
+					sizeBytes: 250_000_000,
+					allocBytes: 250_000_000,
+					mtimeMs: now,
+					atimeMs: now,
+					birthtimeMs: now,
+					nlink: 1,
+					ino: "4",
+					lastSeenMs: now,
+				},
+			]);
+			upsertScanState(handle.db, {
+				sectionPath: "C:\\Users\\demo\\Downloads",
+				volId: "C:",
+				status: "complete",
+				scannedAt: new Date(now).toISOString(),
+				dirsScanned: 1,
+				filesScanned: 1,
+				totalBytes: 100_000_000,
+				errorMessage: null,
+			});
+			upsertScanState(handle.db, {
+				sectionPath: "D:\\",
+				volId: "D:",
+				status: "complete",
+				scannedAt: new Date(now).toISOString(),
+				dirsScanned: 1,
+				filesScanned: 1,
+				totalBytes: 250_000_000,
+				errorMessage: null,
+			});
+		} finally {
+			handle.close();
+		}
+
+		// Drive-root drill-down works on Windows root "D:\" and collapses single-child "Work"
+		const dRootChildren = queryDirectoryChildren("D:\\", {
+			iduHome: home,
+			primaryOsVolId: "C:",
+			platform: "win32",
+			now: () => now,
+		});
+		assert.deepEqual(dRootChildren.collapsedSegments, ["Work"]);
+		assert.equal(dRootChildren.nodes.length, 1);
+		assert.equal(dRootChildren.nodes[0]?.label, "bundle.zip");
+
+		const allPayload = await buildDiskMapPayload({
+			iduHome: home,
+			focus: "all",
+			hardware,
+			platform: "win32",
+			now: () => now,
+		});
+		assert.equal(allPayload.volumes.length, 3);
+		assert.equal(allPayload.machineTotals.volumeCount, 3);
+		assert.equal(allPayload.machineTotals.indexedVolumeCount, 2);
+		const volC = allPayload.volumes.find((v) => v.id === "C:")!;
+		const volD = allPayload.volumes.find((v) => v.id === "D:")!;
+		const volG = allPayload.volumes.find((v) => v.id === "G:")!;
+		assert.equal(volC.role, "primary_os");
+		assert.equal(volC.scanStatus, "partial");
+		assert.equal(volD.role, "fast_scratch");
+		assert.equal(volD.scanStatus, "complete");
+		assert.equal(volG.role, "cold_vault");
+		assert.equal(volG.scanStatus, "unindexed");
+
+		const scannedVolumes: string[] = [];
+		const running = await startDiskMapServer({
+			iduHome: home,
+			focus: "all",
+			hardware,
+			platform: "win32",
+			openBrowser: false,
+			idleTimeoutMs: 15_000,
+			now: () => now,
+			scanVolumeFn: async (vol, _signal, onProgress) => {
+				scannedVolumes.push(vol.id);
+				onProgress({ dirsScanned: 2, filesScanned: 5, totalBytes: 1024, currentPath: vol.mount });
+				return {
+					sectionPath: vol.mount,
+					volId: vol.id,
+					status: "complete",
+					dirsScanned: 2,
+					filesScanned: 5,
+					totalBytes: 1024,
+				};
+			},
+		});
+		try {
+			const html = await (await fetch(running.url)).text();
+			assert.ok(html.includes('id="volbar"'));
+			assert.ok(html.includes('fetch("/payload?"'));
+			assert.ok(html.includes('fetch("/scan"'));
+			const token = html.match(/const ACTION_TOKEN = "([a-f0-9]+)"/)![1];
+
+			// GET /payload?vol=D: filters strictly to D:
+			const unauthPayload = await fetch(`http://127.0.0.1:${running.port}/payload?vol=D:`);
+			assert.equal(unauthPayload.status, 403);
+			const dPayloadRes = await fetch(`http://127.0.0.1:${running.port}/payload?vol=D:&focus=all`, {
+				headers: { "X-Idu-Action-Token": token },
+			});
+			assert.equal(dPayloadRes.status, 200);
+			const dPayload = (await dPayloadRes.json()) as {
+				volId: string | null;
+				nodes: Array<{ volId: string; label: string }>;
+			};
+			assert.equal(dPayload.volId, "D:");
+			assert.ok(dPayload.nodes.length >= 1);
+			assert.ok(dPayload.nodes.every((n) => n.volId === "D:"));
+
+			// POST /scan security checks: cross-origin rejected, unlisted volume rejected
+			const badOrigin = await fetch(`http://127.0.0.1:${running.port}/scan`, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Origin: "https://evil.example",
+					"X-Idu-Action-Token": token,
+				},
+				body: JSON.stringify({ volId: "G:" }),
+			});
+			assert.equal(badOrigin.status, 403);
+
+			const badVol = await fetch(`http://127.0.0.1:${running.port}/scan`, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Origin: `http://127.0.0.1:${running.port}`,
+					"X-Idu-Action-Token": token,
+				},
+				body: JSON.stringify({ volId: "Z:" }),
+			});
+			assert.equal(badVol.status, 400);
+
+			// Valid POST /scan for unindexed volume G:
+			const okScan = await fetch(`http://127.0.0.1:${running.port}/scan`, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Origin: `http://127.0.0.1:${running.port}`,
+					"X-Idu-Action-Token": token,
+				},
+				body: JSON.stringify({ volId: "G:" }),
+			});
+			assert.equal(okScan.status, 202);
+
+			// Poll /scan-status until done
+			for (let i = 0; i < 20; i++) {
+				const stRes = await fetch(`http://127.0.0.1:${running.port}/scan-status`, {
+					headers: { "X-Idu-Action-Token": token },
+				});
+				assert.equal(stRes.status, 200);
+				const st = (await stRes.json()) as { scanning: boolean; completed: string[] };
+				if (!st.scanning) {
+					assert.deepEqual(st.completed, ["G:"]);
+					break;
+				}
+				await new Promise((r) => setTimeout(r, 20));
+			}
+			assert.deepEqual(scannedVolumes, ["G:"]);
 		} finally {
 			await running.close();
 		}

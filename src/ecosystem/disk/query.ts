@@ -42,6 +42,7 @@ export interface LargestDirectoriesResult {
 export interface QueryLargestOptions {
 	limit?: number;
 	minBytes?: number;
+	volId?: string;
 }
 
 export type KnownFolderKind = "desktop" | "downloads" | "documents";
@@ -339,11 +340,13 @@ export function queryLargestDirectories(
 ): LargestDirectoriesResult {
 	const limit = options.limit ?? 20;
 	const minBytes = options.minBytes ?? 0;
+	const volFilter = options.volId ? options.volId.trim().toLowerCase() : null;
 	const { dirs, agg } = buildRollup(db);
 	const sections = loadSections(db);
 
 	const directories: LargestDirectory[] = [];
 	for (const [key, info] of dirs) {
+		if (volFilter && info.volId.trim().toLowerCase() !== volFilter) continue;
 		const bucket = agg.get(key);
 		if (!bucket || bucket.sizeBytes < minBytes) continue;
 		directories.push({
