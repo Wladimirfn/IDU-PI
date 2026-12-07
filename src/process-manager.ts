@@ -31,7 +31,7 @@ import {
 	shouldCountTurn,
 } from "./session-policy.js";
 import { aliasToUuid, findOwnerSessionEntry, getSessionKey, isUuid } from "./session-ids.js";
-import { extractCleanSummary } from "./summary.js";
+import { extractCleanSummary, extractSummaryOutcome } from "./summary.js";
 import { buildWorkerArgs, checkCliAvailable, unwrapCmdExecutable } from "./cmdline.js";
 import { extractUsage } from "./usage.js";
 import { redactSecretsInText } from "./security-scan.js";
@@ -642,9 +642,26 @@ export class CrossCliProcessManager {
 
 				if (recoveredCode !== null) {
 					record.exitCode = recoveredCode;
-					record.status = recoveredCode === 0 ? "completed" : "failed";
-					const clean = extractCleanSummary(logText, record.profile?.harness || "");
-					record.resultSummary = clean || `Process exited with code ${recoveredCode}`;
+					const recoveredOutcome = extractSummaryOutcome(logText, record.profile?.harness || "", {
+						task: record.request?.task,
+					});
+					const clean = redactSecretsInText(recoveredOutcome.summary);
+					if (recoveredOutcome.protocolError) {
+						const safeProtoErr = redactSecretsInText(recoveredOutcome.protocolError);
+						record.status = "failed";
+						record.anomalyCode = recoveredOutcome.anomalyCode;
+						record.error = record.error ? `${record.error}; ${safeProtoErr}` : safeProtoErr;
+						record.resultSummary = clean || safeProtoErr;
+					} else if (recoveredCode === 0 && recoveredOutcome.emptyOutput) {
+						const emptyMsg = "Worker exited 0 without producing any assistant output";
+						record.status = "failed";
+						record.anomalyCode = "EMPTY_TERMINAL_RESULT";
+						record.error = record.error || emptyMsg;
+						record.resultSummary = emptyMsg;
+					} else {
+						record.status = recoveredCode === 0 ? "completed" : "failed";
+						record.resultSummary = clean || `Process exited with code ${recoveredCode}`;
+					}
 					// Persist usage here too, not only in buildResult. This is the
 					// recovery path for a worker that died before the normal
 					// completion handler ran, and without it the numbers would
@@ -902,10 +919,22 @@ export class CrossCliProcessManager {
 			lastActivityAt: record.lastActivityAt,
 			bytesEmitted: record.bytesEmitted,
 			...(record.health ? { health: record.health } : {}),
+			...(record.anomalyCode ? { anomalyCode: record.anomalyCode } : {}),
 		};
 		if (record.resourceFootprint) res.resourceFootprint = record.resourceFootprint;
 		if (record.admission) res.admission = record.admission;
-		const memoryCandidates = extractMemoryCandidates(cleanSummary || safeStdout);
+		const memoryCandidates = extractMemoryCandidates(cleanSummary || safeStdout).map((candidate) => ({
+			...candidate,
+			provenance: {
+				runId: record.runId,
+				profile: record.request.profile,
+				harness: record.profile.harness,
+				...(record.profile.model ? { model: record.profile.model } : {}),
+				...(record.request.workingDir ? { workingDir: record.request.workingDir } : {}),
+				capturedAt: record.completedAt || new Date().toISOString(),
+				trustLevel: "untrusted_worker_candidate" as const,
+			},
+		}));
 		if (memoryCandidates.length > 0) res.memoryCandidates = memoryCandidates;
 		if (usage.captured) res.usage = usage;
 		if (verbose) {

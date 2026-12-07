@@ -108,5 +108,5 @@ export function checkSessionHarnessAffinity(
  * accepted. Pure, so it is directly unit-testable.
  */
 export function shouldCountTurn(exitCode: number | null, status: string): boolean {
-	return exitCode === 0 && status !== "timeout";
+	return exitCode === 0 && status === "completed";
 }

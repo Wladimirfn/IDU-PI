@@ -11,7 +11,7 @@ import {
 	existsSync,
 } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { IDU_HOME } from "./config.js";
 import type { RunnerSpec, RunRecord, SessionTreeEntry } from "./types.js";
@@ -23,12 +23,13 @@ import {
 import { killProcessTree, sampleProcessRssBytes } from "./process-utils.js";
 import { shouldCountTurn, canonicalHarnessName } from "./session-policy.js";
 import { getSessionKey, extractNativeSessionId } from "./session-ids.js";
-import { extractCleanSummary } from "./summary.js";
+import { extractSummaryOutcome } from "./summary.js";
 import { extractUsage } from "./usage.js";
 import { redactSecretsInText } from "./security-scan.js";
 import { errorMessage } from "./errors.js";
 import { DISK_SYNC_INTERVAL_MS, STARTUP_GRACE_MS } from "./timeouts.js";
 import { NAN_BASE_URL, resolveNanApiKey } from "./nan-auth.js";
+import { captureProcessIdentity } from "./ecosystem/handshake.js";
 import {
 	addClaim,
 	endSession,
@@ -115,29 +116,16 @@ export function buildWorkerSpawnEnv(
 				const primaryPathKey = pathKeys[0] ?? "PATH";
 				const currentPath = pathKeys.map((k) => merged[k]).find((v) => Boolean(v)) ?? "";
 
-				let realBin = merged.ENGRAM_BIN?.trim();
-				if (!realBin || resolve(realBin).toLowerCase().startsWith(normShimDir)) {
-					try {
-						const lookupCmd = process.platform === "win32" ? "where" : "which";
-						const lookupArg = process.platform === "win32" ? "engram.exe" : "engram";
-						const candidates = execFileSync(lookupCmd, [lookupArg], {
-							stdio: ["ignore", "pipe", "ignore"],
-							env: merged,
-							windowsHide: true,
-						})
-							.toString("utf8")
-							.split(/\r?\n/)
-							.map((line) => line.trim())
-							.filter(Boolean);
-						realBin = candidates.find(
-							(cand) => !resolve(cand).toLowerCase().startsWith(normShimDir),
-						);
-					} catch {
-						realBin = undefined;
-					}
+				// Only forward IDU_REAL_ENGRAM_BIN when the host explicitly supplied an
+				// out-of-PATH ENGRAM_BIN; otherwise let the shim resolve `engram` on
+				// stripped PATH so we do not needlessly hand the unshimmed binary path
+				// to shell-capable workers.
+				const explicitRealBin = merged.ENGRAM_BIN?.trim();
+				if (explicitRealBin && !resolve(explicitRealBin).toLowerCase().startsWith(normShimDir)) {
+					merged.IDU_REAL_ENGRAM_BIN = explicitRealBin;
+				} else {
+					delete merged.IDU_REAL_ENGRAM_BIN;
 				}
-
-				merged.IDU_REAL_ENGRAM_BIN = realBin || (process.platform === "win32" ? "engram.exe" : "engram");
 				merged.IDU_ENGRAM_SHIM_DIR = shimDir;
 				merged.ENGRAM_BIN = shimBin;
 
@@ -262,12 +250,17 @@ async function runDaemon(): Promise<void> {
 			/* registry unavailable: worker execution proceeds */
 		}
 	};
-	const claimEcosystemProcess = (): void => {
+	const claimEcosystemProcess = async (pid?: number, suffix?: string): Promise<void> => {
 		try {
+			const identity =
+				typeof pid === "number" && pid > 0
+					? (await captureProcessIdentity(pid)) ?? undefined
+					: undefined;
 			const claim = addClaim({
 				sessionId: spec.sessionId,
 				kind: "process",
-				purpose: `idu-worker:${ecosystemProfile}`,
+				purpose: suffix ? `idu-worker:${ecosystemProfile}:${suffix}` : `idu-worker:${ecosystemProfile}`,
+				...(identity ? { identity } : {}),
 			});
 			ecosystemClaimIds.push(claim.claimId);
 		} catch {
@@ -285,7 +278,7 @@ async function runDaemon(): Promise<void> {
 		}
 	};
 	registerEcosystemSession();
-	claimEcosystemProcess();
+	void claimEcosystemProcess(runnerPid, "runner");
 
 	let logFd: number;
 	try {
@@ -347,7 +340,7 @@ async function runDaemon(): Promise<void> {
 	}
 
 	const childPid = child.pid;
-	if (childPid) claimEcosystemProcess();
+	if (childPid) void claimEcosystemProcess(childPid, "child");
 	record.pid = childPid;
 	record.status = "running";
 	writeSessionRecordAtomic(spec.sessionPath, record);
@@ -437,13 +430,26 @@ async function runDaemon(): Promise<void> {
 			// best effort
 		}
 
-		const cleanSummary = redactSecretsInText(extractCleanSummary(fullOutput, spec.harness));
+		const summaryOutcome = extractSummaryOutcome(fullOutput, spec.harness, {
+			task: record.request?.task,
+		});
+		const cleanSummary = redactSecretsInText(summaryOutcome.summary);
 		if (record.status !== "timeout") {
-			record.resultSummary =
-				cleanSummary ||
-				(exitCode === 0
-					? "Task completed successfully"
-					: `Process exited with code ${exitCode}`);
+			if (summaryOutcome.protocolError) {
+				const safeProtocolError = redactSecretsInText(summaryOutcome.protocolError);
+				record.status = "failed";
+				record.anomalyCode = summaryOutcome.anomalyCode;
+				record.error = record.error ? `${record.error}; ${safeProtocolError}` : safeProtocolError;
+				record.resultSummary = cleanSummary || safeProtocolError;
+			} else if (exitCode === 0 && summaryOutcome.emptyOutput) {
+				const emptyMsg = "Worker exited 0 without producing any assistant output";
+				record.status = "failed";
+				record.anomalyCode = "EMPTY_TERMINAL_RESULT";
+				record.error = record.error || emptyMsg;
+				record.resultSummary = emptyMsg;
+			} else {
+				record.resultSummary = cleanSummary || `Process exited with code ${exitCode}`;
+			}
 		}
 
 		// Persist token usage alongside the summary. This is the normal

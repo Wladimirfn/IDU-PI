@@ -313,9 +313,11 @@ test("matchesExpectedFile precision and runPostflight records audit decision", a
 	const { matchesExpectedFile, runPostflight } = await import("../src/quality.js");
 	const { listDecisions } = await import("../src/decision-ledger.js");
 
-	// 1. Precision matches
+	// 1. Precision matches (strict: bare basename does NOT wildcard into subdirs; explicit globs work)
 	assert.equal(matchesExpectedFile("src/quality.ts", "src/quality.ts"), true);
-	assert.equal(matchesExpectedFile("src/quality.ts", "quality.ts"), true);
+	assert.equal(matchesExpectedFile("src/quality.ts", "quality.ts"), false);
+	assert.equal(matchesExpectedFile("quality.ts", "quality.ts"), true);
+	assert.equal(matchesExpectedFile("src/quality.ts", "src/*.ts"), true);
 	assert.equal(matchesExpectedFile("src/quality.ts", "src/"), true);
 	assert.equal(matchesExpectedFile("src/mcp-server.ts", "src/quality.ts"), false);
 	assert.equal(matchesExpectedFile("src", "src/quality.ts"), false);

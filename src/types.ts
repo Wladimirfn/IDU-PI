@@ -124,11 +124,22 @@ export interface DelegateRequest {
 	allowEngramWrite?: boolean;
 }
 
+export interface MemoryCandidateProvenance {
+	runId: string;
+	profile: string;
+	harness: string;
+	model?: string;
+	workingDir?: string;
+	capturedAt: string;
+	trustLevel: "untrusted_worker_candidate";
+}
+
 export interface MemoryCandidate {
 	title: string;
 	type: string;
 	content: string;
 	topic_key?: string;
+	provenance?: MemoryCandidateProvenance;
 }
 
 /**
@@ -171,6 +182,11 @@ export interface UsageReport {
 	incomplete: boolean;
 }
 
+export type ProtocolAnomalyCode =
+	| "HARNESS_ERROR_ENVELOPE"
+	| "MALFORMED_TOOL_CALL_TEXT"
+	| "EMPTY_TERMINAL_RESULT";
+
 export interface DelegateResult {
 	runId: string;
 	sessionId: string;
@@ -201,6 +217,8 @@ export interface DelegateResult {
 	waitTimedOut?: boolean;
 	/** Liveness health classification observed when returning status/wait snapshot. */
 	health?: RunRecord["health"];
+	/** Structured protocol anomaly detected even when the subprocess exited 0. */
+	anomalyCode?: ProtocolAnomalyCode;
 	/** Structured Engram memory proposals returned by a read-only-memory worker for orchestrator review. */
 	memoryCandidates?: MemoryCandidate[];
 	usage?: UsageReport;
@@ -239,6 +257,8 @@ export interface RunRecord {
 	logPath: string;
 	resultSummary?: string;
 	error?: string;
+	/** Structured protocol anomaly detected during runner finalization or status recovery. */
+	anomalyCode?: ProtocolAnomalyCode;
 	lastActivityAt?: string;
 	bytesEmitted?: number;
 	secondsSinceLastActivity?: number;
