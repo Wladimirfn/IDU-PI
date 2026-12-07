@@ -52,6 +52,8 @@ try {
 
 const registered = server.TOOLS.map((tool) => tool.name).sort();
 const handled = Object.keys(handlers.TOOL_HANDLERS).sort();
+const legacyAliases = server.LEGACY_TOOL_ALIASES ?? {};
+const legacyKeys = Object.keys(legacyAliases).sort();
 
 if (registered.length === 0 || handled.length === 0) {
 	console.error(
@@ -63,10 +65,14 @@ if (registered.length === 0 || handled.length === 0) {
 
 const unhandled = registered.filter((name) => !handled.includes(name));
 const orphanHandlers = handled.filter((name) => !registered.includes(name));
+const danglingAliases = legacyKeys.filter((k) => !registered.includes(legacyAliases[k]?.tool));
+const collidingAliases = legacyKeys.filter((k) => registered.includes(k));
 
 console.log(
 	`[tool-handlers] registered: ${registered.length} | handlers: ${handled.length} | ` +
-		`unhandled: ${unhandled.length} | orphan-handlers: ${orphanHandlers.length}`,
+		`legacy-aliases: ${legacyKeys.length} | unhandled: ${unhandled.length} | ` +
+		`orphan-handlers: ${orphanHandlers.length} | dangling-aliases: ${danglingAliases.length} | ` +
+		`colliding-aliases: ${collidingAliases.length}`,
 );
 
 let failed = false;
@@ -84,6 +90,20 @@ if (orphanHandlers.length > 0) {
 	console.error(
 		`\n[tool-handlers] FAIL: ${orphanHandlers.length} handler(s) name a tool that is not registered.\n` +
 			`That code is unreachable:\n  ${orphanHandlers.join("\n  ")}`,
+	);
+	failed = true;
+}
+
+if (danglingAliases.length > 0) {
+	console.error(
+		`\n[tool-handlers] FAIL: ${danglingAliases.length} legacy alias(es) point to a non-existent tool:\n  ${danglingAliases.map((k) => `${k} -> ${legacyAliases[k]?.tool}`).join("\n  ")}`,
+	);
+	failed = true;
+}
+
+if (collidingAliases.length > 0) {
+	console.error(
+		`\n[tool-handlers] FAIL: ${collidingAliases.length} legacy alias(es) collide with canonical TOOLS names:\n  ${collidingAliases.join("\n  ")}`,
 	);
 	failed = true;
 }

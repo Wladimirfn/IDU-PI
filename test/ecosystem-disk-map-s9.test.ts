@@ -510,6 +510,31 @@ test("MCP tool #18 idu_machine_disk_map exports compact JSON payload in export_o
 		assert.equal(parsed.ok, true);
 		assert.equal(parsed.mode, "export");
 		assert.ok(parsed.payload.nodes.some((n) => n.label === "archive.tar"));
+
+		// Canonical 7-tool path: idu_machine_inspect(action: "disk_map") + disk_query
+		const canonicalMap = (await handleMcpMethod("tools/call", {
+			name: "idu_machine_inspect",
+			arguments: { action: "disk_map", focus: "cold", cold_days: 180, export_only: true },
+		})) as { isError?: boolean; content: Array<{ text: string }> };
+		assert.notEqual(canonicalMap.isError, true, canonicalMap.content[0]?.text);
+		const canonicalParsed = JSON.parse(canonicalMap.content[0]!.text) as {
+			ok: boolean;
+			payload: { nodes: Array<{ label: string }> };
+		};
+		assert.equal(canonicalParsed.ok, true);
+		assert.ok(canonicalParsed.payload.nodes.some((n) => n.label === "archive.tar"));
+
+		const queryRes = (await handleMcpMethod("tools/call", {
+			name: "idu_machine_inspect",
+			arguments: { action: "disk_query", focus: "cold", cold_days: 180 },
+		})) as { isError?: boolean; content: Array<{ text: string }> };
+		assert.notEqual(queryRes.isError, true, queryRes.content[0]?.text);
+		const queryParsed = JSON.parse(queryRes.content[0]!.text) as {
+			ok: boolean;
+			coldCandidates: { candidates: Array<{ path: string }> };
+		};
+		assert.equal(queryParsed.ok, true);
+		assert.equal(queryParsed.coldCandidates.candidates.length, 1);
 	} finally {
 		if (prevHome === undefined) delete process.env.IDU_HOME;
 		else process.env.IDU_HOME = prevHome;

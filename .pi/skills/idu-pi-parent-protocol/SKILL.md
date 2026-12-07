@@ -2,8 +2,8 @@
 name: idu-pi-parent-protocol
 description: |
   Defines the IDU-PI orchestrator protocol: workspace status, preflight/postflight,
-  consultative delegation across a role-based agent fleet, quota checks, and the 18
-  MCP tools. Use whenever the user mentions idu-pi, supervisor, preflight, postflight,
+  consultative delegation across a role-based agent fleet, quota checks, and the 7
+  permission-bounded MCP tools. Use whenever the user mentions idu-pi, supervisor, preflight, postflight,
   worker delegation, or asks the orchestrator (Claude Code, OpenCode, Pi, Codex,
   Antigravity, Command Code) to manage tasks with the IDU Cross-CLI harness.
 ---
@@ -44,45 +44,35 @@ The IDU-PI MCP server exposes the same tool surface per harness. The table lists
 
 | Harness | Prefix | Example |
 |---|---|---|
-| Pi CLI | `mcp__idu-pi__` | `mcp__idu-pi__idu_status` |
-| Claude Code | `mcp__idu-pi__` | `mcp__idu-pi__idu_status` |
-| Codex | `mcp__idu-pi__` | `mcp__idu-pi__idu_status` |
-| Command Code | `mcp__idu-pi__` | `mcp__idu-pi__idu_status` |
-| OpenCode | `idu-pi_` | `idu-pi_idu_status` |
-| Antigravity | `mcp_idu-pi_` (eager) or `call_mcp_tool(server:"idu-pi", tool:"<base>")` (lazy) | `mcp_idu-pi_idu_status` |
+| Pi CLI | `mcp__idu-pi__` | `mcp__idu-pi__idu_project` |
+| Claude Code | `mcp__idu-pi__` | `mcp__idu-pi__idu_project` |
+| Codex | `mcp__idu-pi__` | `mcp__idu-pi__idu_project` |
+| Command Code | `mcp__idu-pi__` | `mcp__idu-pi__idu_project` |
+| OpenCode | `idu-pi_` | `idu-pi_idu_project` |
+| Antigravity | `mcp_idu-pi_` (eager) or `call_mcp_tool(server:"idu-pi", tool:"<base>")` (lazy) | `mcp_idu-pi_idu_project` |
 
-## Canonical Tool Catalog (18 Tools)
+## Canonical Tool Catalog (7 Permission-Bounded Tools)
 
 | Base Tool | Purpose | Required | Key optional |
 |---|---|---|---|
-| `idu_status` | Workspace `cwd`, git branch, clean/dirty tree, active fleet, idu home. | none | `project_path` |
-| `idu_project_status` | Alias of `idu_status`. | none | `project_path` |
-| `idu_preflight` | Change risk, dirty tree, blast radius before modifying code. | `request` | `expected_files`, `change_mode` (`additive\|refactor\|modification\|destructive`), `working_dir` |
-| `idu_postflight` | Verifies observed git diffs against expected files. | `task_id`, `expected_files` | `working_dir` |
-| `idu_decision_record` | Records a durable decision in the ledger. | `project_id`, `decision`, `decided_by`, `target_kind`, `target_id` | `rationale`, `profile_ref` |
-| `idu_decision_list` | Recent ledger decisions. | none | `project_id`, `limit` |
-| `idu_delegate` | Spawns one CLI worker with `IDU_WORKER=true`. | `task`, `profile` | `fleet`, `async`, `working_dir`, `context_files`, `session_id`, `parent_session_id`, `fork`, `timeout_ms`, `verbose` |
-| `idu_delegate_parallel` | Spawns several workers concurrently (always async). | `tasks` | `fleet` |
-| `idu_worker_status` | Real-time status, duration, health, recent logs. | `run_id` | — |
-| `idu_worker_wait` | Blocks until a worker finishes without killing it. | `run_id` | `timeout_ms`, `verbose` |
-| `idu_worker_result` | Full output, summary and log path of a finished worker. | `run_id` | `verbose` |
-| `idu_session_list` | Tracked cross-cli sessions (id, parent, timestamps). | none | — |
-| `idu_capabilities` | Detected CLIs + resolved fleet profiles (default, active, project-bound, or explicit `fleet`). | none | `fleet`, `project_path`, `only_quota`, `include_quota`, `fresh_quota` |
-| `idu_arbitrate` | Decision arbitration: Kev local → Jev cloud (SOM) → deterministic fallback. | `options` | `state_summary`, `threshold`, `offline` |
-| `idu_machine_status` | Machine ecosystem: hardware, live RAM/GPU, sessions, 8-tier process classification, residuals, ports. | none | `include`, `project_path`, `fresh` |
-| `idu_machine_claim` | Session check-in and process/port/artifact leases so other agents see ownership. | `action` | `session_id`, `kind`, `claim_id`, `pid`, `port`, `path`, `purpose`, `regenerable`, `ttl_ms`, `stop_hint` |
-| `idu_machine_reap` | Expiring reap plan and identity-revalidated safe reclamation of residual processes. | `mode` | `plan_token`, `include`, `scope` |
-| `idu_machine_disk_map` | RAM-only Floorplan HTML disk map (`127.0.0.1`, zero temp files, 3m auto-close) or compact JSON export for ambiguous disk nodes. | none | `focus`, `node_ids`, `cold_days`, `open_browser`, `export_only`, `idle_timeout_ms` |
+| `idu_project` | Read-only project & safety checks (`status`, `preflight`, `postflight`, `capabilities`, `sessions`). | `action` | `project_path`, `working_dir`, `request`, `expected_files`, `change_mode`, `task_id`, `fleet`, `include_quota`, `only_quota`, `fresh_quota` |
+| `idu_worker` | Read-only worker lifecycle (`status`, `wait`, `result`). | `action` | `run_id`, `timeout_ms`, `verbose` |
+| `idu_delegate` | Execution: spawn one (`run`) or concurrent (`parallel`) CLI workers with `IDU_WORKER=true`. | `action` | `task`, `profile`, `tasks`, `fleet`, `working_dir`, `async`, `timeout_ms`, `context_files`, `verbose`, `session_id`, `parent_session_id`, `fork`, `force` |
+| `idu_decide` | Governance & arbitration (`record`, `list`, `arbitrate`). | `action` | `project_id`, `decision`, `decided_by`, `target_kind`, `target_id`, `rationale`, `profile_ref`, `limit`, `options`, `state_summary`, `threshold`, `offline`, `working_dir` |
+| `idu_machine_inspect` | Read-only machine ecosystem (`status`, `reap_plan`, `disk_map`, `disk_query`, `startup_audit`). | `action` | `include`, `project_path`, `fresh`, `scope`, `focus`, `node_ids`, `cold_days`, `open_browser`, `export_only`, `idle_timeout_ms` |
+| `idu_machine_lease` | Benign machine bookkeeping (`register`, `heartbeat`, `claim`, `release`). | `action` | `session_id`, `kind`, `claim_id`, `pid`, `port`, `path`, `purpose`, `regenerable`, `ttl_ms`, `stop_hint` |
+| `idu_machine_reap` | Destructive two-phase reclamation (`apply`, `disk_apply`). | `action` | `plan_token`, `include` |
 
 Parameter names are exact and the schema rejects unknown ones. `request` is not `task`;
 `profile` is not `--profile`. The worker id is `runId` (camelCase) from `idu_delegate` but
-`run_id` (snake_case) in the worker tools.
+`run_id` (snake_case) in `idu_worker`. Legacy single-action names remain silently routed in
+`tools/call` for backwards compatibility without adding tokens to `tools/list`.
 
 ## Agent Fleet Matrix (model-agnostic role slots + named fleets)
 
-Profiles are organized by **role** using model-agnostic slot IDs (`work-1..3`, `audit-1..5`, etc.) so swapping a model or terminal never makes a slot name stale (legacy aliases like `work-mimo` still resolve as fallback). Multiple named **fleet profiles** (`~/.idu/fleets/<name>.json`, e.g. `perfil-1`, `perfil-20`) let different projects or orchestrators run separate model configurations simultaneously: pass `fleet: "<name>"` to `idu_capabilities` / `idu_delegate` / `idu_delegate_parallel`, bind a project with `idu-pi fleet bind <name>`, or switch the active fleet with `idu-pi fleet use <name>`.
+Profiles are organized by **role** using model-agnostic slot IDs (`work-1..3`, `audit-1..5`, etc.) so swapping a model or terminal never makes a slot name stale (legacy aliases like `work-mimo` still resolve as fallback). Multiple named **fleet profiles** (`~/.idu/fleets/<name>.json`, e.g. `perfil-1`, `perfil-20`) let different projects or orchestrators run separate model configurations simultaneously: pass `fleet: "<name>"` to `idu_project(action: "capabilities")` or `idu_delegate`, bind a project with `idu-pi fleet bind <name>`, or switch the active fleet with `idu-pi fleet use <name>`.
 
-`idu_capabilities` returns the **effective** set for the resolved fleet (`explicit fleet > IDU_FLEET > project-local .idu/ > project binding > active fleet > ~/.idu/profiles.json`). A fleet can opt out of built-in defaults with `"replaceDefaults": true`. Always treat the effective list as authoritative — if a slot is not there, it is not delegable.
+`idu_project(action: "capabilities")` returns the **effective** set for the resolved fleet (`explicit fleet > IDU_FLEET > project-local .idu/ > project binding > active fleet > ~/.idu/profiles.json`). A fleet can opt out of built-in defaults with `"replaceDefaults": true`. Always treat the effective list as authoritative — if a slot is not there, it is not delegable.
 
 | Role | Canonical Slots (current CLI · model in default fleet) |
 |---|---|
@@ -99,7 +89,7 @@ Profiles are organized by **role** using model-agnostic slot IDs (`work-1..3`, `
 
 `DEFAULT_PROFILES` ships this exact 26-agent fleet (`replaceDefaults: true`), and `idu-pi setup profiles-init` (called by `scripts/install.mjs`) seeds `~/.idu/profiles.json` when absent. `effort` is an optional profile field (`off | low | medium | high | xhigh | max`), translated per CLI or falling back to CLI config/slug variants.
 
-**Arbitration is a tool, not a role.** Call `idu_arbitrate` to choose among options you
+**Arbitration is a tool, not a role.** Call `idu_decide(action: "arbitrate")` to choose among options you
 already formulated, without spawning a CLI:
 `options: ["a: description", "b: description"]` plus optional `state_summary`. When it
 returns `requiresHumanReview: false`, proceed without asking the user. Never use it for
@@ -127,12 +117,12 @@ When the user asks to review, update, or optimize `idupi` agents/models/CLIs (fo
 
 1. **Discover & Propose first (zero spend)**: run `idu-pi optimize --json` (or scoped with `--roles Trabajo,Exploración`). This inspects installed CLIs, active plans/quotas vs metered APIs, live `/v1/models` endpoints in memory, and Artificial Analysis metrics (quality, coding, speed, cost) to produce a shortlist + estimated USD cost and plan calls.
 2. **Consult the user before spending tokens**: show the shortlist, role concepts, estimated cost/time, and ask the user for confirmation (and any role/model adjustments) **before** running `idu-pi optimize --run-bench --json`.
-3. **Present measured results before applying**: after `--run-bench` finishes, present the empirical latency, tokens, cost, pass rate, and exact recommended `harness`/`model` changes per profile, ask the user to confirm or tweak, and only then apply with `idu-pi optimize --apply` (or targeted profile updates) and record the change via `idu_decision_record`.
+3. **Present measured results before applying**: after `--run-bench` finishes, present the empirical latency, tokens, cost, pass rate, and exact recommended `harness`/`model` changes per profile, ask the user to confirm or tweak, and only then apply with `idu-pi optimize --apply` (or targeted profile updates) and record the change via `idu_decide(action: "record")`.
 
 ### Usage rules
 
 - **MODIFY allowed**: updating an existing profile's `model`, `provider` or `description`
-  needs no approval. Record the change with `idu_decision_record`.
+  needs no approval. Record the change with `idu_decide(action: "record")`.
 - **CREATE requires approval**: never add a new role or a new profile key without explicit
   user approval. To go faster inside a role, ask first, then add another CLI/model
   alternative *within that role* — that still counts as creating a profile.
@@ -190,14 +180,14 @@ architecture choices, rejected approaches, and the reason a workaround exists.
 
 ## 5-Step Operational Protocol
 
-1. **Session Start**: Run `idu_status` (pass `project_path` if working on an external directory).
+1. **Session Start**: Run `idu_project(action: "status")` (pass `project_path` if working on an external directory).
    - *If the tool is missing or errors*: check `IDU_WORKER` first (see Worker Guard). Otherwise the MCP server is not connected:
      ```bash
      idu-pi status     # the CLI works; if this fails the install itself is broken
      ```
-     For OpenCode specifically, `opencode mcp list` is **not** authoritative: it can report "No MCP servers configured" while all servers are connected. The truth is in `~/.local/share/opencode/log/opencode.log`, lines `mcp connected server=<name> tools=<n>` and `mcp connect failed`. For another harness, read its own MCP log. Until the 17 tools are connected, none of this protocol applies: tell the user, stop any write, and use `idu-pi status` as the only verification.
+     For OpenCode specifically, `opencode mcp list` is **not** authoritative: it can report "No MCP servers configured" while all servers are connected. The truth is in `~/.local/share/opencode/log/opencode.log`, lines `mcp connected server=<name> tools=<n>` and `mcp connect failed`. For another harness, read its own MCP log. Until the 7 canonical tools are connected, none of this protocol applies: tell the user, stop any write, and use `idu-pi status` as the only verification.
 
-2. **Preflight**: Run `idu_preflight` with `request` and `expected_files` (repo-relative
+2. **Preflight**: Run `idu_project(action: "preflight")` with `request` and `expected_files` (repo-relative
    paths; add `change_mode: "destructive"` when deleting or replacing behavior).
    `expected_files` is optional in the schema but recommended here and required in postflight.
    - `risk: high` → verify with the user before proceeding. If the session is
@@ -209,21 +199,20 @@ architecture choices, rejected approaches, and the reason a workaround exists.
    native SDD phases (`sdd-apply`, `sdd-verify`). NEVER abdicate core coding or delegate
    the primary implementation to another CLI.
 
-4. **Delegation**: use `idu_delegate` / `idu_delegate_parallel` for exploration,
+4. **Delegation**: use `idu_delegate(action: "run" | "parallel")` for exploration,
    consultation, architecture review, cross-audits and bounded design/icon artifacts.
-   - Always pass `async: true` for anything longer than ~15 s. `idu_delegate_parallel` is
+   - Always pass `async: true` for anything longer than ~15 s. `action: "parallel"` is
      always async and its items are `{ task, profile, working_dir? }` — it does **not**
      accept `context_files`; inline the file paths in the `task` text instead.
-   - Both return `runId` (camelCase). Block with `idu_worker_wait({ run_id: runId })`
+   - Both return `runId` (camelCase). Block with `idu_worker({ action: "wait", run_id: runId })`
      (snake_case) or `idu-pi wait <runId> --timeout 540000` in a terminal. Never `--follow`.
-   - On timeout or exit 124, re-check `idu_worker_status`; if `health: "healthy"`, re-invoke
+   - On timeout or exit 124, re-check `idu_worker({ action: "status", run_id: runId })`; if `health: "healthy"`, re-invoke
      the wait up to the profile's `hardCapMs`, then report.
    - When the wait completes, read the final answer from its return value or from
-     `idu_worker_result({ run_id: runId })` before continuing.
+     `idu_worker({ action: "result", run_id: runId })` before continuing.
    - NEVER end your turn saying "I'll wait" or "checking later".
 
-   *Quota check first*: before a heavy or repeated dispatch, call `idu_capabilities` with
-   `only_quota: true`. It returns `{ quota: [...] }`; do not pass `include_quota`.
+   *Quota check first*: before a heavy or repeated dispatch, call `idu_project({ action: "capabilities", only_quota: true })`. It returns `{ quota: [...] }`; do not pass `include_quota`.
    - Every figure is **REMAINING**, never used. `billingModel: "plan"` is a self-refilling
      rate limit, not money.
    - A `null` percentage or an `unknownReason` means the CLI could not answer — never read
@@ -237,12 +226,12 @@ architecture choices, rejected approaches, and the reason a workaround exists.
    - Do NOT pass `fresh_quota` reflexively: codex and commandcode answer over HTTP for
      free, while claude and antigravity each spend one model call.
 
-5. **Postflight & Ledger**: Run `idu_postflight` with `task_id` and `expected_files`.
+5. **Postflight & Ledger**: Run `idu_project(action: "postflight")` with `task_id` and `expected_files`.
    - `task_id` is free text with no upstream source. Choose a stable slug once
-     (e.g. `<area>-<short-goal>`) and reuse it in `idu_decision_record`.
+     (e.g. `<area>-<short-goal>`) and reuse it in `idu_decide(action: "record")`.
    - If `matchesIntent: false`, compare `unexpectedFiles` against the `dirtyFiles` captured
      in step 1 and **never revert the user's pre-existing changes**; report them instead.
-   - Record decisions with `idu_decision_record` using fixed conventions:
+   - Record decisions with `idu_decide(action: "record")` using fixed conventions:
      `project_id` = repo name, `decided_by` = `<harness>/<model>`,
      `target_kind` ∈ `architecture | delegation | refactor | profile | skill | docs`,
      `target_id` = file path or feature slug.

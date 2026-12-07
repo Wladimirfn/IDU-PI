@@ -220,29 +220,17 @@ definido, el arnés hereda la configuración por defecto del CLI o el sufijo del
 
 ## Herramientas MCP
 
-El servidor de `dist/src/mcp-server.js` expone **18 herramientas** optimizadas para mínimo
-consumo de contexto:
+El servidor de `dist/src/mcp-server.js` expone **7 herramientas canónicas** agrupadas por dominio y frontera de permisos (`alwaysAllow` separado entre lectura, leases, ejecución y reap destructivo) con esquemas planos y descripciones telegráficas para mínimo consumo de contexto (los 18 nombres históricos siguen funcionando en silencio vía `LEGACY_TOOL_ALIASES` sin gastar tokens en `tools/list`):
 
-| Herramienta | Qué hace |
-| :--- | :--- |
-| `idu_status` | Workspace, rama Git, árbol sucio y salud del sistema |
-| `idu_project_status` | Alias de compatibilidad de `idu_status` |
-| `idu_preflight` | Riesgo, tree sucio e impacto antes de tocar código |
-| `idu_postflight` | Diffs reales vs esperados y blast radius después de editar |
-| `idu_decision_record` | Registra una decisión en el ledger durable |
-| `idu_decision_list` | Consulta el historial de decisiones |
-| `idu_delegate` | Lanza un worker terminal bajo un perfil |
-| `idu_delegate_parallel` | Lanza varios workers concurrentemente |
-| `idu_worker_status` | Estado, telemetría y logs en tiempo real |
-| `idu_worker_wait` | Espera sin matar el worker si el timeout del cliente expira |
-| `idu_worker_result` | Salida completa, diffs y reporte |
-| `idu_session_list` | Sesiones con su CLI, timestamp y bloqueo |
-| `idu_capabilities` | Perfiles disponibles y CLIs detectados (+ cuota con `include_quota`) |
-| `idu_arbitrate` | Arbitraje autónomo: Kev GPU → Jev nube → fallback determinista |
-| `idu_machine_status` | Ecosistema de la máquina: hardware, RAM/GPU, sesiones, clasificación en 8 niveles y residuales |
-| `idu_machine_claim` | Check-in de sesión y leases de proceso/puerto/artefacto |
-| `idu_machine_reap` | Plan efímero y reclamación segura con revalidación de identidad y escalera de kill |
-| `idu_machine_disk_map` | Mapa HTML Floorplan en RAM (`127.0.0.1`, cero temporales, autocierre 3m) para nodos ambiguos del disco |
+| Herramienta | Frontera de permiso | Acciones (`action`) |
+| :--- | :--- | :--- |
+| `idu_project` | Solo lectura | `status` · `preflight` · `postflight` · `capabilities` (+ cuota) · `sessions` |
+| `idu_worker` | Solo lectura / espera | `status` · `wait` (no destructivo) · `result` |
+| `idu_delegate` | Ejecución | `run` (un worker) · `parallel` (lote concurrente) |
+| `idu_decide` | Gobernanza / arbitraje | `record` · `list` · `arbitrate` (Kev GPU → Jev nube → determinista) |
+| `idu_machine_inspect` | Solo lectura | `status` · `reap_plan` · `disk_map` (Floorplan RAM) · `disk_query` · `startup_audit` |
+| `idu_machine_lease` | Bookkeeping benigno | `register` · `heartbeat` · `claim` · `release` |
+| `idu_machine_reap` | **Destructiva (2 fases)** | `apply` (reap de procesos) · `disk_apply` (cuarentena reversible) |
 
 ---
 

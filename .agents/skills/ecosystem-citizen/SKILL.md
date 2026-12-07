@@ -28,12 +28,12 @@ The machine ecosystem already exists before you arrive and must stay healthy
 after you leave.
 
 - **Check in** at the start of substantial local work: run the status tool once
-  (`idu_machine_status`, or `idu-pi machine status`) so the machine knows which
+  (`idu_machine_inspect(action: "status")`, or `idu-pi machine status`) so the machine knows which
   session is active and what it owns.
 - **Check out** when the work ends: release every claim you opened
-  (`idu_machine_claim` with `action: "release"` and no `claim_id`, or
+  (`idu_machine_lease` with `action: "release"` and no `claim_id`, or
   `idu-pi machine release --session <id> --all`).
-- A handshake piggybacks on `idu_status` and `idu_preflight`; do not skip it to
+- A handshake piggybacks on `idu_project(action: "status" | "preflight")`; do not skip it to
   "save tokens". It is two cheap registry appends.
 
 ## 2. Claim before you spawn, download, bind, or write
@@ -63,7 +63,7 @@ drive letter:
 - **`cold_vault`**: durable, slower storage. Put final artifacts, long-term
   datasets, and archives here. Never use it as scratch.
 
-Read the roles from `idu_machine_status` (`hardware.volumeRoles`) or
+Read the roles from `idu_machine_inspect(action: "status")` (`hardware.volumeRoles`) or
 `idu-pi machine probe`. If a role is unassigned, ask; do not guess.
 
 ## 4. Hardlink safety for package stores
@@ -130,7 +130,9 @@ idu-pi machine reap --plan [--scope <residual|unclaimed|third-party|anomaly>]
 idu-pi machine reap --apply <token> [--include <id1,id2>]
 ```
 
-MCP equivalents: `idu_machine_status`, `idu_machine_claim`, `idu_machine_reap`.
-`idu_machine_reap` with `mode: "plan"` is safe to call at any time; `mode:
-"apply"` is the only destructive call in the surface and must follow the rules
-above.
+MCP equivalents: `idu_machine_inspect` (`status`, `reap_plan`, `disk_map`,
+`disk_query`, `startup_audit`), `idu_machine_lease` (`register`, `claim`,
+`heartbeat`, `release`), and `idu_machine_reap` (`apply`, `disk_apply`).
+`idu_machine_inspect(action: "reap_plan")` is read-only and safe to call at any
+time; `idu_machine_reap` is the only destructive tool in the surface and must
+follow the rules above.
