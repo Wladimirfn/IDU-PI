@@ -10,9 +10,10 @@ import {
 	unlinkSync,
 	existsSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
-import { spawn } from "node:child_process";
-import { pathToFileURL } from "node:url";
+import { delimiter, dirname, join } from "node:path";
+import { execFileSync, spawn } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { IDU_HOME } from "./config.js";
 import type { RunnerSpec, RunRecord, SessionTreeEntry } from "./types.js";
 import {
 	writeSessionRecordAtomic,
@@ -37,7 +38,11 @@ import {
 } from "./ecosystem/registry.js";
 import { recordProfileFootprint } from "./ecosystem/admission.js";
 import { resolveEcosystemEnvOverrides } from "./ecosystem/env-overrides.js";
-import { mergeOpenCodeReadOnlyEngramConfig } from "./worker-memory.js";
+import {
+	detectOpenCodeEngramServer,
+	ensurePosixReadOnlyEngramShim,
+	mergeOpenCodeReadOnlyEngramConfig,
+} from "./worker-memory.js";
 
 const ECOSYSTEM_HEARTBEAT_INTERVAL_MS = 60_000;
 
@@ -85,9 +90,57 @@ export function buildWorkerSpawnEnv(
 		if (!merged.GENTLE_PI_AUTONOMOUS_MODE) merged.GENTLE_PI_AUTONOMOUS_MODE = "1";
 	}
 	if (harness === "opencode" && merged.IDU_WORKER_ENGRAM_WRITE === "false") {
+		const detected = detectOpenCodeEngramServer(homeDir);
 		merged.OPENCODE_CONFIG_CONTENT = mergeOpenCodeReadOnlyEngramConfig(
 			merged.OPENCODE_CONFIG_CONTENT,
+			{
+				overrideMcp: detected.configured,
+				engramCommand: detected.command,
+			},
 		);
+	}
+	// On POSIX (Linux/macOS), prepend an executable `engram` shim to PATH and
+	// point ENGRAM_BIN at it so ANY harness or worker shell command invoking
+	// `engram mcp` or `engram save` is universally forced into read-only mode.
+	// On Windows we rely on native harness overrides (--mcp-config, -c,
+	// OPENCODE_CONFIG_CONTENT, --disallowedTools, --exclude-tools) because
+	// spawning a .cmd shim without shell:true throws EINVAL.
+	if (
+		process.platform !== "win32" &&
+		merged.IDU_WORKER === "true" &&
+		merged.IDU_WORKER_ENGRAM_WRITE === "false"
+	) {
+		try {
+			const shimScriptPath = join(dirname(fileURLToPath(import.meta.url)), "engram-readonly-shim.js");
+			if (existsSync(shimScriptPath)) {
+				const shimDir = ensurePosixReadOnlyEngramShim(iduHome ?? IDU_HOME, shimScriptPath);
+				if (shimDir) {
+					let realBin = merged.ENGRAM_BIN?.trim();
+					if (!realBin || realBin.startsWith(shimDir)) {
+						try {
+							realBin = execFileSync("which", ["engram"], {
+								stdio: ["ignore", "pipe", "ignore"],
+								env: merged,
+							})
+								.toString("utf8")
+								.trim()
+								.split(/\r?\n/)[0];
+						} catch {
+							realBin = "engram";
+						}
+					}
+					merged.IDU_REAL_ENGRAM_BIN = realBin || "engram";
+					merged.IDU_ENGRAM_SHIM_DIR = shimDir;
+					merged.ENGRAM_BIN = join(shimDir, "engram");
+					const existingPath = merged.PATH || "";
+					if (!existingPath.split(delimiter).includes(shimDir)) {
+						merged.PATH = existingPath ? `${shimDir}${delimiter}${existingPath}` : shimDir;
+					}
+				}
+			}
+		} catch {
+			// Best-effort POSIX shim: never block worker startup.
+		}
 	}
 	return merged;
 }

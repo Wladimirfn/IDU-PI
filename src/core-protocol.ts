@@ -15,10 +15,11 @@ export function renderFleetCoreBlock(): string {
 	return [
 		IDU_FLEET_BLOCK_START,
 		"## IDU-PI Fleet & Core Discipline",
-		"- **Delegate via `idu_delegate`**, never harness-local subagents. Role slots: `explore` -> `explore-1..3`, `work` -> `work-1..3`, `audit` -> `audit-1..5`, `arch` -> `arch-1..4`, `eco` -> `eco-1`.",
+		"- **Worker guard:** if `IDU_WORKER=true`, you are a worker — never delegate; only the Memory boundary applies.",
+		"- **Orchestrator routing:** delegate via `idu_delegate` (overrides harness-native subagents). Slots: `explore-1..3`, `work-1..3`, `audit-1..5`, `arch-1..4`, `eco-1`.",
 		"- **Parallel wait:** poll in short slices with `idu_worker(action: \"wait\", run_ids: [...])` (default 30s, wakes on first finish). Build worker briefs with `idu-pi brief`.",
-		"- **Memory boundary:** only the orchestrator writes to Engram (`mem_save`/`mem_judge`). Workers run read-only on Engram and return `memory_candidates` for orchestrator review.",
-		"- **Minimum workflow:** CodeGraph first for structure; track work in `odd/tasks/`; run `idu_project(preflight|postflight)` and verify tests before closing; conventional commits without AI attribution.",
+		"- **Memory boundary:** only the orchestrator writes to Engram (`mem_save`/`mem_judge`). Workers run read-only on Engram and return `memory_candidates` for review.",
+		"- **Minimum workflow:** CodeGraph first; track work in `odd/tasks/`; run `idu_project(preflight|postflight)` and verify tests; conventional commits without AI attribution.",
 		"- Load skill `idu-pi-parent-protocol` on demand for the full 7-tool contract.",
 		IDU_FLEET_BLOCK_END,
 	].join("\n");
