@@ -213,6 +213,24 @@ async function main(): Promise<void> {
 			break;
 		}
 
+		case "failures": {
+			const { mineFailureWarrants, formatFailureWarrantsMarkdown } = await import("./failure-miner.js");
+			const daysIdx = args.indexOf("--days");
+			const days = daysIdx !== -1 ? Number.parseInt(args[daysIdx + 1] ?? "", 10) : undefined;
+			const minIdx = args.indexOf("--min-count");
+			const minCount = minIdx !== -1 ? Number.parseInt(args[minIdx + 1] ?? "", 10) : undefined;
+			const report = mineFailureWarrants({
+				days: Number.isFinite(days) && days! > 0 ? days : undefined,
+				minCount: Number.isFinite(minCount) && minCount! > 0 ? minCount : undefined,
+			});
+			if (args.includes("--json")) {
+				console.log(JSON.stringify(report, null, 2));
+			} else {
+				console.log(formatFailureWarrantsMarkdown(report));
+			}
+			break;
+		}
+
 		case "capabilities": {
 			const fleetIdx = args.indexOf("--fleet");
 			const fleet = fleetIdx !== -1 && args[fleetIdx + 1] && !args[fleetIdx + 1].startsWith("-") ? args[fleetIdx + 1] : undefined;
@@ -1245,6 +1263,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi machine startup disable <id> [--dry-run|--apply] Reversible user-scope disable (dry-run by default)");
 	out("  idu-pi machine startup restore <id|all>    Restore disabled startup entries from rollback.json");
 	out("  idu-pi security-scan [--diff|--full] [--base <ref>] [--format prompt|json] Deterministic secret/SAST pre-scan");
+	out("  idu-pi failures [--days <n>] [--min-count <n>] [--json] Mine deterministic failure warrants from ~/.idu");
 	out("  idu-pi quota [--fresh]                     Each CLI's own account quota (cached 10m; --fresh spends a live call)");
 	out("  idu-pi preflight <request> [--cwd <dir>]   Run preflight safety check");
 	out("  idu-pi preflight <r> --expected-files <a,b>  Declare expected blast radius");

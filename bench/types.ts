@@ -6,7 +6,10 @@ export type TaskCategory =
 	| "audit-bench"
 	| "consult-bench"
 	| "explore-bench"
-	| "design-bench";
+	| "design-bench"
+	| "negative-control";
+
+export type BenchmarkSplit = "held_in" | "held_out";
 
 export type PermissionMode = "workspace" | "read-only";
 
@@ -57,6 +60,8 @@ export interface EvalContext {
 export interface BenchmarkTaskDef {
 	id: string;
 	category: TaskCategory;
+	/** Benchmark evaluation split: held_in for tuning/discovery, held_out for sealed regression/negative checks. */
+	split?: BenchmarkSplit;
 	title: string;
 	description: string;
 	timeoutMs: number;

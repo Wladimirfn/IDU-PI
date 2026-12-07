@@ -51,7 +51,7 @@ function withMockBenchCliBinaries(cliNames: string[], fn: () => void): void {
 test("all Terminal-Bench, SWE-bench, and non-browser Role benchmark tasks fail baseline cleanly and pass oracle without regressions", async () => {
 	const nonBrowserTasks = BENCHMARK_TASKS.filter((t) => t.id !== "design-01-3d-benchmark-explainer");
 	const result = await validateAllBenchmarkTasks(nonBrowserTasks);
-	assert.equal(result.items.length, 7);
+	assert.equal(result.items.length, 8);
 	for (const item of result.items) {
 		assert.equal(item.baselinePassToPassOk, true, `${item.taskId} baseline must pass PASS_TO_PASS checks: ${item.details.join("; ")}`);
 		assert.equal(item.baselineFailToPassBlocked, true, `${item.taskId} baseline must NOT pass hidden FAIL_TO_PASS checks`);

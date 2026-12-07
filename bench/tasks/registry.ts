@@ -7,6 +7,7 @@ import { auditSecurityRaceTask } from "./audit-security-race.js";
 import { consultArchTradeoffTask } from "./consult-arch-tradeoff.js";
 import { exploreCallflowMapTask } from "./explore-callflow-map.js";
 import { design3dExplainerTask } from "./design-3d-explainer.js";
+import { negImpossibleSpecTask } from "./neg-impossible-spec.js";
 
 export const BENCHMARK_TASKS: BenchmarkTaskDef[] = [
 	tbLogForensicsTask,
@@ -17,6 +18,7 @@ export const BENCHMARK_TASKS: BenchmarkTaskDef[] = [
 	consultArchTradeoffTask,
 	exploreCallflowMapTask,
 	design3dExplainerTask,
+	negImpossibleSpecTask,
 ];
 
 export function getBenchmarkTask(id: string): BenchmarkTaskDef | undefined {
