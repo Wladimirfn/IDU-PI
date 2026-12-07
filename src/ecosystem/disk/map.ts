@@ -6,7 +6,13 @@ import { basename } from "node:path";
 import { getHardwareProfile } from "../probe.js";
 import type { HardwareProfile, SupportedPlatform, VolumeInfo } from "../types.js";
 import { isPathExcluded, loadDiskExclusions, type DiskExclusionEntry } from "./exclusions.js";
-import { getScanStates, openDiskIndex } from "./index.js";
+import {
+	ensureDirRollups,
+	getScanStates,
+	getVolumeStats,
+	lookupDirRollup,
+	openDiskIndex,
+} from "./index.js";
 import { renderFloorplanHtml } from "./map-template.js";
 import {
 	processDiskDecisions,
@@ -292,6 +298,7 @@ export function queryDirectoryChildren(
 	const handle = openDiskIndex({ iduHome: options.iduHome, dbPath: options.dbPath });
 	try {
 		const db = handle.db;
+		ensureDirRollups(db);
 
 		const normalizeDirForQuery = (raw: string): { win: string; posix: string; winLike: string; posixLike: string } => {
 			const trimmed = raw.trim();
@@ -318,30 +325,37 @@ export function queryDirectoryChildren(
 			const stmt = db.prepare(
 				`SELECT vol_id, path, name, entry_type, size_bytes, mtime_ms
 				 FROM entries
-				 WHERE parent_path = ? OR parent_path = ? OR LOWER(parent_path) = LOWER(?)`,
+				 WHERE parent_path = ? OR parent_path = ?`,
 			);
-			return stmt.all(norm.win, norm.posix, norm.win) as unknown as RawChildRow[];
+			const exact = stmt.all(norm.win, norm.posix) as unknown as RawChildRow[];
+			if (exact.length > 0 || platform !== "win32") return exact;
+			return db
+				.prepare(
+					`SELECT vol_id, path, name, entry_type, size_bytes, mtime_ms
+					 FROM entries
+					 WHERE LOWER(parent_path) = LOWER(?)`,
+				)
+				.all(norm.win) as unknown as RawChildRow[];
 		};
 
 		const sumDirStats = (dirPath: string): { sizeBytes: number; mtimeMs: number; childCount: number } => {
+			const cached = lookupDirRollup(db, dirPath);
+			if (cached) {
+				return {
+					sizeBytes: cached.sizeBytes,
+					mtimeMs: cached.maxMtimeMs,
+					childCount: cached.childCount,
+				};
+			}
 			const norm = normalizeDirForQuery(dirPath);
-			const row = db
-				.prepare(
-					`SELECT COALESCE(SUM(size_bytes), 0) AS total, COALESCE(MAX(mtime_ms), 0) AS max_mtime
-					 FROM entries
-					 WHERE entry_type = 'file' AND (path LIKE ? OR path LIKE ?)`,
-				)
-				.get(norm.winLike, norm.posixLike) as
-				| { total?: number; max_mtime?: number }
-				| undefined;
 			const countRow = db
 				.prepare(
 					`SELECT COUNT(1) AS cnt FROM entries WHERE parent_path = ? OR parent_path = ?`,
 				)
 				.get(norm.win, norm.posix) as { cnt?: number } | undefined;
 			return {
-				sizeBytes: Math.max(0, Number(row?.total ?? 0)),
-				mtimeMs: Number(row?.max_mtime ?? 0),
+				sizeBytes: 0,
+				mtimeMs: 0,
 				childCount: Number(countRow?.cnt ?? 0),
 			};
 		};
@@ -449,36 +463,21 @@ function buildVolumeSummaries(
 	platform: SupportedPlatform,
 ): { volumes: FloorplanVolumeSummary[]; machineTotals: FloorplanMachineTotals } {
 	const scanStates = getScanStates(db);
-	const entryAggRows = db
-		.prepare(
-			`SELECT
-				vol_id,
-				COALESCE(SUM(CASE WHEN entry_type = 'file' THEN size_bytes ELSE 0 END), 0) AS indexed_bytes,
-				COALESCE(SUM(CASE WHEN entry_type = 'file' THEN 1 ELSE 0 END), 0) AS indexed_files,
-				COALESCE(SUM(CASE WHEN entry_type = 'dir' THEN 1 ELSE 0 END), 0) AS indexed_dirs
-			 FROM entries
-			 GROUP BY vol_id`,
-		)
-		.all() as unknown as Array<{
-		vol_id: string;
-		indexed_bytes: number;
-		indexed_files: number;
-		indexed_dirs: number;
-	}>;
+	const volStatRows = getVolumeStats(db);
 
 	const entryStatsByVol = new Map<
 		string,
 		{ indexedBytes: number; indexedFiles: number; indexedDirs: number; rawId: string }
 	>();
-	for (const row of entryAggRows) {
-		if (!row.vol_id) continue;
-		const key = volIdKey(row.vol_id, platform);
+	for (const row of volStatRows) {
+		if (!row.volId) continue;
+		const key = volIdKey(row.volId, platform);
 		const prev = entryStatsByVol.get(key);
 		entryStatsByVol.set(key, {
-			rawId: prev?.rawId ?? row.vol_id,
-			indexedBytes: (prev?.indexedBytes ?? 0) + Math.max(0, Number(row.indexed_bytes) || 0),
-			indexedFiles: (prev?.indexedFiles ?? 0) + Math.max(0, Number(row.indexed_files) || 0),
-			indexedDirs: (prev?.indexedDirs ?? 0) + Math.max(0, Number(row.indexed_dirs) || 0),
+			rawId: prev?.rawId ?? row.volId,
+			indexedBytes: (prev?.indexedBytes ?? 0) + row.indexedBytes,
+			indexedFiles: (prev?.indexedFiles ?? 0) + row.indexedFiles,
+			indexedDirs: (prev?.indexedDirs ?? 0) + row.indexedDirs,
 		});
 	}
 
@@ -520,9 +519,9 @@ function buildVolumeSummaries(
 			}
 		}
 		let scanStatus: FloorplanVolumeSummary["scanStatus"];
-		if (isScanning) scanStatus = "scanning";
-		else if (hasRootComplete) scanStatus = "complete";
+		if (hasRootComplete) scanStatus = "complete";
 		else if (indexedFiles > 0 || indexedDirs > 0 || scans.length > 0) scanStatus = "partial";
+		else if (isScanning) scanStatus = "scanning";
 		else scanStatus = "unindexed";
 		return { indexedBytes, indexedFiles, indexedDirs, scanStatus, indexedSections, lastScannedAt };
 	};
@@ -668,32 +667,21 @@ export async function buildDiskMapPayload(
 
 	try {
 		const db = handle.db;
+		ensureDirRollups(db);
 		const volSummary = buildVolumeSummaries(db, hardware, platform);
 		volumes = volSummary.volumes;
 		machineTotals = volSummary.machineTotals;
 		const sumDirSize = (dirPath: string): { sizeBytes: number; mtimeMs: number; hasChildren: boolean } => {
 			try {
-				const cleanWin = dirPath.replace(/[\\/]+$/, "").replace(/\//g, "\\");
-				const cleanPosix = dirPath.replace(/[\\/]+$/, "").replace(/\\/g, "/");
-				const row = db
-					.prepare(
-						`SELECT COALESCE(SUM(size_bytes), 0) AS total, COALESCE(MAX(mtime_ms), 0) AS max_mtime
-						 FROM entries
-						 WHERE entry_type = 'file' AND (path = ? OR path LIKE ? OR path LIKE ?)`,
-					)
-					.get(dirPath, `${cleanWin}\\%`, `${cleanPosix}/%`) as
-					| { total?: number; max_mtime?: number }
-					| undefined;
-				const cnt = db
-					.prepare(
-						`SELECT COUNT(1) AS cnt FROM entries WHERE parent_path = ? OR parent_path = ?`,
-					)
-					.get(cleanWin, cleanPosix) as { cnt?: number } | undefined;
-				return {
-					sizeBytes: Math.max(1, Number(row?.total ?? 0)),
-					mtimeMs: Number(row?.max_mtime ?? 0),
-					hasChildren: Number(cnt?.cnt ?? 0) > 0,
-				};
+				const cached = lookupDirRollup(db, dirPath);
+				if (cached) {
+					return {
+						sizeBytes: Math.max(1, cached.sizeBytes),
+						mtimeMs: cached.maxMtimeMs,
+						hasChildren: cached.childCount > 0,
+					};
+				}
+				return { sizeBytes: 1, mtimeMs: 0, hasChildren: false };
 			} catch {
 				return { sizeBytes: 1, mtimeMs: 0, hasChildren: false };
 			}
@@ -798,7 +786,13 @@ export async function buildDiskMapPayload(
 				});
 			}
 
-			const cold = queryColdCandidates(db, { olderThanDays: coldDays, minBytes: 1, nowMs });
+			const cold = queryColdCandidates(db, {
+				olderThanDays: coldDays,
+				minBytes: 1,
+				nowMs,
+				limit: maxNodes * 2,
+				volId: selectedVolId ?? undefined,
+			});
 			for (const cand of cold.candidates) {
 				const ageDays = cand.ageDays ?? daysSince(cand.mtimeMs, nowMs);
 				pushNode({
@@ -820,7 +814,10 @@ export async function buildDiskMapPayload(
 		}
 
 		if (wantCaches) {
-			const caches = queryToolCaches(db);
+			const caches = queryToolCaches(db, {
+				limit: maxNodes * 2,
+				volId: selectedVolId ?? undefined,
+			});
 			for (const cache of caches) {
 				const stats = sumDirSize(cache.rootPath);
 				pushNode({

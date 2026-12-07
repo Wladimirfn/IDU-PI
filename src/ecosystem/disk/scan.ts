@@ -10,6 +10,7 @@ import type { VolumeInfo } from "../types.js";
 import {
 	deleteEntries,
 	getIndexedDirectories,
+	rebuildDirRollups,
 	type EntryRow,
 	type EntryType,
 	type ScanStatus,
@@ -574,6 +575,8 @@ export async function scanSection(options: ScanSectionOptions): Promise<ScanResu
 				totalBytes,
 				errorMessage: partial ? "Some directories were unreadable" : null,
 			});
+
+			rebuildDirRollups(db);
 
 			return {
 				sectionPath,

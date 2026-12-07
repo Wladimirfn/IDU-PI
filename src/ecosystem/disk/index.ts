@@ -109,6 +109,32 @@ CREATE INDEX IF NOT EXISTS idx_entries_parent ON entries (parent_path);
 CREATE INDEX IF NOT EXISTS idx_entries_size ON entries (size_bytes);
 CREATE INDEX IF NOT EXISTS idx_entries_mtime ON entries (mtime_ms);
 CREATE INDEX IF NOT EXISTS idx_entries_name ON entries (name);
+CREATE INDEX IF NOT EXISTS idx_entries_type_size ON entries (entry_type, size_bytes DESC);
+
+CREATE TABLE IF NOT EXISTS index_meta (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dir_rollups (
+	vol_id TEXT NOT NULL,
+	path TEXT NOT NULL,
+	size_bytes INTEGER NOT NULL DEFAULT 0,
+	file_count INTEGER NOT NULL DEFAULT 0,
+	max_mtime_ms INTEGER NOT NULL DEFAULT 0,
+	child_count INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (vol_id, path)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dir_rollups_size ON dir_rollups (size_bytes DESC);
+CREATE INDEX IF NOT EXISTS idx_dir_rollups_vol_size ON dir_rollups (vol_id, size_bytes DESC);
+
+CREATE TABLE IF NOT EXISTS volume_stats (
+	vol_id TEXT PRIMARY KEY,
+	indexed_bytes INTEGER NOT NULL DEFAULT 0,
+	indexed_files INTEGER NOT NULL DEFAULT 0,
+	indexed_dirs INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE TABLE IF NOT EXISTS scan_state (
 	section_path TEXT PRIMARY KEY,
@@ -349,6 +375,9 @@ export function upsertEntriesBatch(
 					row.lastSeenMs,
 				);
 			}
+			db.prepare(
+				"INSERT INTO index_meta (key, value) VALUES ('rollups_dirty', '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
+			).run();
 			db.exec("COMMIT");
 		} catch (err) {
 			try {
@@ -483,6 +512,9 @@ export function deleteEntries(db: DatabaseSync, volId: string, paths: string[]):
 	db.exec("BEGIN IMMEDIATE");
 	try {
 		for (const path of paths) stmt.run(volId, path);
+		db.prepare(
+			"INSERT INTO index_meta (key, value) VALUES ('rollups_dirty', '1') ON CONFLICT(key) DO UPDATE SET value = '1'",
+		).run();
 		db.exec("COMMIT");
 	} catch (err) {
 		try {
@@ -498,4 +530,330 @@ export function deleteEntries(db: DatabaseSync, volId: string, paths: string[]):
 /** Best-effort existence check so callers can skip the index entirely. */
 export function diskIndexExists(options: DiskIndexOptions = {}): boolean {
 	return existsSync(resolveDiskIndexPath(options));
+}
+
+export interface DirRollupRow {
+	volId: string;
+	path: string;
+	sizeBytes: number;
+	fileCount: number;
+	maxMtimeMs: number;
+	childCount: number;
+}
+
+export interface VolumeStatsRow {
+	volId: string;
+	indexedBytes: number;
+	indexedFiles: number;
+	indexedDirs: number;
+}
+
+const DIR_ROLLUP_VERSION = "1";
+
+function normalizeRollupPath(p: string): string {
+	const cleaned = p.replace(/\\/g, "/");
+	if (cleaned.length > 1 && cleaned.endsWith("/") && !/^[A-Za-z]:\/$/.test(cleaned)) {
+		return cleaned.replace(/\/+$/, "");
+	}
+	return cleaned;
+}
+
+function rollupAncestorsOf(normalizedFilePath: string): string[] {
+	const out: string[] = [];
+	let cur = normalizedFilePath;
+	for (;;) {
+		const slash = cur.lastIndexOf("/");
+		if (slash < 0) break;
+		if (slash === 0) {
+			if (cur !== "/") out.push("/");
+			break;
+		}
+		const parent = cur.slice(0, slash);
+		if (/^[A-Za-z]:$/.test(parent)) {
+			out.push(`${parent}/`);
+			break;
+		}
+		out.push(parent);
+		cur = parent;
+	}
+	return out;
+}
+
+function getMetaValue(db: DatabaseSync, key: string): string | null {
+	const row = db
+		.prepare("SELECT value FROM index_meta WHERE key = ?")
+		.get(key) as { value?: string } | undefined;
+	return typeof row?.value === "string" ? row.value : null;
+}
+
+/**
+ * Recomputes materialized `dir_rollups` and `volume_stats` tables in a single
+ * streaming pass (`stmt.iterate()`), keeping memory bounded even on multi-million
+ * entry indexes so Floorplan and directory queries run in O(1) milliseconds.
+ */
+export function rebuildDirRollups(db: DatabaseSync): { dirCount: number; volumeCount: number } {
+	interface Bucket {
+		volId: string;
+		path: string;
+		norm: string;
+		parentKey: string | null;
+		depth: number;
+		sizeBytes: number;
+		fileCount: number;
+		maxMtimeMs: number;
+		childCount: number;
+	}
+
+	const buckets = new Map<string, Bucket>();
+	const volTotals = new Map<string, VolumeStatsRow>();
+	const getVol = (volId: string): VolumeStatsRow => {
+		let v = volTotals.get(volId);
+		if (!v) {
+			v = { volId, indexedBytes: 0, indexedFiles: 0, indexedDirs: 0 };
+			volTotals.set(volId, v);
+		}
+		return v;
+	};
+
+	// 1. Load directory nodes once (~O(D)) and compute direct directory child counts.
+	const dirStmt = db.prepare(
+		"SELECT vol_id, path, parent_path, mtime_ms FROM entries WHERE entry_type = 'dir'",
+	);
+	for (const raw of dirStmt.iterate() as Iterable<{
+		vol_id: string;
+		path: string;
+		parent_path: string;
+		mtime_ms: number;
+	}>) {
+		const volId = raw.vol_id;
+		const norm = normalizeRollupPath(raw.path);
+		const parentNorm = raw.parent_path ? normalizeRollupPath(raw.parent_path) : "";
+		const parentKey = parentNorm && parentNorm !== norm ? `${volId}\u0000${parentNorm}` : null;
+		let depth = 0;
+		for (let i = 0; i < norm.length; i++) {
+			if (norm.charCodeAt(i) === 47) depth++;
+		}
+		buckets.set(`${volId}\u0000${norm}`, {
+			volId,
+			path: raw.path,
+			norm,
+			parentKey,
+			depth,
+			sizeBytes: 0,
+			fileCount: 0,
+			maxMtimeMs: Number(raw.mtime_ms) || 0,
+			childCount: 0,
+		});
+		getVol(volId).indexedDirs += 1;
+	}
+
+	for (const b of buckets.values()) {
+		if (b.parentKey) {
+			const pb = buckets.get(b.parentKey);
+			if (pb) pb.childCount += 1;
+		}
+	}
+
+	// 2a. Aggregate non-hardlinked files directly in SQLite C engine by (vol_id, parent_path).
+	const directFilesStmt = db.prepare(
+		`SELECT vol_id, parent_path,
+				COALESCE(SUM(CASE WHEN size_bytes > 0 THEN size_bytes ELSE 0 END), 0) AS total_bytes,
+				COUNT(1) AS file_cnt,
+				COALESCE(MAX(mtime_ms), 0) AS max_mtime
+		 FROM entries
+		 WHERE entry_type = 'file' AND (nlink <= 1 OR ino IS NULL)
+		 GROUP BY vol_id, parent_path`,
+	);
+	for (const row of directFilesStmt.iterate() as Iterable<{
+		vol_id: string;
+		parent_path: string;
+		total_bytes: number;
+		file_cnt: number;
+		max_mtime: number;
+	}>) {
+		const volId = row.vol_id;
+		const bytes = Math.max(0, Number(row.total_bytes) || 0);
+		const cnt = Math.max(0, Number(row.file_cnt) || 0);
+		const mtime = Number(row.max_mtime) || 0;
+		const v = getVol(volId);
+		v.indexedFiles += cnt;
+		v.indexedBytes += bytes;
+
+		if (row.parent_path) {
+			const pb = buckets.get(`${volId}\u0000${normalizeRollupPath(row.parent_path)}`);
+			if (pb) {
+				pb.sizeBytes += bytes;
+				pb.fileCount += cnt;
+				pb.childCount += cnt;
+				if (mtime > pb.maxMtimeMs) pb.maxMtimeMs = mtime;
+			}
+		}
+	}
+
+	// 2b. Stream only hardlinked files (nlink > 1) to deduplicate bytes per (vol_id, ino).
+	const seenHardlinks = new Set<string>();
+	const hardlinkStmt = db.prepare(
+		`SELECT vol_id, parent_path, size_bytes, mtime_ms, ino
+		 FROM entries
+		 WHERE entry_type = 'file' AND nlink > 1 AND ino IS NOT NULL`,
+	);
+	for (const row of hardlinkStmt.iterate() as Iterable<{
+		vol_id: string;
+		parent_path: string;
+		size_bytes: number;
+		mtime_ms: number;
+		ino: string;
+	}>) {
+		const volId = row.vol_id;
+		const size = Math.max(0, Number(row.size_bytes) || 0);
+		const mtime = Number(row.mtime_ms) || 0;
+		const pb = row.parent_path
+			? buckets.get(`${volId}\u0000${normalizeRollupPath(row.parent_path)}`)
+			: undefined;
+		if (pb) pb.childCount += 1;
+
+		const v = getVol(volId);
+		v.indexedFiles += 1;
+
+		const hk = `${volId}\u0000${row.ino}`;
+		if (seenHardlinks.has(hk)) continue;
+		seenHardlinks.add(hk);
+
+		v.indexedBytes += size;
+		if (pb) {
+			pb.sizeBytes += size;
+			pb.fileCount += 1;
+			if (mtime > pb.maxMtimeMs) pb.maxMtimeMs = mtime;
+		}
+	}
+
+	// 3. Bottom-up O(D) tree accumulation: deepest directories propagate into their parent once.
+	const ordered = [...buckets.values()].sort((a, b) => b.depth - a.depth);
+	for (const b of ordered) {
+		if (!b.parentKey) continue;
+		const pb = buckets.get(b.parentKey);
+		if (!pb) continue;
+		pb.sizeBytes += b.sizeBytes;
+		pb.fileCount += b.fileCount;
+		if (b.maxMtimeMs > pb.maxMtimeMs) pb.maxMtimeMs = b.maxMtimeMs;
+	}
+
+	const insertDir = db.prepare(
+		`INSERT INTO dir_rollups (vol_id, path, size_bytes, file_count, max_mtime_ms, child_count)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+	);
+	const insertVol = db.prepare(
+		`INSERT INTO volume_stats (vol_id, indexed_bytes, indexed_files, indexed_dirs)
+		 VALUES (?, ?, ?, ?)`,
+	);
+	const setMeta = db.prepare(
+		`INSERT INTO index_meta (key, value) VALUES (?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+	);
+
+	db.exec("BEGIN IMMEDIATE");
+	try {
+		db.exec("DELETE FROM dir_rollups");
+		db.exec("DELETE FROM volume_stats");
+		for (const b of buckets.values()) {
+			insertDir.run(b.volId, b.path, b.sizeBytes, b.fileCount, b.maxMtimeMs, b.childCount);
+		}
+		for (const v of volTotals.values()) {
+			insertVol.run(v.volId, v.indexedBytes, v.indexedFiles, v.indexedDirs);
+		}
+		setMeta.run("rollups_version", DIR_ROLLUP_VERSION);
+		setMeta.run("rollups_dirty", "0");
+		setMeta.run("rollups_built_at", new Date().toISOString());
+		db.exec("COMMIT");
+	} catch (err) {
+		try {
+			db.exec("ROLLBACK");
+		} catch {}
+		throw err;
+	}
+
+	return { dirCount: buckets.size, volumeCount: volTotals.size };
+}
+
+/**
+ * Ensures materialized `dir_rollups` and `volume_stats` are up to date.
+ * Returns immediately in < 1 ms when already clean.
+ */
+export function ensureDirRollups(db: DatabaseSync): boolean {
+	const ver = getMetaValue(db, "rollups_version");
+	const dirty = getMetaValue(db, "rollups_dirty");
+	if (ver === DIR_ROLLUP_VERSION && dirty === "0") {
+		return false;
+	}
+	rebuildDirRollups(db);
+	return true;
+}
+
+export function lookupDirRollup(db: DatabaseSync, dirPath: string): DirRollupRow | null {
+	const trimmed = dirPath.trim();
+	const driveMatch = /^([A-Za-z]:)/.exec(trimmed);
+	const isWinRoot = /^[A-Za-z]:[\\/]?$/.test(trimmed);
+	const clean = isWinRoot
+		? `${trimmed.slice(0, 2)}\\`
+		: trimmed === "/"
+			? "/"
+			: trimmed.replace(/[\\/]+$/, "");
+	const win = clean.replace(/\//g, "\\");
+	const posix = clean.replace(/\\/g, "/");
+	const inferredVol = driveMatch ? driveMatch[1].toUpperCase() : null;
+	const row = (
+		inferredVol
+			? db
+					.prepare(
+						`SELECT vol_id, path, size_bytes, file_count, max_mtime_ms, child_count
+						 FROM dir_rollups
+						 WHERE vol_id = ? AND (path = ? OR path = ?)
+						 LIMIT 1`,
+					)
+					.get(inferredVol, win, posix)
+			: db
+					.prepare(
+						`SELECT vol_id, path, size_bytes, file_count, max_mtime_ms, child_count
+						 FROM dir_rollups
+						 WHERE path = ? OR path = ?
+						 LIMIT 1`,
+					)
+					.get(win, posix)
+	) as
+		| {
+				vol_id: string;
+				path: string;
+				size_bytes: number;
+				file_count: number;
+				max_mtime_ms: number;
+				child_count: number;
+		  }
+		| undefined;
+	if (!row) return null;
+	return {
+		volId: row.vol_id,
+		path: row.path,
+		sizeBytes: Math.max(0, Number(row.size_bytes) || 0),
+		fileCount: Math.max(0, Number(row.file_count) || 0),
+		maxMtimeMs: Number(row.max_mtime_ms) || 0,
+		childCount: Math.max(0, Number(row.child_count) || 0),
+	};
+}
+
+export function getVolumeStats(db: DatabaseSync): VolumeStatsRow[] {
+	ensureDirRollups(db);
+	const rows = db
+		.prepare("SELECT vol_id, indexed_bytes, indexed_files, indexed_dirs FROM volume_stats")
+		.all() as unknown as Array<{
+		vol_id: string;
+		indexed_bytes: number;
+		indexed_files: number;
+		indexed_dirs: number;
+	}>;
+	return rows.map((r) => ({
+		volId: r.vol_id,
+		indexedBytes: Math.max(0, Number(r.indexed_bytes) || 0),
+		indexedFiles: Math.max(0, Number(r.indexed_files) || 0),
+		indexedDirs: Math.max(0, Number(r.indexed_dirs) || 0),
+	}));
 }

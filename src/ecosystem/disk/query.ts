@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs";
 import { open } from "node:fs/promises";
 import type { DatabaseSync } from "node:sqlite";
 
-import { withDiskIndexWriter } from "./index.js";
+import { ensureDirRollups, withDiskIndexWriter } from "./index.js";
 
 /**
  * AI-first structured queries over the metadata-only `storage_index.db`.
@@ -84,6 +84,13 @@ export interface QueryColdOptions {
 	olderThanDays?: number;
 	minBytes?: number;
 	nowMs?: number;
+	limit?: number;
+	volId?: string;
+}
+
+export interface QueryToolCachesOptions {
+	limit?: number;
+	volId?: string;
 }
 
 export interface DuplicateFile {
@@ -338,27 +345,50 @@ export function queryLargestDirectories(
 	db: DatabaseSync,
 	options: QueryLargestOptions = {},
 ): LargestDirectoriesResult {
-	const limit = options.limit ?? 20;
-	const minBytes = options.minBytes ?? 0;
-	const volFilter = options.volId ? options.volId.trim().toLowerCase() : null;
-	const { dirs, agg } = buildRollup(db);
+	const limit = Math.max(0, options.limit ?? 20);
+	const minBytes = Math.max(0, options.minBytes ?? 0);
+	const rawVol = options.volId?.trim() || null;
+	const volExact = rawVol ? (/^[A-Za-z]:$/.test(rawVol) ? rawVol.toUpperCase() : rawVol) : null;
+	ensureDirRollups(db);
 	const sections = loadSections(db);
 
-	const directories: LargestDirectory[] = [];
-	for (const [key, info] of dirs) {
-		if (volFilter && info.volId.trim().toLowerCase() !== volFilter) continue;
-		const bucket = agg.get(key);
-		if (!bucket || bucket.sizeBytes < minBytes) continue;
-		directories.push({
-			path: info.path,
-			volId: info.volId,
-			sizeBytes: bucket.sizeBytes,
-			fileCount: bucket.fileCount,
-			scannedAt: freshnessFor(info.normalized, sections),
-		});
-	}
+	const rows = volExact
+		? (db
+				.prepare(
+					`SELECT vol_id, path, size_bytes, file_count
+					 FROM dir_rollups
+					 WHERE vol_id = ? AND size_bytes >= ?
+					 ORDER BY size_bytes DESC, path ASC
+					 LIMIT ?`,
+				)
+				.all(volExact, minBytes, limit) as unknown as Array<{
+				vol_id: string;
+				path: string;
+				size_bytes: number;
+				file_count: number;
+			}>)
+		: (db
+				.prepare(
+					`SELECT vol_id, path, size_bytes, file_count
+					 FROM dir_rollups
+					 WHERE size_bytes >= ?
+					 ORDER BY size_bytes DESC, path ASC
+					 LIMIT ?`,
+				)
+				.all(minBytes, limit) as unknown as Array<{
+				vol_id: string;
+				path: string;
+				size_bytes: number;
+				file_count: number;
+			}>);
 
-	directories.sort((a, b) => b.sizeBytes - a.sizeBytes || a.path.localeCompare(b.path));
+	const directories: LargestDirectory[] = rows.map((row) => ({
+		path: row.path,
+		volId: row.vol_id,
+		sizeBytes: Math.max(0, Number(row.size_bytes) || 0),
+		fileCount: Math.max(0, Number(row.file_count) || 0),
+		scannedAt: freshnessFor(normalizePath(row.path), sections),
+	}));
 
 	let newest: string | null = null;
 	let newestMs = -Infinity;
@@ -371,7 +401,7 @@ export function queryLargestDirectories(
 
 	return {
 		scannedAt: newest,
-		directories: directories.slice(0, Math.max(0, limit)),
+		directories,
 	};
 }
 
@@ -392,12 +422,24 @@ const KNOWN_FOLDERS: KnownFolderSpec[] = [
  * Documentos). A single copy is never reported.
  */
 export function queryDuplicatedKnownFolders(db: DatabaseSync): DuplicatedKnownFolder[] {
+	// Query known folder names via idx_entries_name (O(log N)) instead of scanning all directories.
+	const knownVariants = [
+		"Desktop", "desktop", "DESKTOP",
+		"Escritorio", "escritorio", "ESCRITORIO",
+		"Downloads", "downloads", "DOWNLOADS",
+		"Descargas", "descargas", "DESCARGAS",
+		"Documents", "documents", "DOCUMENTS",
+		"Documentos", "documentos", "DOCUMENTOS",
+	];
+	const placeholders = knownVariants.map(() => "?").join(", ");
 	const rows = toRow<Array<{ path: string; vol_id: string; name: string }>>(
 		db
 			.prepare(
-				"SELECT path, vol_id, name FROM entries WHERE entry_type = 'dir'",
+				`SELECT path, vol_id, name
+				 FROM entries
+				 WHERE name IN (${placeholders}) AND entry_type = 'dir'`,
 			)
-			.all(),
+			.all(...knownVariants),
 	);
 
 	const results: DuplicatedKnownFolder[] = [];
@@ -435,67 +477,67 @@ const TOOL_CACHE_PATTERNS: ToolCachePattern[] = [
 		tool: "gradle",
 		cacheKind: "copy-safe",
 		label: "\\.gradle",
-		pattern: /(^|\/)\.gradle(\/|$)/i,
+		pattern: /(^|\/)\.gradle$/i,
 	},
 	{
 		tool: "npm",
 		cacheKind: "copy-safe",
 		label: "npm-cache|.npm",
-		pattern: /(^|\/)npm-cache(\/|$)|(^|\/)\.npm(\/|$)/i,
+		pattern: /(^|\/)(?:npm-cache|\.npm)$/i,
 	},
 	{
 		tool: "pnpm",
 		cacheKind: "hardlink-sensitive",
 		label: ".pnpm-store",
-		pattern: /(^|\/)\.pnpm-store(\/|$)|(^|\/)pnpm-store(\/|$)/i,
+		pattern: /(^|\/)\.pnpm-store$|(^|\/)pnpm-store$/i,
 	},
 	{
 		tool: "yarn",
 		cacheKind: "copy-safe",
 		label: ".yarn|yarn-cache",
-		pattern: /(^|\/)\.yarn(\/|$)|(^|\/)yarn-cache(\/|$)/i,
+		pattern: /(^|\/)(?:\.yarn|yarn-cache)$/i,
 	},
 	{
 		tool: "uv",
 		cacheKind: "hardlink-sensitive",
 		label: ".cache/uv|uv",
-		pattern: /(^|\/)\.cache\/uv(\/|$)|(^|\/)uv(\/|$)/i,
+		pattern: /(^|\/)\.cache\/uv$|(^|\/)uv$/i,
 	},
 	{
 		tool: "pip",
 		cacheKind: "copy-safe",
 		label: "pip-cache|pip",
-		pattern: /(^|\/)pip-cache(\/|$)|(^|\/)pip(\/|$)/i,
+		pattern: /(^|\/)(?:pip-cache|pip)$/i,
 	},
 	{
 		tool: "cargo",
 		cacheKind: "copy-safe",
 		label: ".cargo",
-		pattern: /(^|\/)\.cargo(\/|$)/i,
+		pattern: /(^|\/)\.cargo$/i,
 	},
 	{
 		tool: "docker",
 		cacheKind: "copy-safe",
 		label: ".docker|docker",
-		pattern: /(^|\/)\.docker(\/|$)|(^|\/)docker(\/|$)/i,
+		pattern: /(^|\/)(?:\.docker|docker)$/i,
 	},
 	{
 		tool: "maven",
 		cacheKind: "copy-safe",
 		label: ".m2",
-		pattern: /(^|\/)\.m2(\/|$)/i,
+		pattern: /(^|\/)\.m2$/i,
 	},
 	{
 		tool: "nuget",
 		cacheKind: "copy-safe",
 		label: ".nuget|nuget",
-		pattern: /(^|\/)\.nuget(\/|$)|(^|\/)nuget(\/|$)/i,
+		pattern: /(^|\/)(?:\.nuget|nuget)$/i,
 	},
 	{
 		tool: "playwright",
 		cacheKind: "copy-safe",
 		label: "ms-playwright",
-		pattern: /(^|\/)ms-playwright(\/|$)/i,
+		pattern: /(^|\/)ms-playwright$/i,
 	},
 ];
 
@@ -506,28 +548,65 @@ const NON_CACHE_PATH_RE = /(^|\/)(?:include|site-packages|dist-packages|node_mod
 const OS_METADATA_BASENAMES = new Set(["desktop.ini", "thumbs.db", ".ds_store"]);
 
 /** Detect known tool cache roots and roll up their bytes. */
-export function queryToolCaches(db: DatabaseSync): ToolCache[] {
-	const { dirs, agg } = buildRollup(db);
-	const caches: ToolCache[] = [];
+export function queryToolCaches(
+	db: DatabaseSync,
+	options: QueryToolCachesOptions = {},
+): ToolCache[] {
+	const limit = Math.max(1, options.limit ?? 200);
+	const rawVol = options.volId?.trim() || null;
+	const volExact = rawVol ? (/^[A-Za-z]:$/.test(rawVol) ? rawVol.toUpperCase() : rawVol) : null;
+	ensureDirRollups(db);
 
-	for (const [key, info] of dirs) {
-		if (NON_CACHE_PATH_RE.test(info.normalized)) continue;
-		const pattern = TOOL_CACHE_PATTERNS.find((entry) => entry.pattern.test(info.normalized));
+	const stmt = volExact
+		? db.prepare(
+				"SELECT vol_id, path, size_bytes, file_count FROM dir_rollups WHERE vol_id = ? ORDER BY size_bytes DESC",
+			)
+		: db.prepare(
+				"SELECT vol_id, path, size_bytes, file_count FROM dir_rollups ORDER BY size_bytes DESC",
+			);
+	const iter = (volExact ? stmt.iterate(volExact) : stmt.iterate()) as Iterable<{
+		vol_id: string;
+		path: string;
+		size_bytes: number;
+		file_count: number;
+	}>;
+
+	const matched: Array<{ cache: ToolCache; norm: string }> = [];
+	for (const row of iter) {
+		const norm = normalizePath(row.path);
+		if (NON_CACHE_PATH_RE.test(norm)) continue;
+		const pattern = TOOL_CACHE_PATTERNS.find((entry) => entry.pattern.test(norm));
 		if (!pattern) continue;
-		const bucket = agg.get(key);
-		caches.push({
-			tool: pattern.tool,
-			cacheKind: pattern.cacheKind,
-			rootPath: info.path,
-			volId: info.volId,
-			sizeBytes: bucket?.sizeBytes ?? 0,
-			fileCount: bucket?.fileCount ?? 0,
-			matchedPattern: pattern.label,
+		matched.push({
+			norm: norm.toLowerCase(),
+			cache: {
+				tool: pattern.tool,
+				cacheKind: pattern.cacheKind,
+				rootPath: row.path,
+				volId: row.vol_id,
+				sizeBytes: Math.max(0, Number(row.size_bytes) || 0),
+				fileCount: Math.max(0, Number(row.file_count) || 0),
+				matchedPattern: pattern.label,
+			},
 		});
 	}
 
+	// Keep outermost cache roots when one cache sits inside another (e.g. .cache/uv inside .cache).
+	matched.sort((a, b) => a.norm.length - b.norm.length || b.cache.sizeBytes - a.cache.sizeBytes);
+	const deduped: Array<{ cache: ToolCache; norm: string }> = [];
+	for (const entry of matched) {
+		const underExisting = deduped.some(
+			(kept) =>
+				kept.cache.volId.toLowerCase() === entry.cache.volId.toLowerCase() &&
+				entry.norm.startsWith(`${kept.norm}/`),
+		);
+		if (underExisting) continue;
+		deduped.push(entry);
+	}
+
+	const caches = deduped.map((d) => d.cache);
 	caches.sort((a, b) => b.sizeBytes - a.sizeBytes || a.rootPath.localeCompare(b.rootPath));
-	return caches;
+	return caches.slice(0, limit);
 }
 
 /**
@@ -542,37 +621,43 @@ export function queryColdCandidates(
 	const olderThanDays = options.olderThanDays ?? 180;
 	const minBytes = options.minBytes ?? 0;
 	const nowMs = options.nowMs ?? Date.now();
+	const limit = Math.max(1, options.limit ?? 500);
+	const volFilter = options.volId ? options.volId.trim().toLowerCase() : null;
 	const cutoffMs = nowMs - olderThanDays * DAY_MS;
 
-	const rows = toRow<Array<FileRow>>(
-		db
-			.prepare(
-				`SELECT path, size_bytes, vol_id, mtime_ms, atime_ms, ino, nlink
-				 FROM entries
-				 WHERE entry_type = 'file' AND mtime_ms <= ? AND size_bytes >= ?
-				 ORDER BY size_bytes DESC, path ASC`,
-			)
-			.all(cutoffMs, minBytes),
+	const stmt = db.prepare(
+		`SELECT path, size_bytes, vol_id, mtime_ms, atime_ms
+		 FROM entries
+		 WHERE entry_type = 'file' AND size_bytes >= ?
+		 ORDER BY size_bytes DESC`,
 	);
 
-	const candidates: ColdCandidate[] = rows
-		.filter((row) => {
-			const base = row.path.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "";
-			return !OS_METADATA_BASENAMES.has(base);
-		})
-		.map((row) => {
-			const mtimeMs = Number(row.mtime_ms) || 0;
-			const atimeMs = Number(row.atime_ms) || 0;
-			return {
-				path: row.path,
-				volId: row.vol_id,
-				sizeBytes: Math.max(0, Number(row.size_bytes) || 0),
-				mtimeMs,
-				ageDays: Math.floor((nowMs - mtimeMs) / DAY_MS),
-				atimeMs: atimeMs > 0 ? atimeMs : null,
-			};
+	const candidates: ColdCandidate[] = [];
+	for (const row of stmt.iterate(minBytes) as Iterable<{
+		path: string;
+		size_bytes: number;
+		vol_id: string;
+		mtime_ms: number;
+		atime_ms: number;
+	}>) {
+		const mtimeMs = Number(row.mtime_ms) || 0;
+		if (mtimeMs > cutoffMs) continue;
+		if (volFilter && row.vol_id.trim().toLowerCase() !== volFilter) continue;
+		const base = row.path.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "";
+		if (OS_METADATA_BASENAMES.has(base)) continue;
+		const atimeMs = Number(row.atime_ms) || 0;
+		candidates.push({
+			path: row.path,
+			volId: row.vol_id,
+			sizeBytes: Math.max(0, Number(row.size_bytes) || 0),
+			mtimeMs,
+			ageDays: Math.floor((nowMs - mtimeMs) / DAY_MS),
+			atimeMs: atimeMs > 0 ? atimeMs : null,
 		});
+		if (candidates.length >= limit) break;
+	}
 
+	candidates.sort((a, b) => b.sizeBytes - a.sizeBytes || a.path.localeCompare(b.path));
 	const totalBytes = candidates.reduce((sum, candidate) => sum + candidate.sizeBytes, 0);
 	return {
 		selectionBasis: "mtime_ms",
