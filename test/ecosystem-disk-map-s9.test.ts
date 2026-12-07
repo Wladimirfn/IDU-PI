@@ -17,7 +17,13 @@ import { openDiskIndex, upsertEntriesBatch, upsertScanState } from "../src/ecosy
 import { queryColdCandidates, queryToolCaches } from "../src/ecosystem/disk/query.js";
 import { buildDiskOrganizeReport } from "../src/ecosystem/disk/organize.js";
 import { applyDiskPlan, processDiskDecisions, type DiskMapNodeRef } from "../src/ecosystem/disk/plan.js";
-import { buildDiskMapPayload, startDiskMapServer } from "../src/ecosystem/disk/map.js";
+import {
+	buildDiskMapPayload,
+	classifyContentKind,
+	queryDirectoryChildren,
+	startDiskMapServer,
+} from "../src/ecosystem/disk/map.js";
+import { renderFloorplanHtml } from "../src/ecosystem/disk/map-template.js";
 import type { LiveSnapshot, OsAdapter } from "../src/ecosystem/types.js";
 import { buildWorkerSpawnEnv } from "../src/runner.js";
 import { createTuiState, reduceTuiState, renderAgentTui, type AgentTuiSnapshot } from "../src/tui.js";
@@ -342,6 +348,7 @@ test("Floorplan RAM server enforces bootToken, CSP, CSRF, single-use POST /decid
 				mtimeMs: Date.now() - 220 * 24 * 60 * 60 * 1000,
 				ageDays: 220,
 				ageBand: "cold",
+				contentKind: "folder",
 				category: "cold-dir",
 				copyCount: 1,
 				onPrimaryOs: true,
@@ -686,6 +693,99 @@ test("queryToolCaches ignores SDK include/uv headers, queryColdCandidates skips 
 		// Nested Downloads -> bigpack -> sub must NOT be double-counted as 300 MB; should stay ~100 MB!
 		const heavySum = heavyNodes.reduce((sum, n) => sum + n.sizeBytes, 0);
 		assert.ok(heavySum <= 110_000_000, `Expected deduplicated heavy sum <= 110 MB, got ${heavySum}`);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("Floorplan v2: classifyContentKind, single-child chain collapse, /children drill-down, and Squarified+3D prism HTML", async () => {
+	assert.equal(classifyContentKind("C:\\Downloads\\huawei\\sdk\\llvm", "heavy-dir", true), "sdk-toolchain");
+	assert.equal(classifyContentKind("C:\\Downloads\\devecostudio.zip", "cold-dir", false), "installer-archive");
+	assert.equal(classifyContentKind("C:\\Users\\a\\.cache\\uv", "tool-cache", true), "tool-cache");
+	assert.equal(classifyContentKind("C:\\Users\\a\\Desktop", "duplicated-folder", true), "duplicate");
+	assert.equal(classifyContentKind("C:\\repos\\old-app", "cold-repo", true), "git-repo");
+
+	const html = renderFloorplanHtml({ payloadJson: '{"nodes":[],"focus":"all","totalBytes":0}', actionToken: "abc123", idleTimeoutSec: 180 });
+	assert.match(html, /function squarifyTreemap/);
+	assert.match(html, /rotateX\(-90deg\)/);
+	assert.match(html, /rotateY\(90deg\)/);
+	assert.match(html, /Math\.log10/);
+	assert.match(html, /id="crumbs"/);
+	assert.match(html, /id="tooltip"/);
+
+	const home = makeTempHome("idu-s9-drill-");
+	try {
+		const handle = openDiskIndex({ iduHome: home });
+		const now = Date.now();
+		try {
+			// Build a single-child chain: C:\root -> onlyA -> onlyB -> { branch1, branch2 }
+			upsertEntriesBatch(handle.db, [
+				{ volId: "C:", path: "C:\\root", parentPath: "C:\\", name: "root", entryType: "dir", sizeBytes: 0, allocBytes: 0, mtimeMs: now, atimeMs: now, birthtimeMs: now, nlink: 1, ino: "1", lastSeenMs: now },
+				{ volId: "C:", path: "C:\\root\\onlyA", parentPath: "C:\\root", name: "onlyA", entryType: "dir", sizeBytes: 0, allocBytes: 0, mtimeMs: now, atimeMs: now, birthtimeMs: now, nlink: 1, ino: "2", lastSeenMs: now },
+				{ volId: "C:", path: "C:\\root\\onlyA\\onlyB", parentPath: "C:\\root\\onlyA", name: "onlyB", entryType: "dir", sizeBytes: 0, allocBytes: 0, mtimeMs: now, atimeMs: now, birthtimeMs: now, nlink: 1, ino: "3", lastSeenMs: now },
+				{ volId: "C:", path: "C:\\root\\onlyA\\onlyB\\sdk", parentPath: "C:\\root\\onlyA\\onlyB", name: "sdk", entryType: "dir", sizeBytes: 0, allocBytes: 0, mtimeMs: now, atimeMs: now, birthtimeMs: now, nlink: 1, ino: "4", lastSeenMs: now },
+				{ volId: "C:", path: "C:\\root\\onlyA\\onlyB\\sdk\\big.bin", parentPath: "C:\\root\\onlyA\\onlyB\\sdk", name: "big.bin", entryType: "file", sizeBytes: 80_000_000, allocBytes: 80_000_000, mtimeMs: now, atimeMs: now, birthtimeMs: now, nlink: 1, ino: "5", lastSeenMs: now },
+				{ volId: "C:", path: "C:\\root\\onlyA\\onlyB\\setup.exe", parentPath: "C:\\root\\onlyA\\onlyB", name: "setup.exe", entryType: "file", sizeBytes: 20_000_000, allocBytes: 20_000_000, mtimeMs: now, atimeMs: now, birthtimeMs: now, nlink: 1, ino: "6", lastSeenMs: now },
+			]);
+		} finally {
+			handle.close();
+		}
+
+		const drilled = queryDirectoryChildren("C:\\root", { iduHome: home, now: () => now });
+		assert.deepEqual(drilled.collapsedSegments, ["onlyA", "onlyB"]);
+		assert.equal(drilled.resolvedPath, "C:\\root\\onlyA\\onlyB");
+		assert.equal(drilled.nodes.length, 2);
+		assert.equal(drilled.nodes[0]?.label, "sdk");
+		assert.equal(drilled.nodes[0]?.contentKind, "sdk-toolchain");
+		assert.equal(drilled.nodes[1]?.label, "setup.exe");
+		assert.equal(drilled.nodes[1]?.contentKind, "installer-archive");
+
+		// Test authenticated /children endpoint + deciding on a drilled-down child
+		const running = await startDiskMapServer({
+			iduHome: home,
+			hardware: null,
+			focus: "all",
+			openBrowser: false,
+			idleTimeoutMs: 30_000,
+			now: () => now,
+		});
+		try {
+			const page = await fetch(running.url);
+			const pageHtml = await page.text();
+			const token = pageHtml.match(/const ACTION_TOKEN = "([a-f0-9]+)"/)![1];
+
+			const unauth = await fetch(`http://127.0.0.1:${running.port}/children?path=${encodeURIComponent("C:\\root")}`);
+			assert.equal(unauth.status, 403);
+
+			const okChildren = await fetch(
+				`http://127.0.0.1:${running.port}/children?path=${encodeURIComponent("C:\\root")}`,
+				{ headers: { "X-Idu-Action-Token": token } },
+			);
+			assert.equal(okChildren.status, 200);
+			const childBody = (await okChildren.json()) as {
+				collapsedSegments: string[];
+				nodes: Array<{ id: string; label: string }>;
+			};
+			assert.deepEqual(childBody.collapsedSegments, ["onlyA", "onlyB"]);
+			const sdkId = childBody.nodes.find((n) => n.label === "sdk")!.id;
+
+			// Submit keep decision on the drilled-down child node
+			const decide = await fetch(`http://127.0.0.1:${running.port}/decide`, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Origin: `http://127.0.0.1:${running.port}`,
+					"X-Idu-Action-Token": token,
+				},
+				body: JSON.stringify({ decisions: [{ nodeId: sdkId, action: "keep" }] }),
+			});
+			assert.equal(decide.status, 200);
+			const decideJson = (await decide.json()) as { exclusionsAdded: Array<{ path: string }> };
+			assert.equal(decideJson.exclusionsAdded.length, 1);
+			assert.equal(decideJson.exclusionsAdded[0]?.path, "C:\\root\\onlyA\\onlyB\\sdk");
+		} finally {
+			await running.close();
+		}
 	} finally {
 		rmSync(home, { recursive: true, force: true });
 	}

@@ -31,8 +31,11 @@ import {
  * - Binds exclusively to `127.0.0.1:0` (OS-assigned random loopback port).
  * - Never writes any `.html` file to `%TEMP%`, `~/.idu/`, or the workspace.
  * - `GET /?t=<bootToken>` authenticates with a timing-safe random token and
- *   serves the compiled HTML + compact JSON payload (`<= 50` nodes) with a
- *   fresh single-use `actionToken` (CSRF) and strict CSP.
+ *   serves the compiled HTML + compact JSON payload (`<= 30` nodes per level)
+ *   with a fresh single-use `actionToken` (CSRF) and strict CSP.
+ * - `GET /children?path=<dir>` authenticates with `X-Idu-Action-Token` + `Host`
+ *   to support instant hierarchical drill-down with automatic single-child
+ *   chain collapse from `storage_index.db`.
  * - `POST /decide` verifies `Host`, `Origin`/`Sec-Fetch-Site`, body size cap
  *   (`256 KiB`), and single-use `X-Idu-Action-Token`, processes decisions via
  *   `exclusions.json` + 2-phase `DiskActionPlan`, and immediately calls
@@ -52,14 +55,27 @@ export const DISK_MAP_FOCUSES: readonly DiskMapFocus[] = [
 ];
 
 export const DISK_MAP_DEFAULT_IDLE_MS = 3 * 60 * 1000;
-export const DISK_MAP_MAX_NODES = 50;
+export const DISK_MAP_MAX_NODES = 30;
 const MAX_DECIDE_BODY_BYTES = 256 * 1024;
+const MAX_CHAIN_COLLAPSE_HOPS = 8;
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+export type ContentKind =
+	| "sdk-toolchain"
+	| "tool-cache"
+	| "installer-archive"
+	| "duplicate"
+	| "git-repo"
+	| "folder"
+	| "file";
 
 export interface FloorplanNode extends DiskMapNodeRef {
 	ageDays: number;
 	ageBand: "active" | "aging" | "cold";
+	contentKind: ContentKind;
 	onPrimaryOs: boolean;
+	hasChildren?: boolean;
+	collapsedLabel?: string;
 	isAggregate?: boolean;
 }
 
@@ -72,6 +88,15 @@ export interface DiskMapPayload {
 	totalBytes: number;
 	totalMatchedNodes: number;
 	excludedCount: number;
+	nodes: FloorplanNode[];
+}
+
+export interface DirectoryChildrenResult {
+	ok: true;
+	requestedPath: string;
+	resolvedPath: string;
+	collapsedSegments: string[];
+	totalBytes: number;
 	nodes: FloorplanNode[];
 }
 
@@ -117,6 +142,32 @@ export interface RunningDiskMapServer {
 	browserOpened: boolean;
 }
 
+const SDK_TOOLCHAIN_RE =
+	/(?:^|[\\/])(?:sdk|toolchains?|llvm|clang|bisheng|ndk|jdk|jre|openharmony|hms|command-?line-?tools|android-sdk|xcode|rustup|mingw|msvc|huawei|devecostudio)(?:[\\/]|$)/i;
+const INSTALLER_ARCHIVE_RE =
+	/\.(?:exe|msi|zip|7z|rar|tar|gz|tgz|xz|bz2|iso|dmg|pkg|apk|aab|whl|deb|rpm)$/i;
+const INSTALLER_NAME_RE = /(?:installer|setup|dist|release|devecostudio)/i;
+
+/**
+ * Classifies a filesystem node into a visual content category so the Floorplan
+ * palette differentiates SDKs, caches, installers, duplicates, repos, and
+ * generic folders rather than rendering a monochrome age slab.
+ */
+export function classifyContentKind(
+	targetPath: string,
+	category: DiskMapNodeRef["category"],
+	isDirectory: boolean,
+): ContentKind {
+	if (category === "duplicated-folder" || category === "duplicate-group") return "duplicate";
+	if (category === "tool-cache") return "tool-cache";
+	if (category === "cold-repo") return "git-repo";
+	const leaf = basename(targetPath) || targetPath;
+	if (INSTALLER_ARCHIVE_RE.test(leaf)) return "installer-archive";
+	if (SDK_TOOLCHAIN_RE.test(targetPath)) return "sdk-toolchain";
+	if (INSTALLER_NAME_RE.test(leaf)) return "installer-archive";
+	return isDirectory ? "folder" : "file";
+}
+
 function makeNodeId(category: string, targetPath: string): string {
 	return `node-${createHash("sha256").update(`${category}:${targetPath}`).digest("hex").slice(0, 12)}`;
 }
@@ -139,10 +190,161 @@ function safeTokenEquals(a: string, b: string): boolean {
 	return timingSafeEqual(bufA, bufB);
 }
 
+function normalizePathKey(p: string): string {
+	return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function isChildPath(childNorm: string, parentNorm: string): boolean {
+	return childNorm !== parentNorm && childNorm.startsWith(`${parentNorm}/`);
+}
+
+interface RawChildRow {
+	vol_id: string;
+	path: string;
+	name: string;
+	entry_type: string;
+	size_bytes: number;
+	mtime_ms: number;
+}
+
+/**
+ * Queries direct children of `targetPath` from `storage_index.db`, automatically
+ * collapsing single-child intermediate directory chains (up to 8 hops) so the
+ * Floorplan jumps straight to the first meaningful branching level.
+ */
+export function queryDirectoryChildren(
+	targetPath: string,
+	options: {
+		iduHome?: string;
+		dbPath?: string;
+		primaryOsVolId?: string | null;
+		exclusions?: DiskExclusionEntry[];
+		platform?: SupportedPlatform;
+		now?: () => number;
+		maxNodes?: number;
+	} = {},
+): DirectoryChildrenResult {
+	const nowMs = (options.now ?? Date.now)();
+	const platform = options.platform ?? (process.platform as SupportedPlatform);
+	const primaryOsVolId = options.primaryOsVolId ?? null;
+	const exclusions =
+		options.exclusions ?? loadDiskExclusions({ iduHome: options.iduHome, platform });
+	const maxNodes = Math.max(10, Math.min(60, options.maxNodes ?? 48));
+
+	const handle = openDiskIndex({ iduHome: options.iduHome, dbPath: options.dbPath });
+	try {
+		const db = handle.db;
+
+		const fetchDirect = (parentPath: string): RawChildRow[] => {
+			const cleaned = parentPath.replace(/[\\/]+$/, "");
+			const winVariant = cleaned.replace(/\//g, "\\");
+			const posixVariant = cleaned.replace(/\\/g, "/");
+			const stmt = db.prepare(
+				`SELECT vol_id, path, name, entry_type, size_bytes, mtime_ms
+				 FROM entries
+				 WHERE parent_path = ? OR parent_path = ? OR LOWER(parent_path) = LOWER(?)`,
+			);
+			return stmt.all(winVariant, posixVariant, winVariant) as unknown as RawChildRow[];
+		};
+
+		const sumDirStats = (dirPath: string): { sizeBytes: number; mtimeMs: number; childCount: number } => {
+			const cleanWin = dirPath.replace(/[\\/]+$/, "").replace(/\//g, "\\");
+			const cleanPosix = dirPath.replace(/[\\/]+$/, "").replace(/\\/g, "/");
+			const row = db
+				.prepare(
+					`SELECT COALESCE(SUM(size_bytes), 0) AS total, COALESCE(MAX(mtime_ms), 0) AS max_mtime
+					 FROM entries
+					 WHERE entry_type = 'file' AND (path LIKE ? OR path LIKE ?)`,
+				)
+				.get(`${cleanWin}\\%`, `${cleanPosix}/%`) as
+				| { total?: number; max_mtime?: number }
+				| undefined;
+			const countRow = db
+				.prepare(
+					`SELECT COUNT(1) AS cnt FROM entries WHERE parent_path = ? OR parent_path = ?`,
+				)
+				.get(cleanWin, cleanPosix) as { cnt?: number } | undefined;
+			return {
+				sizeBytes: Math.max(0, Number(row?.total ?? 0)),
+				mtimeMs: Number(row?.max_mtime ?? 0),
+				childCount: Number(countRow?.cnt ?? 0),
+			};
+		};
+
+		let currentPath = targetPath;
+		const collapsedSegments: string[] = [];
+		let directRows = fetchDirect(currentPath).filter(
+			(r) => !isPathExcluded(r.path, exclusions, platform),
+		);
+
+		// Auto-collapse single-child directory chains (e.g. a/b/c/d -> jump directly to d).
+		for (let hop = 0; hop < MAX_CHAIN_COLLAPSE_HOPS; hop++) {
+			if (directRows.length !== 1) break;
+			const only = directRows[0]!;
+			if (only.entry_type !== "dir") break;
+			const nextRows = fetchDirect(only.path).filter(
+				(r) => !isPathExcluded(r.path, exclusions, platform),
+			);
+			if (nextRows.length === 0) break;
+			collapsedSegments.push(only.name || basename(only.path));
+			currentPath = only.path;
+			directRows = nextRows;
+		}
+
+		const nodes: FloorplanNode[] = [];
+		for (const row of directRows) {
+			const isDir = row.entry_type === "dir";
+			let sizeBytes = Math.max(0, Number(row.size_bytes) || 0);
+			let mtimeMs = Number(row.mtime_ms) || 0;
+			let hasChildren = false;
+			if (isDir) {
+				const stats = sumDirStats(row.path);
+				sizeBytes = stats.sizeBytes;
+				if (stats.mtimeMs > 0) mtimeMs = stats.mtimeMs;
+				hasChildren = stats.childCount > 0;
+			}
+			if (sizeBytes <= 0 && !hasChildren) continue;
+			const ageDays = daysSince(mtimeMs, nowMs);
+			const category: DiskMapNodeRef["category"] = isDir ? "heavy-dir" : "cold-dir";
+			nodes.push({
+				id: makeNodeId(category, row.path),
+				label: row.name || basename(row.path) || row.path,
+				path: row.path,
+				volId: row.vol_id,
+				sizeBytes: Math.max(1, sizeBytes),
+				mtimeMs,
+				ageDays,
+				ageBand: computeAgeBand(ageDays),
+				contentKind: classifyContentKind(row.path, category, isDir),
+				category,
+				copyCount: 1,
+				onPrimaryOs: primaryOsVolId !== null && row.vol_id === primaryOsVolId,
+				isDirectory: isDir,
+				hasChildren,
+			});
+		}
+
+		nodes.sort((a, b) => b.sizeBytes - a.sizeBytes || a.label.localeCompare(b.label));
+		const capped = nodes.slice(0, maxNodes);
+		const totalBytes = capped.reduce((acc, n) => acc + n.sizeBytes, 0);
+
+		return {
+			ok: true,
+			requestedPath: targetPath,
+			resolvedPath: currentPath,
+			collapsedSegments,
+			totalBytes,
+			nodes: capped,
+		};
+	} finally {
+		handle.close();
+	}
+}
+
 /**
  * Queries `storage_index.db` (metadata-only) and produces a compact JSON
- * payload (`<= maxNodes`) focused on ambiguous disk items, filtering out any
- * Tier-1 exclusions from `~/.idu/ecosystem/exclusions.json`.
+ * payload (`<= maxNodes`) focused on top-level non-overlapping disk nodes,
+ * filtering out Tier-1 exclusions from `~/.idu/ecosystem/exclusions.json`.
  */
 export async function buildDiskMapPayload(
 	options: BuildDiskMapPayloadOptions = {},
@@ -190,25 +392,31 @@ export async function buildDiskMapPayload(
 
 	try {
 		const db = handle.db;
-		const sumDirSize = (dirPath: string): { sizeBytes: number; mtimeMs: number } => {
+		const sumDirSize = (dirPath: string): { sizeBytes: number; mtimeMs: number; hasChildren: boolean } => {
 			try {
-				const sepWin = `${dirPath.replace(/[\\/]+$/, "")}\\`;
-				const sepPosix = `${dirPath.replace(/[\\/]+$/, "")}/`;
+				const cleanWin = dirPath.replace(/[\\/]+$/, "").replace(/\//g, "\\");
+				const cleanPosix = dirPath.replace(/[\\/]+$/, "").replace(/\\/g, "/");
 				const row = db
 					.prepare(
 						`SELECT COALESCE(SUM(size_bytes), 0) AS total, COALESCE(MAX(mtime_ms), 0) AS max_mtime
 						 FROM entries
 						 WHERE entry_type = 'file' AND (path = ? OR path LIKE ? OR path LIKE ?)`,
 					)
-					.get(dirPath, `${sepWin}%`, `${sepPosix}%`) as
+					.get(dirPath, `${cleanWin}\\%`, `${cleanPosix}/%`) as
 					| { total?: number; max_mtime?: number }
 					| undefined;
+				const cnt = db
+					.prepare(
+						`SELECT COUNT(1) AS cnt FROM entries WHERE parent_path = ? OR parent_path = ?`,
+					)
+					.get(cleanWin, cleanPosix) as { cnt?: number } | undefined;
 				return {
 					sizeBytes: Math.max(1, Number(row?.total ?? 0)),
 					mtimeMs: Number(row?.max_mtime ?? 0),
+					hasChildren: Number(cnt?.cnt ?? 0) > 0,
 				};
 			} catch {
-				return { sizeBytes: 1, mtimeMs: 0 };
+				return { sizeBytes: 1, mtimeMs: 0, hasChildren: false };
 			}
 		};
 
@@ -226,7 +434,7 @@ export async function buildDiskMapPayload(
 				if (activeCopies.length < 2) continue;
 				const enriched = activeCopies.map((c) => {
 					const stats = sumDirSize(c.path);
-					return { ...c, sizeBytes: stats.sizeBytes, mtimeMs: stats.mtimeMs };
+					return { ...c, ...stats };
 				});
 				const sorted = [...enriched].sort((a, b) => b.sizeBytes - a.sizeBytes);
 				const primary = sorted[0]!;
@@ -242,12 +450,14 @@ export async function buildDiskMapPayload(
 						mtimeMs: folder.mtimeMs,
 						ageDays,
 						ageBand: computeAgeBand(ageDays),
+						contentKind: "duplicate",
 						category: "duplicated-folder",
 						copyCount: sorted.length,
 						onPrimaryOs: primaryOsVolId !== null && folder.volId === primaryOsVolId,
 						keepPath: i === 0 ? undefined : primary.path,
 						duplicatePaths: i === 0 ? undefined : [folder.path],
 						isDirectory: true,
+						hasChildren: folder.hasChildren,
 					});
 				}
 			}
@@ -272,6 +482,7 @@ export async function buildDiskMapPayload(
 						mtimeMs: nowMs,
 						ageDays: 0,
 						ageBand: "aging",
+						contentKind: "duplicate",
 						category: "duplicate-group",
 						copyCount: grp.files.length,
 						onPrimaryOs: primaryOsVolId !== null && firstDupe.volId === primaryOsVolId,
@@ -299,10 +510,12 @@ export async function buildDiskMapPayload(
 					mtimeMs,
 					ageDays,
 					ageBand: computeAgeBand(ageDays),
+					contentKind: "git-repo",
 					category: "cold-repo",
 					copyCount: 1,
 					onPrimaryOs: primaryOsVolId !== null && repo.volId === primaryOsVolId,
 					isDirectory: true,
+					hasChildren: repoStats.hasChildren,
 				});
 			}
 
@@ -318,6 +531,7 @@ export async function buildDiskMapPayload(
 					mtimeMs: cand.mtimeMs,
 					ageDays,
 					ageBand: computeAgeBand(ageDays),
+					contentKind: classifyContentKind(cand.path, "cold-dir", false),
 					category: "cold-dir",
 					copyCount: 1,
 					onPrimaryOs: primaryOsVolId !== null && cand.volId === primaryOsVolId,
@@ -329,20 +543,23 @@ export async function buildDiskMapPayload(
 		if (wantCaches) {
 			const caches = queryToolCaches(db);
 			for (const cache of caches) {
+				const stats = sumDirSize(cache.rootPath);
 				pushNode({
 					id: makeNodeId("tool-cache", cache.rootPath),
 					label: `${cache.tool} cache`,
 					path: cache.rootPath,
 					volId: cache.volId,
 					sizeBytes: Math.max(1, cache.sizeBytes),
-					mtimeMs: nowMs,
-					ageDays: 0,
-					ageBand: "active",
+					mtimeMs: stats.mtimeMs || nowMs,
+					ageDays: daysSince(stats.mtimeMs || nowMs, nowMs),
+					ageBand: computeAgeBand(daysSince(stats.mtimeMs || nowMs, nowMs)),
+					contentKind: "tool-cache",
 					category: "tool-cache",
 					copyCount: 1,
 					onPrimaryOs: primaryOsVolId !== null && cache.volId === primaryOsVolId,
 					hardlinkSensitive: cache.cacheKind === "hardlink-sensitive",
 					isDirectory: true,
+					hasChildren: stats.hasChildren,
 				});
 			}
 		}
@@ -353,46 +570,42 @@ export async function buildDiskMapPayload(
 			// and its nested children are never both plotted as sibling treemap
 			// blocks (which would double-count bytes). If one child accounts for
 			// >= 90% of a wrapper directory, skip the wrapper to surface the real payload.
-			const normDir = (p: string) =>
-				p
-					.replace(/\\/g, "/")
-					.replace(/\/+$/, "")
-					.toLowerCase();
-			const isChildOf = (child: string, parent: string) =>
-				child !== parent && child.startsWith(`${parent}/`);
 			const nonOverlapping: typeof heavy.directories = [];
-			const sortedHeavy = heavy.directories.map((d) => ({ dir: d, norm: normDir(d.path) }));
+			const sortedHeavy = heavy.directories.map((d) => ({ dir: d, norm: normalizePathKey(d.path) }));
 			for (const entry of sortedHeavy) {
-				// Skip single-child wrapper directories (>= 90% of size inside one direct/nested child)
 				const dominantChild = sortedHeavy.find(
 					(other) =>
-						isChildOf(other.norm, entry.norm) &&
+						isChildPath(other.norm, entry.norm) &&
 						other.dir.sizeBytes >= entry.dir.sizeBytes * 0.9,
 				);
 				if (dominantChild) continue;
-				// Skip if an already-kept ancestor or descendant overlaps this path
 				const overlaps = nonOverlapping.some((kept) => {
-					const kn = normDir(kept.path);
-					return kn === entry.norm || isChildOf(entry.norm, kn) || isChildOf(kn, entry.norm);
+					const kn = normalizePathKey(kept.path);
+					return kn === entry.norm || isChildPath(entry.norm, kn) || isChildPath(kn, entry.norm);
 				});
 				if (overlaps) continue;
 				nonOverlapping.push(entry.dir);
 				if (nonOverlapping.length >= maxNodes) break;
 			}
 			for (const dir of nonOverlapping) {
+				const stats = sumDirSize(dir.path);
+				const mtimeMs = stats.mtimeMs || nowMs;
+				const ageDays = daysSince(mtimeMs, nowMs);
 				pushNode({
 					id: makeNodeId("heavy-dir", dir.path),
 					label: basename(dir.path) || dir.path,
 					path: dir.path,
 					volId: dir.volId,
 					sizeBytes: dir.sizeBytes,
-					mtimeMs: nowMs,
-					ageDays: 0,
-					ageBand: "active",
+					mtimeMs,
+					ageDays,
+					ageBand: computeAgeBand(ageDays),
+					contentKind: classifyContentKind(dir.path, "heavy-dir", true),
 					category: "heavy-dir",
 					copyCount: 1,
 					onPrimaryOs: primaryOsVolId !== null && dir.volId === primaryOsVolId,
 					isDirectory: true,
+					hasChildren: stats.hasChildren,
 				});
 			}
 		}
@@ -425,6 +638,7 @@ export async function buildDiskMapPayload(
 				mtimeMs: nowMs,
 				ageDays: 0,
 				ageBand: "aging",
+				contentKind: "folder",
 				category: "heavy-dir",
 				copyCount: 1,
 				onPrimaryOs: false,
@@ -529,6 +743,13 @@ export async function startDiskMapServer(
 		idleTimeoutSec: Math.round(idleTimeoutMs / 1000),
 	});
 
+	// Track all nodes served (root + any drilled-down children) so `POST /decide`
+	// can validate decisions made at any folder depth without widening trust.
+	const knownNodes = new Map<string, FloorplanNode>();
+	for (const node of payload.nodes) {
+		if (!node.isAggregate) knownNodes.set(node.id, node);
+	}
+
 	let decided = false;
 	let closed = false;
 	let idleTimer: NodeJS.Timeout | null = null;
@@ -571,6 +792,39 @@ export async function startDiskMapServer(
 					"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
 			});
 			res.end(html);
+			return;
+		}
+
+		if (req.method === "GET" && parsedUrl.pathname === "/children") {
+			const suppliedAction = String(req.headers["x-idu-action-token"] ?? "");
+			if (!suppliedAction || !safeTokenEquals(suppliedAction, actionToken)) {
+				sendJson(res, 403, { error: "Invalid action token." });
+				return;
+			}
+			const targetPath = parsedUrl.searchParams.get("path") ?? "";
+			if (!targetPath.trim()) {
+				sendJson(res, 400, { error: "Missing 'path' query parameter." });
+				return;
+			}
+			resetIdleTimer();
+			try {
+				const result = queryDirectoryChildren(targetPath, {
+					iduHome: options.iduHome,
+					dbPath: options.dbPath,
+					primaryOsVolId: payload.primaryOsVolId,
+					exclusions: options.exclusions,
+					platform: options.platform,
+					now: options.now,
+				});
+				for (const node of result.nodes) {
+					if (!node.isAggregate) knownNodes.set(node.id, node);
+				}
+				sendJson(res, 200, result);
+			} catch (err) {
+				sendJson(res, 500, {
+					error: err instanceof Error ? err.message : String(err),
+				});
+			}
 			return;
 		}
 
@@ -636,7 +890,7 @@ export async function startDiskMapServer(
 			decided = true;
 			const result = processDiskDecisions({
 				decisions,
-				nodes: payload.nodes.filter((n) => !n.isAggregate),
+				nodes: [...knownNodes.values()],
 				coldVaultMount: payload.coldVaultMount,
 				iduHome: options.iduHome,
 				platform: options.platform,
@@ -645,7 +899,6 @@ export async function startDiskMapServer(
 			});
 			options.onDecide?.(result);
 			sendJson(res, 200, result);
-			// Release port immediately after response finishes flushing.
 			res.on("finish", () => {
 				void shutdown("decided", result);
 			});
@@ -670,7 +923,6 @@ export async function startDiskMapServer(
 				resolveDone({ reason, result });
 				resolve();
 			});
-			// Force-drop keep-alive sockets so shutdown is instant.
 			server.closeAllConnections?.();
 		});
 	};
