@@ -8,7 +8,11 @@ import {
 	type McpWorkerNotificationParams,
 } from "../src/mcp-handlers.js";
 import { IDU_LOGS_DIR, IDU_SESSIONS_DIR } from "../src/config.js";
-import { CrossCliProcessManager } from "../src/process-manager.js";
+import {
+	CrossCliProcessManager,
+	sanitizeRunRecordForDisk,
+	writeSessionRecordAtomic,
+} from "../src/process-manager.js";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -842,6 +846,110 @@ test("MCP initialize advertises logging capability, wait returns stillRunning on
 		setWorkerNotificationSink(null);
 		try { rmSync(sessionPath, { force: true }); } catch {}
 		try { rmSync(logPath, { force: true }); } catch {}
+	}
+});
+
+test("writeSessionRecordAtomic & getStatus redact secrets in request.task and args[], and idu_worker wait supports multi-run run_ids[]", async () => {
+	delete process.env.IDU_WORKER;
+	mkdirSync(IDU_SESSIONS_DIR, { recursive: true });
+	mkdirSync(IDU_LOGS_DIR, { recursive: true });
+
+	const stamp = Date.now();
+	const runA = `test-multi-a-${stamp}`;
+	const runB = `test-multi-b-${stamp}`;
+	const sessA = join(IDU_SESSIONS_DIR, `${runA}.json`);
+	const sessB = join(IDU_SESSIONS_DIR, `${runB}.json`);
+	const logA = join(IDU_LOGS_DIR, `${runA}.log`);
+	const logB = join(IDU_LOGS_DIR, `${runB}.log`);
+	const synthKey = "sk-" + "proj-" + "SessionSecret9876543210ABCDEF";
+	const synthWebhook = "LiveWebhookSecret987654321";
+
+	try {
+		const rawRecA = {
+			runId: runA,
+			sessionId: `sess-${runA}`,
+			request: {
+				task: `Inspect config with ${synthKey} and WEBHOOK_SECRET=${synthWebhook}`,
+				profile: "explore-1",
+				workingDir: process.cwd(),
+			},
+			profile: { harness: "pi", model: "test", permissions: "read-only" as const },
+			command: "pi",
+			args: ["--prompt", `Use ${synthKey}`],
+			pid: process.pid,
+			runnerPid: process.pid,
+			status: "running" as const,
+			exitCode: null,
+			startedAt: new Date().toISOString(),
+			logPath: logA,
+		};
+		const rawRecB = {
+			...rawRecA,
+			runId: runB,
+			sessionId: `sess-${runB}`,
+			logPath: logB,
+		};
+
+		writeFileSync(logA, "", "utf8");
+		writeFileSync(logB, "", "utf8");
+		writeSessionRecordAtomic(sessA, rawRecA);
+		writeSessionRecordAtomic(sessB, rawRecB);
+
+		// Persisted session JSON on disk MUST NOT contain raw secrets in task or args[]
+		const persistedA = readFileSync(sessA, "utf8");
+		assert.ok(!persistedA.includes(synthKey), "session JSON must redact request.task and args[]");
+		assert.ok(!persistedA.includes(synthWebhook), "session JSON must redact env secret in task");
+
+		const sanitized = sanitizeRunRecordForDisk(rawRecA);
+		assert.ok(!sanitized.request.task.includes(synthKey));
+		assert.ok(!sanitized.args.join(" ").includes(synthKey));
+
+		// Both running: short-slice multi-run wait returns waitTimedOut=true, stillRunningCount=2
+		const bothWait = (await handleMcpMethod("tools/call", {
+			name: "idu_worker",
+			arguments: { action: "wait", run_ids: [runA, runB], timeout_ms: 40 },
+		})) as { isError?: boolean; content: Array<{ text: string }> };
+		assert.notEqual(bothWait.isError, true);
+		const bothParsed = JSON.parse(bothWait.content[0].text) as {
+			completed: unknown[];
+			running: Array<{ runId: string }>;
+			stillRunningCount: number;
+			waitTimedOut: boolean;
+		};
+		assert.equal(bothParsed.completed.length, 0);
+		assert.equal(bothParsed.stillRunningCount, 2);
+		assert.equal(bothParsed.waitTimedOut, true);
+
+		// Complete runB while runA stays running: multi-run wait wakes immediately with runB
+		writeSessionRecordAtomic(sessB, {
+			...rawRecB,
+			status: "completed",
+			exitCode: 0,
+			completedAt: new Date().toISOString(),
+			resultSummary: `Completed safely without leaking ${synthKey}`,
+		});
+
+		const oneDone = (await handleMcpMethod("tools/call", {
+			name: "idu_worker",
+			arguments: { action: "wait", run_ids: [runA, runB], timeout_ms: 2_000 },
+		})) as { isError?: boolean; content: Array<{ text: string }> };
+		assert.notEqual(oneDone.isError, true);
+		const oneParsed = JSON.parse(oneDone.content[0].text) as {
+			completed: Array<{ runId: string; summary: string }>;
+			running: Array<{ runId: string }>;
+			stillRunningCount: number;
+			waitTimedOut: boolean;
+		};
+		assert.equal(oneParsed.waitTimedOut, false);
+		assert.equal(oneParsed.completed.length, 1);
+		assert.equal(oneParsed.completed[0]?.runId, runB);
+		assert.ok(!oneParsed.completed[0]?.summary.includes(synthKey));
+		assert.equal(oneParsed.stillRunningCount, 1);
+		assert.equal(oneParsed.running[0]?.runId, runA);
+	} finally {
+		for (const f of [sessA, sessB, logA, logB]) {
+			try { rmSync(f, { force: true }); } catch {}
+		}
 	}
 });
 

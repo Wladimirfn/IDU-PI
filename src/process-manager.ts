@@ -6,6 +6,7 @@ import {
 	realpathSync,
 	mkdirSync,
 	createWriteStream,
+	unlinkSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
@@ -46,6 +47,37 @@ import { writeJsonAtomic } from "./json-file.js";
 import { DEFAULT_DELEGATE_TIMEOUT_MS, STARTUP_GRACE_MS } from "./timeouts.js";
 import { errorMessage } from "./errors.js";
 export { writeJsonAtomic } from "./json-file.js";
+
+/**
+ * Returns a disk-safe copy of `RunRecord` with secrets redacted across
+ * `request.task`, `args[]`, `resultSummary`, and `error` so persisted
+ * `~/.idu/sessions/<runId>.json` files never store live credentials.
+ */
+export function sanitizeRunRecordForDisk(record: RunRecord): RunRecord {
+	return {
+		...record,
+		request: record.request
+			? {
+					...record.request,
+					task:
+						typeof record.request.task === "string"
+							? redactSecretsInText(record.request.task)
+							: record.request.task,
+				}
+			: record.request,
+		args: Array.isArray(record.args)
+			? record.args.map((arg) => (typeof arg === "string" ? redactSecretsInText(arg) : arg))
+			: record.args,
+		...(record.resultSummary !== undefined
+			? { resultSummary: redactSecretsInText(record.resultSummary) }
+			: {}),
+		...(record.error !== undefined ? { error: redactSecretsInText(record.error) } : {}),
+	};
+}
+
+export function writeSessionRecordAtomic(sessionPath: string, record: RunRecord): void {
+	writeJsonAtomic(sessionPath, sanitizeRunRecordForDisk(record));
+}
 
 function generateRunId(profile: string): string {
 	const now = new Date();
@@ -451,7 +483,7 @@ export class CrossCliProcessManager {
 
 		ensureIduDirectories();
 		writeJsonAtomic(specPath, spec);
-		writeJsonAtomic(sessionPath, record);
+		writeSessionRecordAtomic(sessionPath, record);
 
 		// 11. Spawn detached runner daemon
 		const runnerScript = getRunnerScriptPath();
@@ -465,16 +497,21 @@ export class CrossCliProcessManager {
 			});
 			runnerProcess.unref();
 		} catch (spawnErr) {
+			try {
+				unlinkSync(specPath);
+			} catch {
+				/* best effort */
+			}
 			sessionLock.release();
 			record.status = "failed";
 			record.error = errorMessage(spawnErr);
 			record.completedAt = new Date().toISOString();
-			writeJsonAtomic(sessionPath, record);
+			writeSessionRecordAtomic(sessionPath, record);
 			throw spawnErr;
 		}
 
 		record.runnerPid = runnerProcess.pid;
-		writeJsonAtomic(sessionPath, record);
+		writeSessionRecordAtomic(sessionPath, record);
 		if (runnerProcess.pid) {
 			sessionLock.updatePid?.(runnerProcess.pid);
 		}
@@ -589,7 +626,7 @@ export class CrossCliProcessManager {
 							: "Worker process terminated unexpectedly");
 				}
 				record.completedAt = record.completedAt || new Date().toISOString();
-				writeJsonAtomic(sessionPath, record);
+				writeSessionRecordAtomic(sessionPath, record);
 			}
 		}
 
@@ -644,12 +681,7 @@ export class CrossCliProcessManager {
 			}
 		}
 
-		if (record) {
-			if (record.resultSummary) record.resultSummary = redactSecretsInText(record.resultSummary);
-			if (record.error) record.error = redactSecretsInText(record.error);
-		}
-
-		return record;
+		return record ? sanitizeRunRecordForDisk(record) : record;
 	}
 
 	public getResult(runId: string, verbose = false): DelegateResult | null {
@@ -698,6 +730,92 @@ export class CrossCliProcessManager {
 			return res;
 		}
 		return this.getResult(runId, verbose);
+	}
+
+	/**
+	 * Waits in a bounded slice across multiple run IDs and returns as soon as
+	 * ANY worker reaches a terminal status (or when `timeoutMs` expires).
+	 */
+	public async waitForAnyCompletion(
+		runIds: readonly string[],
+		timeoutMs = DEFAULT_DELEGATE_TIMEOUT_MS,
+		verbose = false,
+	): Promise<{
+		completed: DelegateResult[];
+		running: Array<{
+			runId: string;
+			profile: string;
+			status: RunRecord["status"];
+			health?: RunRecord["health"];
+			durationMs: number;
+			lastActivityAt?: string;
+			bytesEmitted?: number;
+		}>;
+		notFound: string[];
+		stillRunningCount: number;
+		waitTimedOut: boolean;
+	}> {
+		const uniqueIds = [...new Set(runIds.map((id) => id.trim()).filter(Boolean))];
+		const start = Date.now();
+		const boundedTimeout = Math.max(0, timeoutMs);
+
+		const snapshot = () => {
+			const completed: DelegateResult[] = [];
+			const running: Array<{
+				runId: string;
+				profile: string;
+				status: RunRecord["status"];
+				health?: RunRecord["health"];
+				durationMs: number;
+				lastActivityAt?: string;
+				bytesEmitted?: number;
+			}> = [];
+			const notFound: string[] = [];
+
+			for (const id of uniqueIds) {
+				const st = this.getStatus(id);
+				if (!st) {
+					notFound.push(id);
+					continue;
+				}
+				if (st.status !== "running" && st.status !== "pending") {
+					const res = this.getResult(id, verbose);
+					if (res) completed.push(res);
+					continue;
+				}
+				const startedMs = new Date(st.startedAt).getTime();
+				running.push({
+					runId: st.runId,
+					profile: st.request?.profile || "unknown",
+					status: st.status,
+					...(st.health ? { health: st.health } : {}),
+					durationMs: Number.isFinite(startedMs) ? Math.max(0, Date.now() - startedMs) : 0,
+					...(st.lastActivityAt ? { lastActivityAt: st.lastActivityAt } : {}),
+					...(st.bytesEmitted !== undefined ? { bytesEmitted: st.bytesEmitted } : {}),
+				});
+			}
+			return { completed, running, notFound };
+		};
+
+		for (;;) {
+			const cur = snapshot();
+			if (cur.completed.length > 0 || cur.running.length === 0) {
+				return {
+					...cur,
+					stillRunningCount: cur.running.length,
+					waitTimedOut: false,
+				};
+			}
+			const remaining = boundedTimeout - (Date.now() - start);
+			if (remaining <= 0) {
+				return {
+					...cur,
+					stillRunningCount: cur.running.length,
+					waitTimedOut: true,
+				};
+			}
+			await new Promise((r) => setTimeout(r, Math.min(1_500, remaining)));
+		}
 	}
 
 	private buildResult(

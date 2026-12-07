@@ -84,7 +84,7 @@ export const TOOLS = [
 	{
 		name: "idu_worker",
 		description:
-			"Read-only worker lifecycle (status | wait | result). Short-slice wait returns stillRunning=true if active; emits MCP completion notification; CLI fallback: `idu-pi wait <runId> --timeout 540000`.",
+			"Read-only worker lifecycle (status | wait | result). Short-slice wait; CLI fallback: `idu-pi wait <runId> --timeout 540000`.",
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -93,10 +93,15 @@ export const TOOLS = [
 					enum: ["status", "wait", "result"],
 					description: "status | wait | result.",
 				},
-				run_id: { type: "string", description: "Worker run ID returned by idu_delegate (required)." },
+				run_id: { type: "string", description: "Worker run ID." },
+				run_ids: {
+					type: "array",
+					items: { type: "string" },
+					description: "Multiple run IDs for wait (wakes on any).",
+				},
 				timeout_ms: {
 					type: "number",
-					description: "Wait slice ms for action='wait' (default: 30000; returns stillRunning=true if active).",
+					description: "Wait slice ms (default: 30000).",
 				},
 				verbose: { type: "boolean", description: "Include raw stdout/stderr (default: false)." },
 			},
@@ -139,7 +144,7 @@ export const TOOLS = [
 				cwd: { type: "string", description: "Alias for working_dir." },
 				async: {
 					type: "boolean",
-					description: "Run detached and return runId; wait via idu_worker(wait) or `idu-pi wait <runId> --timeout 540000` (do NOT use --follow).",
+					description: "Run detached; wait via idu_worker(wait) or `idu-pi wait <runId> --timeout 540000` (do NOT use --follow).",
 				},
 				timeout_ms: { type: "number", description: "Timeout ms (default: 300000)." },
 				context_files: { type: "array", items: { type: "string" }, description: "Context file paths." },

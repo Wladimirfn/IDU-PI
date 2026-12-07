@@ -418,10 +418,19 @@ export async function handleWorkerResult(args: HandlerArgs): Promise<unknown> {
 }
 
 export async function handleWorkerWait(args: HandlerArgs): Promise<unknown> {
-	const runId = String(args.run_id || "");
 	const timeoutMs =
 		typeof args.timeout_ms === "number" ? args.timeout_ms : DEFAULT_MCP_WAIT_SLICE_MS;
 	const verbose = Boolean(args.verbose);
+	const rawRunIds = Array.isArray(args.run_ids)
+		? args.run_ids.map(String).map((s) => s.trim()).filter(Boolean)
+		: [];
+	if (rawRunIds.length > 0) {
+		const multi = await manager.waitForAnyCompletion(rawRunIds, timeoutMs, verbose);
+		return {
+			content: [{ type: "text", text: JSON.stringify(multi, null, 2) }],
+		};
+	}
+	const runId = String(args.run_id || "");
 	const res = await manager.waitForCompletion(runId, timeoutMs, verbose);
 	if (!res) {
 		return {
@@ -831,11 +840,19 @@ export async function handleProject(args: HandlerArgs): Promise<unknown> {
 
 export async function handleWorker(args: HandlerArgs): Promise<unknown> {
 	const action = String(args.action ?? "");
-	if (!args.run_id || !String(args.run_id).trim()) {
+	const hasRunId = Boolean(args.run_id && String(args.run_id).trim());
+	const hasRunIds =
+		Array.isArray(args.run_ids) && args.run_ids.some((id) => Boolean(String(id).trim()));
+	if (action === "wait") {
+		if (!hasRunId && !hasRunIds) {
+			return toolError("idu_worker action 'wait' requires 'run_id' or non-empty 'run_ids'.");
+		}
+		return handleWorkerWait(args);
+	}
+	if (!hasRunId) {
 		return toolError(`idu_worker action '${action || "?"}' requires 'run_id'.`);
 	}
 	if (action === "status") return handleWorkerStatus(args);
-	if (action === "wait") return handleWorkerWait(args);
 	if (action === "result") return handleWorkerResult(args);
 	return toolError(`Unknown idu_worker action '${action}'. Expected: status | wait | result.`);
 }
@@ -902,11 +919,11 @@ export async function handleMachineInspect(args: HandlerArgs): Promise<unknown> 
 				payload.duplicatedKnownFolders = queryDuplicatedKnownFolders(handle.db);
 			}
 			if (focus === "all" || focus === "ambiguous" || focus === "caches") {
-				payload.toolCaches = queryToolCaches(handle.db);
+				payload.toolCaches = queryToolCaches(handle.db, { limit: 50 });
 			}
 			if (focus === "all" || focus === "ambiguous" || focus === "cold") {
 				payload.staleGitRepos = await queryStaleGitRepos(handle.db, {});
-				payload.coldCandidates = queryColdCandidates(handle.db, { olderThanDays: coldDays });
+				payload.coldCandidates = queryColdCandidates(handle.db, { olderThanDays: coldDays, limit: 50 });
 			}
 			return toolText(payload);
 		} finally {
