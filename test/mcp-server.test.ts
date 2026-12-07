@@ -1,6 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { handleMcpMethod, LEGACY_TOOL_ALIASES, TOOLS } from "../src/mcp-server.js";
+import {
+	setWorkerNotificationSink,
+	stopAllRunWatchers,
+	watchRunCompletion,
+	type McpWorkerNotificationParams,
+} from "../src/mcp-handlers.js";
+import { IDU_LOGS_DIR, IDU_SESSIONS_DIR } from "../src/config.js";
+import { CrossCliProcessManager } from "../src/process-manager.js";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -739,6 +747,101 @@ test("MCP idu_capabilities resolves named fleets and project bindings via fleet/
 		if (prevIduHome === undefined) delete process.env.IDU_HOME;
 		else process.env.IDU_HOME = prevIduHome;
 		try { rmSync(isolated, { recursive: true, force: true }); } catch {}
+	}
+});
+
+test("MCP initialize advertises logging capability, wait returns stillRunning on short slice, getResult redacts secrets, and completion watcher emits notification", async () => {
+	delete process.env.IDU_WORKER;
+
+	const init = (await handleMcpMethod("initialize", {})) as {
+		capabilities: { tools?: unknown; logging?: unknown };
+	};
+	assert.ok(init.capabilities.tools);
+	assert.ok(init.capabilities.logging);
+
+	mkdirSync(IDU_SESSIONS_DIR, { recursive: true });
+	mkdirSync(IDU_LOGS_DIR, { recursive: true });
+	const runId = `test-notify-${Date.now()}`;
+	const sessionPath = join(IDU_SESSIONS_DIR, `${runId}.json`);
+	const logPath = join(IDU_LOGS_DIR, `${runId}.log`);
+	const synthSecret = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+
+	const baseRecord = {
+		runId,
+		sessionId: `sess-${runId}`,
+		request: { task: "check", profile: "explore-1", workingDir: process.cwd() },
+		profile: { harness: "pi", model: "test", permissions: "read-only" },
+		command: "pi",
+		args: [],
+		pid: process.pid,
+		runnerPid: process.pid,
+		status: "running",
+		exitCode: null,
+		startedAt: new Date().toISOString(),
+		logPath,
+	};
+
+	const notifications: McpWorkerNotificationParams[] = [];
+	try {
+		writeFileSync(sessionPath, JSON.stringify(baseRecord, null, 2), "utf8");
+		writeFileSync(logPath, `Leaked token: ${synthSecret}\n`, "utf8");
+
+		// Short-slice wait returns cleanly with stillRunning=true and waitTimedOut=true
+		const waitRes = (await handleMcpMethod("tools/call", {
+			name: "idu_worker",
+			arguments: { action: "wait", run_id: runId, timeout_ms: 40 },
+		})) as { isError?: boolean; content: Array<{ text: string }> };
+		assert.notEqual(waitRes.isError, true);
+		const waitParsed = JSON.parse(waitRes.content[0].text) as {
+			status: string;
+			stillRunning?: boolean;
+			waitTimedOut?: boolean;
+		};
+		assert.equal(waitParsed.status, "running");
+		assert.equal(waitParsed.stillRunning, true);
+		assert.equal(waitParsed.waitTimedOut, true);
+
+		// Defense-in-depth secret redaction on worker results
+		const mgr = CrossCliProcessManager.getInstance();
+		const verboseRes = mgr.getResult(runId, true);
+		assert.ok(verboseRes);
+		assert.ok(!verboseRes.stdout?.includes(synthSecret));
+		assert.ok(!verboseRes.summary.includes(synthSecret));
+
+		// Completion watcher emits redacted MCP notification when worker finishes
+		setWorkerNotificationSink((params) => notifications.push(params));
+		watchRunCompletion(runId, { pollIntervalMs: 25, maxWatchMs: 5_000 });
+		assert.equal(notifications.length, 0);
+
+		writeFileSync(
+			sessionPath,
+			JSON.stringify(
+				{
+					...baseRecord,
+					status: "completed",
+					exitCode: 0,
+					completedAt: new Date().toISOString(),
+					resultSummary: `Done using key ${synthSecret}`,
+				},
+				null,
+				2,
+			),
+			"utf8",
+		);
+
+		for (let i = 0; i < 30 && notifications.length === 0; i++) {
+			await new Promise((r) => setTimeout(r, 30));
+		}
+		assert.equal(notifications.length, 1);
+		assert.equal(notifications[0].data.event, "worker_completed");
+		assert.equal(notifications[0].data.runId, runId);
+		assert.equal(notifications[0].data.status, "completed");
+		assert.ok(!notifications[0].data.summary.includes(synthSecret));
+	} finally {
+		stopAllRunWatchers();
+		setWorkerNotificationSink(null);
+		try { rmSync(sessionPath, { force: true }); } catch {}
+		try { rmSync(logPath, { force: true }); } catch {}
 	}
 });
 

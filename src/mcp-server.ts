@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 import { stdin, stdout } from "node:process";
 import { pathToFileURL } from "node:url";
-import { TOOL_HANDLERS } from "./mcp-handlers.js";
+import {
+	setWorkerNotificationSink,
+	stopAllRunWatchers,
+	TOOL_HANDLERS,
+} from "./mcp-handlers.js";
 
 interface JsonRpcRequest {
 	jsonrpc: "2.0";
@@ -80,7 +84,7 @@ export const TOOLS = [
 	{
 		name: "idu_worker",
 		description:
-			"Read-only worker lifecycle (status | wait | result). Non-destructive wait; terminal fallback: `idu-pi wait <runId> --timeout 540000`.",
+			"Read-only worker lifecycle (status | wait | result). Short-slice wait returns stillRunning=true if active; emits MCP completion notification; CLI fallback: `idu-pi wait <runId> --timeout 540000`.",
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -90,7 +94,10 @@ export const TOOLS = [
 					description: "status | wait | result.",
 				},
 				run_id: { type: "string", description: "Worker run ID returned by idu_delegate (required)." },
-				timeout_ms: { type: "number", description: "Max wait ms for action='wait' (default: 900000)." },
+				timeout_ms: {
+					type: "number",
+					description: "Wait slice ms for action='wait' (default: 30000; returns stillRunning=true if active).",
+				},
 				verbose: { type: "boolean", description: "Include raw stdout/stderr (default: false)." },
 			},
 			required: ["action"],
@@ -443,6 +450,7 @@ export async function handleMcpMethod(method: string, params: Record<string, unk
 				protocolVersion: "2024-11-05",
 				capabilities: {
 					tools: {},
+					logging: {},
 				},
 				serverInfo: {
 					name: "idu-cross-cli",
@@ -531,6 +539,21 @@ export async function handleMcpMethod(method: string, params: Record<string, unk
 export function runMcpServer(): void {
 	let buffer = "";
 	stdin.setEncoding("utf8");
+
+	setWorkerNotificationSink((params) => {
+		stdout.write(
+			JSON.stringify({
+				jsonrpc: "2.0",
+				method: "notifications/message",
+				params,
+			}) + "\n",
+		);
+	});
+
+	stdin.on("end", () => {
+		stopAllRunWatchers();
+		setWorkerNotificationSink(null);
+	});
 
 	stdin.on("data", async (chunk: string) => {
 		buffer += chunk;
