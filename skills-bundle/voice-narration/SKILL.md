@@ -151,7 +151,7 @@ also verifies the music lasts its `data-duration` and that a `partitura.json`
 beside it proves the AI composed it. It also checks the `bgm` gain against the
 measured default (error above `0.20`, warning above `0.14`) and warns when the
 score writes drums or percussion under the voice. Its tests:
-`cd skills-bundle/voice-narration && python -m unittest test_validar_video_audio`.
+`cd skills-bundle/voice-narration && python -m unittest test_validar_video_audio test_tts_cleanup`.
 
 Every clip must pass every check:
 
@@ -160,6 +160,7 @@ Every clip must pass every check:
 | Duration preserved | `frames(processed) == frames(.orig.wav)`                                | the cleaning step, against its backup |
 | Speech preserved   | samples before click onset are identical to the backup                  | the cleaning step, against its backup |
 | Tail clean         | 0 clicks (<40 ms ≥5× neighbours) AND 0 post-pause tail hallucination bursts (`tail_gap_burst`) | the gate (error) |
+| No invented hiss   | ≤150 ms of >3.8 kHz energy after the last word (`tail_hiss`)            | the gate (error) |
 | Tail RMS           | last 20 ms silent (never mask >1 s noise tails behind a 30 ms fade)     | the gate (warning + pre-fade check) |
 | Transcript parity  | 0 hallucinated tail words vs `guion.md`, critical technical anchors preserved, WER below threshold (writes `audit/audio-qa.json`) | the gate via `voz_validator.py` |
 | Declared ≤ real    | `data-duration ≤ frames / sample_rate` of the final file                | the gate (error) |
@@ -168,6 +169,40 @@ Every clip must pass every check:
 Measure the real duration from the final file, never from the script or from
 the generation response. A long-form script with no overlap check is how a
 video ends up with two voices talking at once.
+
+## Chatterbox hiss tails (known defect)
+
+Chatterbox multilingual (`chatterbox-tts` 0.1.7, the latest on PyPI) often
+invents a 4-6 kHz hiss after the last word of a sentence: up to ~2 s, nearly as
+loud as speech. Measured on one project: 3 of 8 phrases, tails of 1.3-1.9 s.
+
+Nothing energy-based catches it. `trim_trailing_silence`, `top_db` trims and
+noise gates keep it because it is almost as loud as the voice; Whisper still
+hears the right words, so STT parity passes; and single-pass `loudnorm` lifts
+the pause floor ~15 dB and makes it worse.
+
+The fix cuts by **words**, not by loudness (`tts_cleanup.py`):
+
+1. `synthesize_validated_clip` force-aligns every take against the text it was
+   asked to read (torchaudio `MMS_FA`, ~20 ms, a star token at each edge and
+   between sentences to absorb invented audio). Audio outside
+   [word start - 40 ms, word end + 70 ms] fades to silence over 15 ms and the
+   clip is trimmed to its first and last word. The voice is never filtered.
+   Each chunk report records the result under `word_cleanup`.
+2. Finish the assembled narration with `tts_cleanup.gate_downward` (40 dB range,
+   threshold = speech p95 - 30 dB), then a measured static gain to -16 LUFS and a
+   peak limiter. No dynamic loudness normalisation.
+
+The gate's `tail_hiss` check (`voz_validator.find_tail_hiss`) blocks any clip
+that still has more than 150 ms of hiss after its last word, so a render is
+refused even when the cleanup did not run.
+
+The aligner needs `torch` and `torchaudio` in the Python that runs the
+synthesis. The MMS_FA model (~1.2 GB) downloads on first use into `$TORCH_HOME`
+(default `~/.cache/torch`); point it at a disk with room before the first run.
+Without torchaudio the cleanup reports `unavailable` and the gate still blocks
+hissy takes. A custom aligner can be passed as `align_fn(wave, sr, text)`,
+returning `[(start_s, end_s), ...]` per word.
 
 ## Timing rules for video
 
