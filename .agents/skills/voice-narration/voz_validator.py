@@ -572,7 +572,97 @@ def find_chunk_boundary_artifacts(a: np.ndarray, sr: int) -> dict:
     }
 
 
+HISS_CENTROID_HZ = 3800.0
+HISS_MIN_MS = 150
+HISS_RELEASE_MS = 150  # natural fricative release ("...s") right after the last voiced frame
+HISS_FLOOR_DB = -75.0
+HISS_BELOW_SPEECH_DB = 40.0
+
+
+def find_tail_hiss(a: np.ndarray, sr: int, words: list[tuple[float, float]] | None = None) -> dict:
+    """Detect invented high-frequency hiss (the Chatterbox tail defect, #734).
+
+    Frames are 20 ms with a 10 ms hop. A frame is hiss when it is audible
+    (above max(-75 dBFS, speech p95 - 40 dB), so quiet takes are covered) and
+    its spectral centroid is above 3.8 kHz. More than 150 ms of hiss frames is
+    flagged:
+      - `tail_hiss`: after the last word. Without `words`, "after" starts
+        150 ms past the last voiced frame, so a natural final "s" is not hiss.
+      - `pause_hiss`: between aligned words (only with `words`; without an
+        alignment a sibilant cannot be told from a pause).
+    Energy checks cannot catch this: the hiss is nearly as loud as speech and
+    Whisper still transcribes the right words. Calibrated on 97 real takes:
+    the 3 defective ones measured 290-460 ms, clean ones at most 90 ms.
+    """
+    none = {"has_hiss": False, "kind": None, "at_s": None, "duration_ms": 0, "centroid_hz": 0.0}
+    a = np.asarray(a, dtype=np.float32)
+    if a.ndim > 1:
+        a = a.mean(axis=1)
+    win, hop = int(0.020 * sr), int(0.010 * sr)
+    if sr <= 0 or hop <= 0 or len(a) < win:
+        return none
+    n = 1 + (len(a) - win) // hop
+    idx = np.arange(win)[None, :] + hop * np.arange(n)[:, None]
+    frames = a[idx]
+    spec = np.abs(np.fft.rfft(frames * np.hanning(win), axis=1)) ** 2
+    freqs = np.fft.rfftfreq(win, 1 / sr)
+    total = spec.sum(axis=1) + 1e-12
+    centroid = (spec * freqs).sum(axis=1) / total
+    low = spec[:, freqs < 1500].sum(axis=1) / total
+    db = 20 * np.log10(np.sqrt((frames ** 2).mean(axis=1)) + 1e-9)
+    p95 = float(np.percentile(db, 95))
+    hissy = (db > max(HISS_FLOOR_DB, p95 - HISS_BELOW_SPEECH_DB)) & (centroid > HISS_CENTROID_HZ)
+    times = (np.arange(n) * hop + win / 2) / sr
+
+    regions: list[tuple[str, np.ndarray]] = []
+    if words:
+        inside = np.zeros(n, dtype=bool)
+        for ws, we in words:
+            inside |= (times >= ws - 0.04) & (times <= we + 0.07)
+        outside = ~inside
+        last_end = words[-1][1] + 0.07
+        regions.append(("tail_hiss", outside & (times > last_end)))
+        regions.append(("pause_hiss", outside & (times <= last_end) & (times >= words[0][0])))
+    else:
+        voiced = np.nonzero((db > p95 - 25) & (low > 0.5))[0]
+        if len(voiced) == 0:
+            return none
+        start = voiced[-1] + 1 + int(HISS_RELEASE_MS / 10)
+        tail = np.zeros(n, dtype=bool)
+        tail[start:] = True
+        regions.append(("tail_hiss", tail))
+
+    best = None
+    for kind, region in regions:
+        hit = hissy & region
+        dur_ms = int(hit.sum()) * hop * 1000 / sr
+        if dur_ms <= HISS_MIN_MS:
+            continue
+        if best is None or dur_ms > best["duration_ms"]:
+            first = int(np.argmax(hit))
+            best = {
+                "has_hiss": True,
+                "kind": kind,
+                "at_s": round(float(times[first]), 2),
+                "duration_ms": int(round(dur_ms)),
+                "centroid_hz": round(float(np.median(centroid[hit])), 1),
+            }
+    return best or none
+
+
 def find_tail_anomaly(a: np.ndarray, sr: int) -> dict:
+    """Energy tail checks (`_find_tail_energy_anomaly`) plus the hiss-tail check.
+
+    Adds `tail_hiss` (bool) and `hiss` (the `find_tail_hiss` result).
+    """
+    info = _find_tail_energy_anomaly(a, sr)
+    hiss = find_tail_hiss(a, sr)
+    info["tail_hiss"] = hiss["has_hiss"]
+    info["hiss"] = hiss
+    return info
+
+
+def _find_tail_energy_anomaly(a: np.ndarray, sr: int) -> dict:
     """Detect trailing hallucinations, long breath/growl tails, or masked pre-fade bursts.
 
     Unlike `<40ms` click detection, this inspects 50 ms RMS windows over the last 4.5 s:
@@ -951,6 +1041,13 @@ def evaluate_clip_speech(
             warnings.append(f"long non-speech breath/noise tail: {detail}")
         else:
             warnings.append(f"trailing acoustic anomaly: {detail}")
+
+    if tail_info and tail_info.get("tail_hiss"):
+        hiss = tail_info.get("hiss") or {}
+        errors.append(
+            f"invented hiss after the last word ({hiss.get('duration_ms', 0)}ms, "
+            f"centroid {hiss.get('centroid_hz', 0):.0f} Hz): run the word-aligned cleanup (tts_cleanup)"
+        )
 
     verdict = "block" if errors else ("revise" if warnings else "pass")
     return {

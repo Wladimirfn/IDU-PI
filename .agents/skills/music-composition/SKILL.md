@@ -203,7 +203,9 @@ The music is a bed, not a second narrator. Do not pick a fader by habit; measure
   300-400 ms release. It must not pump.
 - **EQ:** high-pass 90 Hz, low-pass 9 kHz, and a 2-3 dB cut at 2.5 kHz. The voice
   owns 1-4 kHz.
-- **Loudness:** one `loudnorm` at the end: `I=-16`, `TP=-1.5`, `LRA=11`.
+- **Loudness:** measure, then apply one static gain to -16 LUFS and a peak
+  limiter at -1.5 dBFS. Never single-pass `loudnorm` (dynamic mode): it lifts
+  the pause floor by ~15 dB and makes TTS hiss and room noise louder.
 - **Fades:** 1-2 s in, 3-4 s out; end on a resolved chord, not a cut mid-loop.
 
 Minimal recipe (music input 0, voice clips 1..N; adapt the delays):
@@ -219,9 +221,13 @@ volume=0.10,afade=t=in:st=0:d=1.5,afade=t=out:st=72:d=3.56[music];\
 apad=whole_dur=<film>,asplit=2[voice][sc];\
   [music][sc]sidechaincompress=threshold=0.04:ratio=3:attack=30:release=350:makeup=1[ducked];\
   [voice][ducked]amix=inputs=2:duration=longest:normalize=0,\
-loudnorm=I=-16:TP=-1.5:LRA=11,apad=whole_dur=<film>,atrim=0:<film>[a]" \
+volume=<GAIN>dB,alimiter=limit=0.84:level=false,apad=whole_dur=<film>,atrim=0:<film>[a]" \
   -map "[a]" -t <film> -c:a pcm_s16le mix.wav
 ```
+
+`<GAIN>` is `-16 - I`, where `I` is the integrated loudness of the same graph
+rendered once without the gain and limiter: `ffmpeg -i mix-pre.wav -af ebur128 -f null -`
+prints it in the summary. Measure the final file again; it should read -16 LUFS ±0.5.
 
 `sidechaincompress` stops when the sidechain (voice) ends. Pad the voice bus with
 `apad=whole_dur=<film>` before the split, or the music tail is cut. Keep the

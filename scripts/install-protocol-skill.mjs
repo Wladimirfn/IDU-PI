@@ -83,7 +83,9 @@ const skills = [
 			"validar_video_audio.py",
 			"voz_validator.py",
 			"tts_es.py",
+			"tts_cleanup.py",
 			"test_validar_video_audio.py",
+			"test_tts_cleanup.py",
 		],
 	},
 	{
