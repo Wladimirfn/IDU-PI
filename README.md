@@ -465,6 +465,10 @@ idu-pi --version                    # versión en una línea (también -V, --jso
 idu-pi changelog [--since <ref>]    # commits desde un tag/ref (por defecto el último tag v*) [--limit n] [--json]
 idu-pi doctor [--json] [--offline]  # herramientas instaladas: ruta, versión, origen, última versión, reinicios pendientes
 idu-pi update --all                 # actualiza cada herramienta con su mecanismo y verifica (--idupi, --gentle-ai, --engram, --dry-run)
+idu-pi updates [--all] [--json]     # versiones nuevas de todo lo que usan los CLIs y los MCP (familia, CLIs npm, servidores MCP, apps ancladas)
+idu-pi updates --notes <id> [--json]  # novedades entre la versión instalada y la última (releases de GitHub o winget show)
+idu-pi updates --preview <id>       # instala la versión nueva aparte y comprueba cada flag que idu-pi usa: compatible | review
+idu-pi updates --lessons            # lo que dejó cada vista previa anterior
 idu-pi setup compatibility --check  # video/música/voz: ready | degraded | missing con la razón (--full arranca voicebox y Lofi Live AI)
 idu-pi deliver <ruta> --to idupi    # envía un artefacto terminado al teléfono (IDUPI Entregas); --pending / --retry
 pnpm run cli capabilities           # perfiles en JSON
@@ -486,6 +490,30 @@ commit) y reinstala gentle-ai/engram con `go install` en la carpeta del binario 
 (`GOBIN`), así un engram fuera de `GOPATH` se reemplaza en su lugar en vez de duplicarse. Lo que
 queda pendiente para una persona (reiniciar OpenCode o los clientes MCP) aparece en `doctor` como
 `needsRestart` hasta que lo confirmas con `idu-pi doctor --ack <herramienta>`.
+
+`idu-pi updates` es de solo lectura y arma el inventario solo, sin una lista escrita a mano: la
+familia (vía `doctor`), todos los paquetes npm globales, los servidores MCP que declara cada
+harness (`~/.claude.json`, `~/.pi/agent/mcp.json`, `~/.gemini/…`, `~/.config/opencode/opencode.jsonc`,
+`~/.codex/config.toml`, `~/.commandcode/mcp.json`, `~/.qwen/settings.json`) y las apps de winget
+de las que depende idu-pi (git, node, python, go, uv, blender, ffmpeg, Antigravity, MiniMax Code,
+Claude; agregá ids con `updates.wingetWatch` en `~/.idu/config.json`). Solo muestra lo que tiene
+una versión nueva o está roto (un MCP cuyo comando ya no existe); `--all` lista todo. Cada item
+trae en `update` el comando que lo actualiza según su origen (npm con `--allow-scripts` cuando el
+paquete lo necesita, `winget upgrade`, `idu-pi update`), o `null` si hay que hacerlo a mano, como
+un MCP fijado a una versión en la config del harness.
+`idu-pi updates --notes <id>` junta las notas de cada release publicada después de la versión
+instalada (GitHub; las prerelease solo si la última lo es), o lo que informa `winget show` para
+una app. Sin token, la API de GitHub permite 60 consultas por hora; si definís `GITHUB_TOKEN` (o
+`GH_TOKEN`) se usa ese.
+
+`idu-pi updates --preview <id>` responde "¿esto rompe a idu-pi?" antes de actualizar. Para un CLI
+que idu-pi maneja (claude, opencode, codex, pi, gentle-shell, cmdc, qwen, mcode), instala la
+versión nueva en una carpeta temporal con su propio `package.json` (`--ignore-scripts`, sin
+tocar la instalación global), compara su ayuda con la instalada para cada subcomando y flag que
+pasa `src/cmdline.ts` (lista en `src/harness-contract.ts`; un test falla si `cmdline.ts` agrega
+uno sin registrarlo) y busca en las notas los cambios incompatibles que nombran alguno. El
+veredicto es `compatible` o `review` y queda en `~/.idu/update-lessons.jsonl`
+(`idu-pi updates --lessons`).
 
 `idu-pi setup compatibility --check [--json]` es de solo lectura y apto para un agente:
 devuelve `video`, `music` y `voice` con `ready | degraded | missing` y la razón. `--full`
