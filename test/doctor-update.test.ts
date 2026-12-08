@@ -308,6 +308,52 @@ test("doctor finds gentle-pi by its gentle-shell command and reports the npm rel
 	});
 });
 
+test("doctor still finds a legacy gentle-pi command linked from a checkout", async () => {
+	await withTmp(async (dir) => {
+		const LEGACY = "/home/u/src/gentle-shell/bin/gentle-pi";
+		const { deps, versions } = fakeMachine(join(dir, "doctor-state.json"));
+		const which = deps.which;
+		deps.which = (c) => (c === "gentle-pi" ? LEGACY : which(c));
+		versions[LEGACY] = "5.0.0";
+		const pi = (await collectDoctorReport(deps, { offline: true })).find((t) => t.name === "gentle-pi")!;
+		assert.equal(pi.path, LEGACY);
+		assert.equal(pi.version, "5.0.0");
+		assert.equal(pi.source, "binary");
+		assert.equal(pi.update, null);
+		assert.ok(pi.notes.some((n) => /own checkout/.test(n)), pi.notes.join(" | "));
+	});
+});
+
+test("update --idupi on Windows without corepack runs pnpm.cmd with the process environment plus the switch-off variable", async () => {
+	await withTmp(async (dir) => {
+		const { installed } = repoPair(dir, { file: "package.json", content: JSON.stringify({ name: "idu-pi", version: "2.4.0" }), message: "feat: bump to 2.4.0" });
+		// Without runInRepo, so the default Windows wrapper is the code under test.
+		const { runInRepo: _injected, ...base } = iduDeps(installed, join(dir, "s.json"), []);
+		const calls: Array<{ command: string; args: string[]; env?: NodeJS.ProcessEnv }> = [];
+		const deps: DoctorDeps = {
+			...base,
+			platform: "win32",
+			which: (c) => (c === "pnpm" ? "C:\\npm\\pnpm.cmd" : null),
+			run: (command, args, options) => {
+				if (command !== "pnpm.cmd") return base.run(command, args, options);
+				calls.push({ command, args, env: options?.env });
+				if (args.includes("build")) {
+					mkdirSync(join(installed, "dist", "src"), { recursive: true });
+					writeFileSync(join(installed, "dist", "src", "cli.js"), 'console.log("idu-pi 2.4.0");\n');
+				}
+				return ok("");
+			},
+		};
+		const [step] = await runUpdate(["idu-pi"], deps);
+		assert.equal(step.status, "updated", step.message);
+		assert.deepEqual(calls.map((c) => c.args[0]), ["install", "build"]);
+		for (const c of calls) {
+			assert.equal(c.env?.pnpm_config_pm_on_fail, "ignore");
+			assert.equal(c.env?.PATH ?? c.env?.Path, process.env.PATH ?? process.env.Path, "the process environment must be kept");
+		}
+	});
+});
+
 test("parseGoBuildInfo reads the main package path and module version", () => {
 	assert.deepEqual(parseGoBuildInfo(`x: go1.26\n\tpath\t${ENGRAM_MODULE}\n\tmod\tgithub.com/Gentleman-Programming/engram/v3\tv3.7.2\t\n`), {
 		path: ENGRAM_MODULE,
