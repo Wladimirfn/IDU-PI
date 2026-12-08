@@ -183,12 +183,20 @@ function withPriorStructuredDeliverable(trailing: string, assistantTexts: string
 	return prior ? `${prior}\n\n${cleanTrailing}` : cleanTrailing;
 }
 
+const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+function stripBomAndAnsi(text: string): string {
+	const withoutBom = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+	return withoutBom.replace(ANSI_CSI_RE, "");
+}
+
 export function extractSummaryOutcome(
 	stdout: string,
 	harness = "",
 	opts?: { task?: string },
 ): SummaryOutcome {
-	if (!stdout) {
+	const sanitizedStdout = stdout ? stripBomAndAnsi(stdout) : "";
+	if (!sanitizedStdout.trim()) {
 		return {
 			summary: "",
 			anomalyCode: "EMPTY_TERMINAL_RESULT",
@@ -198,7 +206,7 @@ export function extractSummaryOutcome(
 		};
 	}
 
-	const trimmed = stdout.trim();
+	const trimmed = sanitizedStdout.trim();
 
 	// Try parsing NDJSON lines (OpenCode / Claude stream-json / Command Code json / Pi json / mcode stream-json / kimi stream-json)
 	const lines = trimmed.split("\n");

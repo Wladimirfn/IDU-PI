@@ -1,0 +1,9 @@
+{
+  "harness": "opencode",
+  "status": "failed",
+  "errorClass": "AUTH_EXPIRED",
+  "anomalyCode": "HARNESS_ERROR_ENVELOPE",
+  "reportedModel": "openai/gpt-6.1-sol",
+  "hasSummary": true,
+  "description": "OpenCode top-level auth error event"
+}

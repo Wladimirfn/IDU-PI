@@ -1,0 +1,9 @@
+{
+  "harness": "mcode",
+  "status": "completed",
+  "errorClass": null,
+  "anomalyCode": null,
+  "reportedModel": "kimi-k3.1-pro",
+  "hasSummary": true,
+  "description": "Valid mcode exec.completed stream-json event"
+}

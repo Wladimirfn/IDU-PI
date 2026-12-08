@@ -1,0 +1,10 @@
+{
+  "harness": "claude",
+  "status": "completed",
+  "errorClass": null,
+  "anomalyCode": null,
+  "reportedModel": "claude-opus-4-6",
+  "hasSummary": true,
+  "negativeControl": true,
+  "description": "Sealed negative control: audit report citing <tool_call> inside fenced Markdown"
+}

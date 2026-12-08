@@ -1,0 +1,1 @@
+{"type":"result","is_error":false,"model":"claude-opus-4-6","result":"Security audit findings:\n\n```xml\n<tool_call><function=bash>ls</function></tool_call>\n```\n\nThe markup above is an example inside a fenced code block and must NOT trigger a leak alert."}

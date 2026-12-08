@@ -1,0 +1,9 @@
+{
+  "harness": "commandcode",
+  "status": "failed",
+  "errorClass": "MALFORMED_TOOL_CALL_TEXT",
+  "anomalyCode": "MALFORMED_TOOL_CALL_TEXT",
+  "reportedModel": "xiaomi/mimo-v2.6-pro",
+  "hasSummary": true,
+  "description": "Command Code raw <tool_call> markup leak outside fenced code"
+}

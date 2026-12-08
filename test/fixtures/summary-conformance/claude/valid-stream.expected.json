@@ -1,0 +1,9 @@
+{
+  "harness": "claude",
+  "status": "completed",
+  "errorClass": null,
+  "anomalyCode": null,
+  "reportedModel": "claude-opus-4-6",
+  "hasSummary": true,
+  "description": "Valid Claude stream-json result with model metadata"
+}

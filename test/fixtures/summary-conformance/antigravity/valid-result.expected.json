@@ -1,0 +1,9 @@
+{
+  "harness": "antigravity",
+  "status": "completed",
+  "errorClass": null,
+  "anomalyCode": null,
+  "reportedModel": "gemini-4-neon-xhigh",
+  "hasSummary": true,
+  "description": "Valid Antigravity result event"
+}

@@ -1,0 +1,1 @@
+{"type":"event","model":"xiaomi/mimo-v2.6-pro","event":{"type":"text_delta","delta":"Let me check that for you: <tool_call><function=web_fetch><parameter=url>https://example.com</parameter></function></tool_call>"}}

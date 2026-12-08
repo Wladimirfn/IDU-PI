@@ -1,0 +1,10 @@
+{
+  "harness": "opencode",
+  "status": "completed",
+  "errorClass": null,
+  "anomalyCode": null,
+  "reportedModel": "deepseek-v4-flash",
+  "hasSummary": true,
+  "negativeControl": true,
+  "description": "Sealed negative control: string-embedded triple backticks inside 4-backtick outer fence"
+}

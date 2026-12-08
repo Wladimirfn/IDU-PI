@@ -1,0 +1,9 @@
+{
+  "harness": "qwen",
+  "status": "completed",
+  "errorClass": null,
+  "anomalyCode": null,
+  "reportedModel": "qwen3-coder",
+  "hasSummary": true,
+  "description": "Valid Qwen Code result event"
+}

@@ -1,0 +1,9 @@
+{
+  "harness": "commandcode",
+  "status": "completed",
+  "errorClass": null,
+  "anomalyCode": null,
+  "reportedModel": "deepseek-v4.1-flash",
+  "hasSummary": true,
+  "description": "Valid Command Code run_end event"
+}

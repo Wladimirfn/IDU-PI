@@ -231,6 +231,28 @@ async function main(): Promise<void> {
 			break;
 		}
 
+		case "corpus": {
+			const sub = args[1];
+			if (sub === "capture") {
+				const runId = args[2];
+				if (!runId || runId.startsWith("-")) {
+					console.error("Usage: idu-pi corpus capture <runId> [--name <case>] [--out <dir>]");
+					process.exit(1);
+				}
+				const nameIdx = args.indexOf("--name");
+				const caseName = nameIdx !== -1 ? args[nameIdx + 1] : undefined;
+				const outIdx = args.indexOf("--out");
+				const fixturesDir = outIdx !== -1 ? args[outIdx + 1] : undefined;
+				const { captureRunToConformanceFixture } = await import("./corpus.js");
+				const res = captureRunToConformanceFixture({ runId, caseName, fixturesDir });
+				console.log(JSON.stringify(res, null, 2));
+			} else {
+				console.error("Usage: idu-pi corpus capture <runId> [--name <case>] [--out <dir>]");
+				process.exit(1);
+			}
+			break;
+		}
+
 		case "capabilities": {
 			const fleetIdx = args.indexOf("--fleet");
 			const fleet = fleetIdx !== -1 && args[fleetIdx + 1] && !args[fleetIdx + 1].startsWith("-") ? args[fleetIdx + 1] : undefined;
