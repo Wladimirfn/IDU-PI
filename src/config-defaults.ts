@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { IduConfig, ProfilesConfig } from "./types.js";
 
 export const IDU_HOME = process.env.IDU_HOME || join(homedir(), ".idu");
@@ -348,6 +348,26 @@ export const DEFAULT_CONFIG: IduConfig = {
 	defaultTimeoutMs: 300_000,
 	maxConcurrentWorkers: 4,
 };
+
+/**
+ * Default slots a `replaceDefaults: true` config hides because the file predates them (#730).
+ * Without `replaceDefaults` the defaults are merged at load time, so nothing is hidden.
+ */
+export function missingDefaultProfiles(config: ProfilesConfig): string[] {
+	if (config.replaceDefaults !== true) return [];
+	const present = config.profiles ?? {};
+	return Object.keys(DEFAULT_PROFILES.profiles).filter((name) => !Object.prototype.hasOwnProperty.call(present, name));
+}
+
+/** One-line warning for hidden default slots, or null when none are missing. */
+export function missingDefaultProfilesWarning(missing: string[], filePath: string): string | null {
+	if (missing.length === 0) return null;
+	const fix =
+		resolve(filePath) === resolve(getIduProfilesPath())
+			? "Agrégalos sin tocar los tuyos: idu-pi setup profiles-init --merge"
+			: `Agrégalos a mano en ${filePath} (profiles-init --merge solo actualiza ${getIduProfilesPath()}).`;
+	return `[aviso] ${filePath} usa replaceDefaults y oculta ${missing.length} perfil(es) nuevo(s): ${missing.join(", ")}. ${fix}`;
+}
 
 /** Parses one ProfilesConfig JSON file, merging `DEFAULT_PROFILES` unless `replaceDefaults === true`. */
 export function parseProfilesConfigFile(filePath: string): ProfilesConfig {

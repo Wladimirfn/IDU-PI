@@ -131,6 +131,13 @@ test("reduceTuiState and renderAgentTui handle navigation, role filtering, reloa
 	assert.match(plain, /Flota: perfil-20/);
 	assert.match(plain, /Agentes \(3\)/);
 	assert.match(plain, /audit-gemini/);
+	assert.doesNotMatch(plain, /profiles-init --merge/);
+	assert.doesNotMatch(wideFrame, /profiles-init --merge/);
+
+	// #730: default slots hidden by replaceDefaults are named, with the --merge fix.
+	const hidden = { ...snap, missingDefaults: ["eco-1"] };
+	assert.match(renderAgentsPlain(hidden), /Faltan 1 perfil\(es\): eco-1 .*idu-pi setup profiles-init --merge/);
+	assert.match(renderAgentTui(hidden, state, { width: 110, height: 30, useColor: false }), /eco-1 .*profiles-init --merge/);
 
 	const machineToggle = reduceTuiState(state, snap, { name: "m" });
 	assert.equal(machineToggle.action, "stay");

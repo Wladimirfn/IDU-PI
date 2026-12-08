@@ -46,6 +46,8 @@ import {
 	type VideoLanesDocument,
 } from "./video-engine.js";
 import { installPiMcpConfig, installProfilesConfig, resolvePiAgentDir } from "./setup.js";
+import { missingDefaultProfiles, missingDefaultProfilesWarning } from "./config-defaults.js";
+import { resolveEffectiveFleet } from "./fleets.js";
 import type { BriefRole } from "./brief.js";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, join, resolve } from "node:path";
@@ -178,6 +180,9 @@ async function main(): Promise<void> {
 				const provider = prof.provider ? ` Provider: ${prof.provider}` : "";
 				console.log(`  - ${name.padEnd(15)} -> Harness: ${prof.harness.padEnd(10)}${provider} Model: ${prof.model || "default"}`);
 			}
+			const effective = resolveEffectiveFleet({ fleet, workingDir: projectPath });
+			const missingWarning = missingDefaultProfilesWarning(missingDefaultProfiles(effective.config), effective.filePath);
+			if (missingWarning) console.log(`\n${missingWarning}`);
 			console.log("============================\n");
 			break;
 		}
@@ -1037,16 +1042,22 @@ async function main(): Promise<void> {
 		case "setup": {
 			const sub = args[1];
 			if (sub === "profiles-init") {
-				const result = installProfilesConfig({
-					force: args.includes("--force"),
-					dryRun: args.includes("--dry-run"),
-				});
-				console.log(result.summary);
+				try {
+					const result = installProfilesConfig({
+						force: args.includes("--force"),
+						merge: args.includes("--merge"),
+						dryRun: args.includes("--dry-run"),
+					});
+					console.log(result.summary);
+				} catch (err) {
+					console.error(err instanceof Error ? err.message : String(err));
+					process.exit(1);
+				}
 				break;
 			}
 			if (sub !== "mcp-init" && sub !== "mcp-print") {
 				console.error(
-					"Uso: idu-pi setup mcp-init [--force] [--dry-run] | idu-pi setup mcp-print | idu-pi setup profiles-init [--force] [--dry-run]",
+					"Uso: idu-pi setup mcp-init [--force] [--dry-run] | idu-pi setup mcp-print | idu-pi setup profiles-init [--force | --merge] [--dry-run]",
 				);
 				process.exit(1);
 			}
@@ -1358,7 +1369,8 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi core <print|status|install|remove> [--target claude|opencode|<path>] [--dry-run] Lightweight <=1 KB fleet core block");
 	out('  idu-pi brief --task "<goal>" [--role work|explore|audit|arch|eco] [--odd <file>|--auto-odd] [--files <a,b>] [--tests "<cmd>"]');
 	out("  idu-pi setup mcp-init [--force] [--dry-run]  Write idu-pi into Pi's ~/.pi/agent/mcp.json");
-	out("  idu-pi setup profiles-init [--force] [--dry-run] Seed ~/.idu/profiles.json with default 26-agent fleet");
+	out("  idu-pi setup profiles-init [--force | --merge] [--dry-run] Seed ~/.idu/profiles.json with the default fleet");
+	out("                                                     --merge adds only missing default slots, keeping yours");
 	out("  idu-pi delegate <task> --profile <p>       Directly delegate to a worker");
 	out("  idu-pi delegate <task> --session <id>      Resume an existing session");
 	out("  idu-pi delegate <task> --session <id> --fork Branch a child session");

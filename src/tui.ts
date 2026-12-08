@@ -5,6 +5,7 @@ import { emitKeypressEvents } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { buildWorkerArgs } from "./cmdline.js";
 import { IDU_HOME, loadIduConfig } from "./config.js";
+import { missingDefaultProfiles } from "./config-defaults.js";
 import { inspectProfileEffort, type EffortInspection } from "./effort.js";
 import {
 	extractRoleRank,
@@ -94,6 +95,8 @@ export interface AgentTuiSnapshot {
 	hasLegacyNames: boolean;
 	profilesPath: string;
 	replaceDefaults: boolean;
+	/** Default slots hidden by `replaceDefaults` (#730); shown as a header badge. */
+	missingDefaults?: string[];
 	installedClis: Array<{ name: string; command: string; available: boolean }>;
 	roles: Array<{ role: string; count: number }>;
 	agents: AgentEntry[];
@@ -343,6 +346,7 @@ export async function loadAgentTuiSnapshot(options: { fleet?: string; workingDir
 		fleetSource: effective.source,
 		availableFleets: listFleets().map((f) => f.name),
 	});
+	snapshot.missingDefaults = missingDefaultProfiles(effective.config);
 
 	// Best-effort machine snapshot so the Machine view and `--json` share the
 	// exact same data. A failed probe degrades to an explicit null, never a throw.
@@ -519,6 +523,8 @@ export function renderAgentTui(
 	const legacyBadge = snapshot.hasLegacyNames ? `  ·  ${c(ANSI_YELLOW, "[u] Migrar nombres viejos")}` : "";
 	const titleLine = `${c(ANSI_BOLD + ANSI_BRIGHT_PURPLE, "IDU-PI")} ${c(ANSI_DIM, `v${snapshot.version}`)}  ·  ${fleetBadge}  ·  ${c(ANSI_CYAN, "Agentes")} ${c(ANSI_BOLD, `(${snapshot.agents.length})`)}  ·  ${c(ANSI_DIM, `${homeShort} [${snapshot.replaceDefaults ? "replaceDefaults" : "merged"}]`)}${legacyBadge}`;
 	out.push(truncateVisible(titleLine, width));
+	const missingLine = missingDefaultsLine(snapshot);
+	if (missingLine) out.push(truncateVisible(c(ANSI_YELLOW, missingLine), width));
 
 	const okCount = snapshot.installedClis.filter((cli) => cli.available).length;
 	const cliBadges = snapshot.installedClis
@@ -787,10 +793,18 @@ function buildInspectorLines(agent: AgentEntry | undefined, width: number, useCo
 }
 
 /** Plain text non-TTY rendering showing every configured agent cleanly. */
+/** #730: names the default slots `replaceDefaults` hides, with the non-destructive fix. */
+function missingDefaultsLine(snapshot: AgentTuiSnapshot): string | null {
+	const missing = snapshot.missingDefaults ?? [];
+	if (missing.length === 0) return null;
+	return `Faltan ${missing.length} perfil(es): ${missing.join(", ")} → idu-pi setup profiles-init --merge`;
+}
+
 export function renderAgentsPlain(snapshot: AgentTuiSnapshot): string {
 	const lines: string[] = [
 		`IDU-PI v${snapshot.version} — Flota: ${snapshot.activeFleet} (${snapshot.fleetSource}) — Agentes (${snapshot.agents.length})`,
 		`Profiles: ${snapshot.profilesPath} [${snapshot.replaceDefaults ? "replaceDefaults" : "merged"}]`,
+		...(missingDefaultsLine(snapshot) ? [missingDefaultsLine(snapshot) as string] : []),
 		`Flotas disponibles: ${snapshot.availableFleets.join(", ")}`,
 		`CLIs OK: ${snapshot.installedClis.filter((c) => c.available).map((c) => c.name).join(", ") || "ninguno"}`,
 		"",
