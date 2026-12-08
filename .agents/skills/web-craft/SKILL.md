@@ -65,3 +65,15 @@ Self-review is craft, not approval. Delivery requires runtime capture plus an in
    Verifies hashes are fresh, author != auditor harness, zero runtime errors/broken images/mobile overflow (`> 2px`), `piece.intent === "delivered"`, `piece.deliveryCompliant === true`, `piece.variety === "pass"`, and zero blocking view checks (`[4, 9, 10]`).
 
 Read `references/web-visual-qa.md` for all 10 audit checks and blocking criteria.
+
+## Optional final step: deliver to the phone (IDUPI)
+
+A web piece is deliverable after its audit says `delivered` with
+`deliveryCompliant: true`: send the `single-file` HTML or the packaged `app-stack`
+archive. To send a finished artifact manually:
+`idu-pi deliver <path> --to idupi [--name "<visible name>"]`. The destination is
+opt-in: `delivery.idupi` (`enabled`, `baseUrl`, `tokenFile`) in `~/.idu/config.json`,
+or `{ "idupi": { "enabled": true } }` in `<project>/.idu/delivery.json`. When IDUPI
+does not answer, the delivery stays pending and the flow still finishes
+(`idu-pi deliver --pending`, then `idu-pi deliver --retry`). Never deliver a draft:
+no partial render, no skipped gate, no `block` or `fell-back` verdict.

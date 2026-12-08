@@ -34,7 +34,7 @@ Load when the user requests a didactic dialogue video, 2–3 animated speakers d
 | Real device/head-unit capture unavailable | Replace with verbatim production code + real executed test/CLI output; record capability gap in `art-direction.md` |
 | Scene turn exceeds 8 s without element motion | Stagger content reveals to spoken timestamps (settling ≥ 5 s before `freezeAt`) + enable `live`-gated progress rule |
 | Independent audit flags Check 2/4/10 | Fix the real spoken wording, layout geometry, or artifact proof; recapture keyframes and re-audit on another harness |
-| Owner asks to receive finished MP4 on phone | Deliver verified MP4 via `idupi-push` after all 4 gates exit `0` |
+| Owner asks to receive finished MP4 on phone | Deliver verified MP4 via `idu-pi deliver <mp4> --to idupi` (or `idupi-push`) after all 4 gates exit `0` |
 
 ## Execution Steps
 
@@ -55,3 +55,15 @@ Return:
 ## References
 
 - `references/architecture-patterns.md` — 10 non-repeated layout archetypes, `CastChoreography` contract, Kokoro/Chatterbox Spanish TTS tuning, and Remotion Windows pitfalls.
+
+## Optional final step: deliver to the phone (IDUPI)
+
+After a full `idu-pi video render` whose style, audit, audio and motion gates all
+passed, the MP4 is delivered to IDUPI Entregas automatically when the `idupi`
+destination is on (`--no-deliver` skips it). To send a finished artifact manually:
+`idu-pi deliver <path> --to idupi [--name "<visible name>"]`. The destination is
+opt-in: `delivery.idupi` (`enabled`, `baseUrl`, `tokenFile`) in `~/.idu/config.json`,
+or `{ "idupi": { "enabled": true } }` in `<project>/.idu/delivery.json`. When IDUPI
+does not answer, the delivery stays pending and the flow still finishes
+(`idu-pi deliver --pending`, then `idu-pi deliver --retry`). Never deliver a draft:
+no partial render, no skipped gate, no `block` or `fell-back` verdict.
