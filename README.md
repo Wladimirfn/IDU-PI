@@ -467,6 +467,8 @@ idu-pi doctor [--json] [--offline]  # herramientas instaladas: ruta, versión, o
 idu-pi update --all                 # actualiza cada herramienta con su mecanismo y verifica (--idupi, --gentle-ai, --engram, --dry-run)
 idu-pi updates [--all] [--json]     # versiones nuevas de todo lo que usan los CLIs y los MCP (familia, CLIs npm, servidores MCP, apps ancladas)
 idu-pi updates --notes <id> [--json]  # novedades entre la versión instalada y la última (releases de GitHub o winget show)
+idu-pi updates --preview <id>       # instala la versión nueva aparte y comprueba cada flag que idu-pi usa: compatible | review
+idu-pi updates --lessons            # lo que dejó cada vista previa anterior
 idu-pi setup compatibility --check  # video/música/voz: ready | degraded | missing con la razón (--full arranca voicebox y Lofi Live AI)
 idu-pi deliver <ruta> --to idupi    # envía un artefacto terminado al teléfono (IDUPI Entregas); --pending / --retry
 pnpm run cli capabilities           # perfiles en JSON
@@ -503,6 +505,15 @@ un MCP fijado a una versión en la config del harness.
 instalada (GitHub; las prerelease solo si la última lo es), o lo que informa `winget show` para
 una app. Sin token, la API de GitHub permite 60 consultas por hora; si definís `GITHUB_TOKEN` (o
 `GH_TOKEN`) se usa ese.
+
+`idu-pi updates --preview <id>` responde "¿esto rompe a idu-pi?" antes de actualizar. Para un CLI
+que idu-pi maneja (claude, opencode, codex, pi, gentle-shell, cmdc, qwen, mcode), instala la
+versión nueva en una carpeta temporal con su propio `package.json` (`--ignore-scripts`, sin
+tocar la instalación global), compara su ayuda con la instalada para cada subcomando y flag que
+pasa `src/cmdline.ts` (lista en `src/harness-contract.ts`; un test falla si `cmdline.ts` agrega
+uno sin registrarlo) y busca en las notas los cambios incompatibles que nombran alguno. El
+veredicto es `compatible` o `review` y queda en `~/.idu/update-lessons.jsonl`
+(`idu-pi updates --lessons`).
 
 `idu-pi setup compatibility --check [--json]` es de solo lectura y apto para un agente:
 devuelve `video`, `music` y `voice` con `ready | degraded | missing` y la razón. `--full`

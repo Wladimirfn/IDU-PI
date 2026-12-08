@@ -50,8 +50,9 @@ import { missingDefaultProfiles, missingDefaultProfilesWarning } from "./config-
 import { resolveEffectiveFleet } from "./fleets.js";
 import { readChangelog } from "./changelog.js";
 import { packageRoot, readPackageVersion } from "./version.js";
-import { ackPendingAction, collectDoctorReport, defaultDoctorDeps, defaultDoctorStatePath, formatDoctorReport, type ToolName } from "./doctor.js";
+import { ackPendingAction, collectDoctorReport, defaultDoctorDeps, defaultDoctorStatePath, findOnPath, formatDoctorReport, runCommand, type ToolName } from "./doctor.js";
 import { collectInventory, defaultInventoryDeps, formatInventory, readReleaseNotes } from "./inventory.js";
+import { defaultPreviewDeps, formatPreview, previewUpdate, readLessons } from "./update-preview.js";
 import { formatUpdateSteps, runUpdate, UPDATE_TARGETS, type UpdateTarget } from "./update.js";
 import { defaultCompatDeps, formatCompatibility, runCompatibility, SUBSYSTEMS } from "./compatibility.js";
 import { defaultDeliveryDeps, deliverToIdupi, formatDelivery, isDeliverableRender, readPendingDeliveries, retryPendingDeliveries } from "./delivery.js";
@@ -257,6 +258,27 @@ async function main(): Promise<void> {
 		case "updates": {
 			const inventoryDeps = defaultInventoryDeps();
 			const items = await collectInventory(inventoryDeps, { offline: args.includes("--offline") });
+			if (args.includes("--lessons")) {
+				const lessons = readLessons();
+				if (args.includes("--json")) console.log(JSON.stringify({ lessons }, null, 2));
+				else console.log(lessons.length ? lessons.map(formatPreview).join("\n\n") :"No update previews recorded yet (idu-pi updates --preview <id>).");
+				break;
+			}
+			const previewIdx = args.indexOf("--preview");
+			if (previewIdx !== -1) {
+				const wanted = args[previewIdx + 1];
+				const target = items.find((i) => i.id === wanted) ?? items.find((i) => i.name === wanted) ?? items.find((i) => i.id.endsWith(`:${wanted}`));
+				if (!wanted || !target) {
+					console.error(`Usage: idu-pi updates --preview <id|name> [--json]; ${wanted ? `no tracked item '${wanted}'` : "missing id"} (see idu-pi updates --all --json)`);
+					process.exit(1);
+				}
+				const preview = await previewUpdate(
+					target,
+					defaultPreviewDeps(inventoryDeps, (command, cmdArgs, cwd) => runCommand(findOnPath(command) ?? command, cmdArgs, { cwd })),
+				);
+				console.log(args.includes("--json") ? JSON.stringify({ preview }, null, 2) : formatPreview(preview));
+				break;
+			}
 			const notesIdx = args.indexOf("--notes");
 			if (notesIdx !== -1) {
 				const wanted = args[notesIdx + 1];
@@ -1498,6 +1520,8 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi result <runId> [--verbose]          Display final execution result of run");
 	out("  idu-pi --version, -V [--json]              Print the idu-pi version");
 	out("  idu-pi doctor [--json] [--offline] [--no-compat]  Installed tools (path, version, source, latest, pending restarts) and compatibility");
+	out("  idu-pi updates --preview <id|name> [--json]  Installs the new version in a temp folder and checks every flag idu-pi passes; verdict compatible|review, saved as a lesson");
+	out("  idu-pi updates --lessons [--json]  Previous previews: what each update changed for idu-pi");
 	out("  idu-pi updates --notes <id|name> [--json]  Release notes between the installed and the latest version of one item");
 	out("  idu-pi updates [--all] [--json] [--offline]  Newer versions of everything the CLIs and MCP servers depend on (family, npm CLIs, MCP servers, anchored apps); current items stay hidden");
 	out("  idu-pi doctor --ack <tool>                 Clear a pending restart after doing it");
