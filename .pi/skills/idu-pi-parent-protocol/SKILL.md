@@ -105,7 +105,10 @@ Role boundaries:
   (workspace). These are the only roles allowed to write, and only inside their asset
   scope. Core code is never delegated. Voz and Música drive local engines (voicebox on
   `127.0.0.1:17493`, Lofi Live AI on `127.0.0.1:5180`); see the `voice-narration` and
-  `music-composition` skills for the exact calls.
+  `music-composition` skills for the exact calls. Before promising video, music or
+  voice, run `idu-pi setup compatibility --check --json` and follow
+  [`compatibility.md`](compatibility.md) (start, role → skill map, gates, what to do
+  when an engine is down).
 - **Trabajo** implements code in the workspace. It is the exception to the
   orchestrator-owns-coding rule: use it when the user asks for parallel implementation, or
   when a self-contained task is better isolated in a worker. The orchestrator still reviews

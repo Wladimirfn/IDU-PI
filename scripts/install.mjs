@@ -565,6 +565,29 @@ function printPostInstallSummary(state) {
 		for (const item of missingOptional) console.log(`- ${item}`);
 	}
 	console.log("Para comprobar herramientas multimedia/web después de instalar: idu-pi video probe | idu-pi web probe");
+	reportCompatibility();
+}
+
+/**
+ * Read-only video/music/voice readiness after the install (#733). It never
+ * starts or installs anything; `idu-pi setup compatibility --full` does.
+ */
+function reportCompatibility() {
+	const cli = join(packageRoot, "dist", "src", "cli.js");
+	if (process.env.IDU_PI_INSTALL_SKIP_COMPAT === "1" || !existsSync(cli)) return;
+	try {
+		const out = execFileSync(process.execPath, [cli, "setup", "compatibility", "--check"], {
+			encoding: "utf8",
+			timeout: 60_000,
+			stdio: ["ignore", "pipe", "pipe"],
+			windowsHide: true,
+		});
+		console.log("");
+		console.log("Compatibilidad video/música/voz (idu-pi setup compatibility --check; --full arranca los motores locales):");
+		console.log(out.trimEnd());
+	} catch (error) {
+		console.log(`No pude comprobar la compatibilidad: ${error instanceof Error ? error.message : String(error)}`);
+	}
 }
 
 function addShimToUserPath(shimDir) {

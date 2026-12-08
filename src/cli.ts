@@ -52,6 +52,7 @@ import { readChangelog } from "./changelog.js";
 import { packageRoot, readPackageVersion } from "./version.js";
 import { ackPendingAction, collectDoctorReport, defaultDoctorDeps, defaultDoctorStatePath, formatDoctorReport, type ToolName } from "./doctor.js";
 import { formatUpdateSteps, runUpdate, UPDATE_TARGETS, type UpdateTarget } from "./update.js";
+import { defaultCompatDeps, formatCompatibility, runCompatibility, SUBSYSTEMS } from "./compatibility.js";
 import type { BriefRole } from "./brief.js";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, join, resolve } from "node:path";
@@ -210,7 +211,13 @@ async function main(): Promise<void> {
 				break;
 			}
 			const report = await collectDoctorReport(defaultDoctorDeps(), { offline: args.includes("--offline") });
-			console.log(args.includes("--json") ? JSON.stringify(report, null, 2) : formatDoctorReport(report));
+			const compatibility = args.includes("--no-compat") ? null : await runCompatibility(defaultCompatDeps());
+			if (args.includes("--json")) {
+				console.log(JSON.stringify({ tools: report, compatibility }, null, 2));
+			} else {
+				console.log(formatDoctorReport(report));
+				if (compatibility) console.log(`\ncompatibility (idu-pi setup compatibility --check):\n${formatCompatibility(compatibility)}`);
+			}
 			break;
 		}
 
@@ -222,7 +229,13 @@ async function main(): Promise<void> {
 				process.exit(1);
 			}
 			const steps = await runUpdate(targets, defaultDoctorDeps(), { dryRun: args.includes("--dry-run") });
-			console.log(args.includes("--json") ? JSON.stringify(steps, null, 2) : formatUpdateSteps(steps));
+			const compatibility = args.includes("--dry-run") ? null : await runCompatibility(defaultCompatDeps());
+			if (args.includes("--json")) {
+				console.log(JSON.stringify({ steps, compatibility }, null, 2));
+			} else {
+				console.log(formatUpdateSteps(steps));
+				if (compatibility) console.log(`\ncompatibility (read-only check):\n${formatCompatibility(compatibility)}`);
+			}
 			if (steps.some((s) => s.status === "failed")) process.exit(1);
 			break;
 		}
@@ -1124,9 +1137,22 @@ async function main(): Promise<void> {
 				}
 				break;
 			}
+			if (sub === "compatibility") {
+				const only = SUBSYSTEMS.filter((name) => args.includes(`--${name}`));
+				const full = args.includes("--full");
+				if (full && args.includes("--check")) {
+					console.error("setup compatibility: --check and --full are exclusive (--check never starts anything)");
+					process.exit(1);
+				}
+				const report = await runCompatibility(defaultCompatDeps(), { full, dryRun: args.includes("--dry-run"), only });
+				console.log(args.includes("--json") ? JSON.stringify(report, null, 2) : formatCompatibility(report));
+				if (full && !args.includes("--dry-run") && Object.values(report).some((r) => r && r.status !== "ready")) process.exit(1);
+				break;
+			}
 			if (sub !== "mcp-init" && sub !== "mcp-print") {
 				console.error(
-					"Uso: idu-pi setup mcp-init [--force] [--dry-run] | idu-pi setup mcp-print | idu-pi setup profiles-init [--force | --merge] [--dry-run]",
+					"Uso: idu-pi setup mcp-init [--force] [--dry-run] | idu-pi setup mcp-print | idu-pi setup profiles-init [--force | --merge] [--dry-run]\n" +
+						"     idu-pi setup compatibility [--check | --full] [--video] [--music] [--voice] [--dry-run] [--json]",
 				);
 				process.exit(1);
 			}
@@ -1407,7 +1433,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi status [runId]                      Display detected CLIs & profiles or status of run");
 	out("  idu-pi result <runId> [--verbose]          Display final execution result of run");
 	out("  idu-pi --version, -V [--json]              Print the idu-pi version");
-	out("  idu-pi doctor [--json] [--offline]         Installed tools: path, version, source, latest, pending restarts");
+	out("  idu-pi doctor [--json] [--offline] [--no-compat]  Installed tools (path, version, source, latest, pending restarts) and compatibility");
 	out("  idu-pi doctor --ack <tool>                 Clear a pending restart after doing it");
 	out("  idu-pi update <--all|--idupi|--gentle-ai|--engram> [--dry-run] [--json]  Update with each tool's own mechanism and verify");
 	out("  idu-pi changelog [--since <ref>] [--limit <n>] [--json]  List commits since a ref (default: latest v* tag)");
@@ -1444,6 +1470,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out('  idu-pi brief --task "<goal>" [--role work|explore|audit|arch|eco] [--odd <file>|--auto-odd] [--files <a,b>] [--tests "<cmd>"]');
 	out("  idu-pi setup mcp-init [--force] [--dry-run]  Write idu-pi into Pi's ~/.pi/agent/mcp.json");
 	out("  idu-pi setup profiles-init [--force | --merge] [--dry-run] Seed ~/.idu/profiles.json with the default fleet");
+	out("  idu-pi setup compatibility [--check|--full] [--video|--music|--voice] [--dry-run] [--json]  Video/music/voice readiness; --full starts the local engines");
 	out("                                                     --merge adds only missing default slots, keeping yours");
 	out("  idu-pi delegate <task> --profile <p>       Directly delegate to a worker");
 	out("  idu-pi delegate <task> --session <id>      Resume an existing session");

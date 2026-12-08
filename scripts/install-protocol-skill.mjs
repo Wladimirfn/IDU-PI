@@ -34,7 +34,7 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const skills = [
 	{
 		name: "idu-pi-parent-protocol",
-		files: ["SKILL.md"],
+		files: ["SKILL.md", "compatibility.md"],
 	},
 	{
 		name: "ecosystem-citizen",

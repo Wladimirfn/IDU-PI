@@ -258,9 +258,9 @@ test("parseGoBuildInfo reads the main package path and module version", () => {
 test("CLI: doctor --json --offline prints every tool; update without a target exits 1", async () => {
 	await withTmp((dir) => {
 		const env = { ...process.env, IDU_HOME: join(dir, "home") };
-		const res = spawnSync(process.execPath, [CLI, "doctor", "--json", "--offline"], { encoding: "utf8", env, timeout: 30000 });
+		const res = spawnSync(process.execPath, [CLI, "doctor", "--json", "--offline", "--no-compat"], { encoding: "utf8", env, timeout: 30000 });
 		assert.equal(res.status, 0, res.stderr);
-		const report = JSON.parse(res.stdout);
+		const report = JSON.parse(res.stdout).tools;
 		assert.deepEqual(report.map((t: { name: string }) => t.name), ["idu-pi", "gentle-ai", "engram", "gentle-pi"]);
 		assert.ok(report.every((t: Record<string, unknown>) => "needsRestart" in t && "latest" in t));
 
