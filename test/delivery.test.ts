@@ -189,3 +189,75 @@ test("only a full render with every gate run and passed is delivered automatical
 		assert.equal(isDeliverableRender(["video", "render", flag], 0), false, flag);
 	}
 });
+
+/** Deps whose fetch is scripted, so hostile server replies need no network. */
+function scripted(s: ReturnType<typeof setup>, reply: () => Promise<Response>): DeliveryDeps {
+	return { ...s.deps, fetch: (async () => reply()) as typeof fetch };
+}
+
+test("hostile replies never echo the token or the private directory, and odd bodies never throw", async () => {
+	const s = setup("http://127.0.0.1:9");
+	try {
+		const json = (status: number, body: unknown) => async () => new Response(JSON.stringify(body), { status });
+		const cases = [
+			json(400, { error: `echo ${TOKEN} at ${dirname(s.file)}` }),
+			json(400, { error: {} }),
+			json(201, { id: TOKEN, name: s.file, kind: `x ${TOKEN}` }),
+			json(201, null),
+			async () => new Response("not json", { status: 201 }),
+		];
+		for (const reply of cases) {
+			const result = await deliverToIdupi(s.file, scripted(s, reply), { configPath: s.configPath });
+			noSecrets(JSON.stringify(result), s.dir);
+		}
+		const echoed = await deliverToIdupi(s.file, scripted(s, json(201, { id: TOKEN, name: s.file })), { configPath: s.configPath });
+		assert.equal(echoed.status, "delivered");
+		assert.equal(echoed.name, "video final.mp4");
+		assert.equal(echoed.id, undefined, "an id carrying the token is not shown");
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("an unwritable queue never throws: the result is pending and says the queue could not be written", async () => {
+	const s = setup("http://127.0.0.1:9");
+	try {
+		mkdirSync(s.deps.pendingPath); // a directory where the queue file should be
+		const result = await deliverToIdupi(s.file, scripted(s, async () => Promise.reject(new Error("ECONNREFUSED"))), { configPath: s.configPath });
+		assert.equal(result.status, "pending");
+		assert.match(result.reason, /could not write the pending queue/);
+	} finally {
+		s.cleanup();
+	}
+});
+
+test("the queue keeps one entry per artifact, keeps unreadable lines, and keeps an entry the token rejected", async () => {
+	const s = setup("http://127.0.0.1:9");
+	try {
+		const down = scripted(s, async () => Promise.reject(new Error("down")));
+		await deliverToIdupi(s.file, down, { configPath: s.configPath });
+		await deliverToIdupi(s.file, down, { configPath: s.configPath });
+		assert.equal(readPendingDeliveries(s.deps.pendingPath).length, 1);
+
+		const { appendFileSync } = await import("node:fs");
+		appendFileSync(s.deps.pendingPath, "null\n{broken\n");
+		let posts = 0;
+		const rejected = scripted(s, async () => {
+			posts += 1;
+			return new Response("{}", { status: 401 });
+		});
+		const results = await retryPendingDeliveries(rejected, { configPath: s.configPath });
+		assert.deepEqual(results.map((r) => r.status), ["failed"]);
+		assert.equal(posts, 1);
+		assert.equal(readPendingDeliveries(s.deps.pendingPath).length, 1, "a 401 keeps the entry for the next retry");
+		const raw = readFileSync(s.deps.pendingPath, "utf8");
+		assert.match(raw, /^null$/m);
+		assert.match(raw, /^\{broken$/m);
+
+		const ok = scripted(s, async () => new Response(JSON.stringify({ id: "d-1" }), { status: 201 }));
+		assert.deepEqual((await retryPendingDeliveries(ok, { configPath: s.configPath })).map((r) => r.status), ["delivered"]);
+		assert.equal(readPendingDeliveries(s.deps.pendingPath).length, 0);
+	} finally {
+		s.cleanup();
+	}
+});

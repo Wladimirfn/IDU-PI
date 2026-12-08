@@ -7,7 +7,7 @@
  * sha256, createdAt }`. The token never reaches output, logs or the pending
  * queue; reports carry the file name, never its directory.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { getIduConfigPath, getIduHome } from "./config-defaults.js";
 
@@ -101,37 +101,87 @@ function resolveToken(config: IdupiDestinationConfig, deps: Pick<DeliveryDeps, "
 	return deps.readText(config.tokenFile)?.trim() || null;
 }
 
-function queuePending(deps: DeliveryDeps, path: string, name: string, reason: string): void {
-	mkdirSync(dirname(deps.pendingPath), { recursive: true });
-	appendFileSync(deps.pendingPath, `${JSON.stringify({ destination: "idupi", path, name, reason, queuedAt: deps.now().toISOString() })}\n`, "utf8");
-}
-
 export interface PendingDelivery {
 	destination: "idupi";
+	/** Absolute path, kept only in the local queue file so --retry can resend it; never printed. */
 	path: string;
 	name: string;
 	reason: string;
 	queuedAt: string;
 }
 
+function isPendingDelivery(value: unknown): value is PendingDelivery {
+	const v = value as Partial<PendingDelivery> | null;
+	return Boolean(v) && typeof v === "object" && typeof v?.path === "string" && v.path.length > 0 && typeof v.name === "string";
+}
+
+interface QueueFile {
+	entries: PendingDelivery[];
+	/** Lines that did not parse as an entry; kept verbatim so a rewrite never destroys them. */
+	unreadable: string[];
+}
+
+function readQueue(pendingPath: string): QueueFile {
+	if (!existsSync(pendingPath)) return { entries: [], unreadable: [] };
+	const queue: QueueFile = { entries: [], unreadable: [] };
+	for (const line of readFileSync(pendingPath, "utf8").split(/\r?\n/).filter(Boolean)) {
+		try {
+			const parsed = JSON.parse(line) as unknown;
+			if (isPendingDelivery(parsed)) queue.entries.push(parsed);
+			else queue.unreadable.push(line);
+		} catch {
+			queue.unreadable.push(line);
+		}
+	}
+	return queue;
+}
+
+function writeQueue(pendingPath: string, queue: QueueFile): void {
+	mkdirSync(dirname(pendingPath), { recursive: true });
+	const lines = [...queue.unreadable, ...queue.entries.map((e) => JSON.stringify(e))];
+	writeFileSync(pendingPath, lines.map((l) => `${l}\n`).join(""), "utf8");
+}
+
 export function readPendingDeliveries(pendingPath: string): PendingDelivery[] {
-	if (!existsSync(pendingPath)) return [];
-	return readFileSync(pendingPath, "utf8")
-		.split(/\r?\n/)
-		.filter(Boolean)
-		.flatMap((line) => {
-			try {
-				return [JSON.parse(line) as PendingDelivery];
-			} catch {
-				return [];
-			}
-		});
+	try {
+		return readQueue(pendingPath).entries;
+	} catch {
+		return [];
+	}
 }
 
 export function writePendingDeliveries(pendingPath: string, entries: PendingDelivery[]): void {
-	mkdirSync(dirname(pendingPath), { recursive: true });
-	writeFileSync(pendingPath, entries.map((e) => `${JSON.stringify(e)}\n`).join(""), "utf8");
+	writeQueue(pendingPath, { entries, unreadable: readQueue(pendingPath).unreadable });
 }
+
+/** One pending entry per artifact: a second outage for the same file replaces the first entry. */
+function queuePending(deps: DeliveryDeps, path: string, name: string, reason: string): boolean {
+	try {
+		const queue = readQueue(deps.pendingPath);
+		queue.entries = queue.entries.filter((e) => e.path !== path);
+		queue.entries.push({ destination: "idupi", path, name, reason, queuedAt: deps.now().toISOString() });
+		writeQueue(deps.pendingPath, queue);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** Removes the token and the artifact's directory from any text that may be printed. */
+function redact(text: string, token: string | null, path: string): string {
+	let out = text;
+	if (token) out = out.split(token).join("<token>");
+	for (const dir of [dirname(path), dirname(path).replace(/\\/g, "/")]) if (dir.length > 1) out = out.split(dir).join("<dir>");
+	return out;
+}
+
+/** Server-supplied fields are shown only when they are short plain tokens or a bare file name. */
+const SAFE_ID = /^[\w.:-]{1,80}$/;
+const safeName = (value: unknown, fallback: string): string => {
+	if (typeof value !== "string" || !value.trim()) return fallback;
+	const bare = basename(value.replace(/\\/g, "/"));
+	return bare.length <= 200 ? bare : fallback;
+};
 
 export interface DeliverOptions {
 	name?: string;
@@ -141,12 +191,41 @@ export interface DeliverOptions {
 	/** Queue a pending entry when IDUPI is unreachable (default true). */
 	queue?: boolean;
 	configPath?: string;
+	/** Seconds to wait for IDUPI (default 10). */
+	timeoutSeconds?: number;
 }
 
-/** Sends one file to IDUPI. Never throws: every outcome is a DeliveryResult. */
+/** Sends one file to IDUPI. Never throws: every outcome is a DeliveryResult with redacted text. */
 export async function deliverToIdupi(filePath: string, deps: DeliveryDeps = defaultDeliveryDeps(), options: DeliverOptions = {}): Promise<DeliveryResult> {
 	const path = isAbsolute(filePath) ? filePath : resolve(filePath);
-	const name = options.name?.trim() || basename(path);
+	const name = basename((options.name?.trim() || basename(path)).replace(/\\/g, "/"));
+	let token: string | null = null;
+	try {
+		const result = await attemptDelivery(path, name, deps, options, (t) => {
+			token = t;
+		});
+		// A server-supplied field that carries the token or the directory is dropped, not shown redacted.
+		const clean = (value: string | undefined) => (value !== undefined && redact(value, token, path) === value ? value : undefined);
+		return {
+			...result,
+			id: clean(result.id),
+			kind: clean(result.kind),
+			name: redact(result.name, token, path),
+			reason: redact(result.reason, token, path),
+		};
+	} catch (err) {
+		const message = err instanceof Error ? err.message : String(err);
+		return { destination: "idupi", status: "failed", name, reason: redact(`delivery error: ${message}`, token, path) };
+	}
+}
+
+async function attemptDelivery(
+	path: string,
+	name: string,
+	deps: DeliveryDeps,
+	options: DeliverOptions,
+	onToken: (token: string) => void,
+): Promise<DeliveryResult> {
 	const base: DeliveryResult = { destination: "idupi", status: "failed", name, reason: "" };
 	const config = resolveIdupiConfig(deps, options.projectRoot, options.configPath);
 	if (!config.enabled && !options.force) {
@@ -155,64 +234,65 @@ export async function deliverToIdupi(filePath: string, deps: DeliveryDeps = defa
 	if (!deps.isFile(path)) return { ...base, reason: `file not found: ${name}` };
 	const token = resolveToken(config, deps);
 	if (!token) return { ...base, reason: "no IDUPI token: set IDUPI_TOKEN or delivery.idupi.tokenFile" };
+	onToken(token);
 
+	const pending = (reason: string): DeliveryResult => {
+		const queued = options.queue === false || queuePending(deps, path, name, reason);
+		return { ...base, status: "pending", reason: queued ? reason : `${reason}; could not write the pending queue (${deps.pendingPath})` };
+	};
 	let res: Response;
 	try {
 		res = await deps.fetch(`${config.baseUrl}/api/v1/deliveries`, {
 			method: "POST",
 			headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
 			body: JSON.stringify({ path, name }),
-			signal: AbortSignal.timeout(30_000),
+			signal: AbortSignal.timeout((options.timeoutSeconds ?? 10) * 1000),
 		});
 	} catch {
-		const reason = `IDUPI is not answering at ${config.baseUrl}; the delivery is pending (idu-pi deliver --retry)`;
-		if (options.queue !== false) queuePending(deps, path, name, reason);
-		return { ...base, status: "pending", reason };
+		return pending(`IDUPI is not answering at ${config.baseUrl}; the delivery is pending (idu-pi deliver --retry)`);
 	}
-	if (res.status === 401 || res.status === 403) return { ...base, reason: "IDUPI rejected the token (HTTP 401): check IDUPI_TOKEN or the token file" };
-	if (res.status === 400) {
-		let detail = "invalid file";
-		try {
-			const body = (await res.json()) as { error?: string; message?: string };
-			detail = body.error || body.message || detail;
-		} catch {
-			// keep the generic detail
-		}
-		return { ...base, reason: `IDUPI refused the file: ${detail.split(/[\\/]/).pop()}` };
-	}
-	if (res.status >= 500) {
-		const reason = `IDUPI answered HTTP ${res.status}; the delivery is pending (idu-pi deliver --retry)`;
-		if (options.queue !== false) queuePending(deps, path, name, reason);
-		return { ...base, status: "pending", reason };
-	}
+	if (res.status === 401 || res.status === 403) return { ...base, reason: `IDUPI rejected the token (HTTP ${res.status}): check IDUPI_TOKEN or the token file` };
+	// The server's error text is not echoed: it may reflect paths or credentials.
+	if (res.status === 400) return { ...base, reason: "IDUPI refused the file (HTTP 400): it must be a regular file of at most 4 GiB" };
+	if (res.status >= 500) return pending(`IDUPI answered HTTP ${res.status}; the delivery is pending (idu-pi deliver --retry)`);
 	if (res.status !== 201 && res.status !== 200) return { ...base, reason: `IDUPI answered HTTP ${res.status}` };
 	let entry: { id?: unknown; name?: unknown; kind?: unknown } = {};
 	try {
-		entry = (await res.json()) as typeof entry;
+		const body = (await res.json()) as unknown;
+		if (body && typeof body === "object") entry = body as typeof entry;
 	} catch {
 		// a 201 without a body is still a delivery
 	}
+	const id = typeof entry.id === "string" || typeof entry.id === "number" ? String(entry.id) : "";
+	const kind = typeof entry.kind === "string" ? entry.kind : "";
 	return {
 		...base,
 		status: "delivered",
-		id: typeof entry.id === "string" || typeof entry.id === "number" ? String(entry.id) : undefined,
-		kind: typeof entry.kind === "string" ? entry.kind : undefined,
-		name: typeof entry.name === "string" && entry.name ? entry.name : name,
+		id: SAFE_ID.test(id) ? id : undefined,
+		kind: SAFE_ID.test(kind) ? kind : undefined,
+		name: safeName(entry.name, name),
 		reason: "delivered to IDUPI Entregas",
 	};
 }
 
-/** Re-sends every pending delivery; keeps the ones that are still pending. */
+/**
+ * Re-sends every pending delivery. An entry leaves the queue only when it was
+ * delivered or its file no longer exists; a rejected token or an outage keeps it.
+ */
 export async function retryPendingDeliveries(deps: DeliveryDeps = defaultDeliveryDeps(), options: Pick<DeliverOptions, "configPath"> = {}): Promise<DeliveryResult[]> {
-	const pending = readPendingDeliveries(deps.pendingPath);
+	const queue = readQueue(deps.pendingPath);
 	const results: DeliveryResult[] = [];
 	const still: PendingDelivery[] = [];
-	for (const entry of pending) {
+	const seen = new Set<string>();
+	for (const entry of queue.entries) {
+		if (seen.has(entry.path)) continue;
+		seen.add(entry.path);
 		const result = await deliverToIdupi(entry.path, deps, { name: entry.name, force: true, queue: false, configPath: options.configPath });
 		results.push(result);
-		if (result.status === "pending") still.push(entry);
+		const gone = result.status === "failed" && !deps.isFile(entry.path);
+		if (result.status !== "delivered" && !gone) still.push({ ...entry, reason: result.reason });
 	}
-	writePendingDeliveries(deps.pendingPath, still);
+	writeQueue(deps.pendingPath, { entries: still, unreadable: queue.unreadable });
 	return results;
 }
 

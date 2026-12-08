@@ -28,3 +28,4 @@ Assumptions: config in `~/.idu/config.json` under `delivery.idupi` `{enabled, ba
 - L1 (2026-12-08): issue #676 body (GitHub) is the verbatim request.
 - L2 (2026-12-08, user): "si vamos y cerramos cada pr" / "si" to labeling and merging each PR.
 - L3: suite 553 pass / 0 fail; gates pass. No real POST to the owner's phone was made (would publish to their device).
+- L4: independent audit (audit-5) verdict FAIL: server replies (400 body, 201 name/id/kind) could reflect the token or private dir; queue write and odd bodies could throw; 30s wait; duplicate queue entries and double POSTs; corrupt lines dropped; null line crash; 401 dropped the entry. All fixed with regression tests (10/10); timeout 10s.
