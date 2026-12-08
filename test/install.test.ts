@@ -93,6 +93,8 @@ test("POSIX install writes an executable idu-pi shim", { skip: IS_WINDOWS }, () 
 			PATH: `${shimDir}${delimiter}${process.env.PATH ?? ""}`,
 		});
 		assert.equal(status, 0, `${stdout}\n${stderr}`);
+		// #733: the installer ends with the read-only compatibility check.
+		assert.match(stdout, /Compatibilidad video\/música\/voz[\s\S]*\bvideo\s+(ready|degraded|missing)\b/u);
 
 		const shim = join(shimDir, "idu-pi");
 		assert.ok(existsSync(shim), `expected ${shim} to exist`);
@@ -137,6 +139,8 @@ test("Windows install writes the .cmd and .ps1 shims", { skip: !IS_WINDOWS }, ()
 		});
 		assert.equal(status, 0, `${stdout}\n${stderr}`);
 		assert.ok(existsSync(join(shimDir, "idu-pi.cmd")), "expected idu-pi.cmd");
+		// #733: the installer ends with the read-only compatibility check.
+		assert.match(stdout, /Compatibilidad video\/música\/voz[\s\S]*\bvideo\s+(ready|degraded|missing)\b/u);
 		assert.ok(existsSync(join(shimDir, "idu-pi.ps1")), "expected idu-pi.ps1");
 		assert.ok(existsSync(join(shimDir, "idupi.cmd")), "expected idupi.cmd");
 		assert.ok(existsSync(join(shimDir, "idupi.ps1")), "expected idupi.ps1");

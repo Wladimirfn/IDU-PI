@@ -457,6 +457,7 @@ idu-pi --version                    # versión en una línea (también -V, --jso
 idu-pi changelog [--since <ref>]    # commits desde un tag/ref (por defecto el último tag v*) [--limit n] [--json]
 idu-pi doctor [--json] [--offline]  # herramientas instaladas: ruta, versión, origen, última versión, reinicios pendientes
 idu-pi update --all                 # actualiza cada herramienta con su mecanismo y verifica (--idupi, --gentle-ai, --engram, --dry-run)
+idu-pi setup compatibility --check  # video/música/voz: ready | degraded | missing con la razón (--full arranca voicebox y Lofi Live AI)
 pnpm run cli capabilities           # perfiles en JSON
 pnpm run cli capabilities --quota   # añade la cuota de cada cuenta
 pnpm run cli preflight "tarea" --cwd "C:/ruta/proyecto"
@@ -476,6 +477,15 @@ commit) y reinstala gentle-ai/engram con `go install` en la carpeta del binario 
 (`GOBIN`), así un engram fuera de `GOPATH` se reemplaza en su lugar en vez de duplicarse. Lo que
 queda pendiente para una persona (reiniciar OpenCode o los clientes MCP) aparece en `doctor` como
 `needsRestart` hasta que lo confirmas con `idu-pi doctor --ack <herramienta>`.
+
+`idu-pi setup compatibility --check [--json]` es de solo lectura y apto para un agente:
+devuelve `video`, `music` y `voice` con `ready | degraded | missing` y la razón. `--full`
+arranca los motores locales que encuentra (voicebox en `127.0.0.1:17493` desde
+`VOICEBOX_DIR` o las rutas habituales, Lofi Live AI en `127.0.0.1:5180` desde
+`LOFI_ENGINE`), espera a que respondan y nombra el bloqueo concreto de lo que siga caído;
+no instala nada. `install`, `update` y `doctor` muestran este chequeo al final. Las
+instrucciones para agentes (rol → skill, arranque, gates, qué hacer si un motor está caído)
+están en `skills-bundle/idu-pi-parent-protocol/compatibility.md`.
 
 ---
 
