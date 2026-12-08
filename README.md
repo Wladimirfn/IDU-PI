@@ -455,6 +455,8 @@ idu-pi video render --project /ruta/al/video                          # style/au
 pnpm run cli status                 # CLIs detectados y salud
 idu-pi --version                    # versión en una línea (también -V, --json; idupi --version)
 idu-pi changelog [--since <ref>]    # commits desde un tag/ref (por defecto el último tag v*) [--limit n] [--json]
+idu-pi doctor [--json] [--offline]  # herramientas instaladas: ruta, versión, origen, última versión, reinicios pendientes
+idu-pi update --all                 # actualiza cada herramienta con su mecanismo y verifica (--idupi, --gentle-ai, --engram, --dry-run)
 pnpm run cli capabilities           # perfiles en JSON
 pnpm run cli capabilities --quota   # añade la cuota de cada cuenta
 pnpm run cli preflight "tarea" --cwd "C:/ruta/proyecto"
@@ -466,6 +468,14 @@ pnpm run mcp                        # servidor MCP por stdio
 
 `preflight` acepta `--cwd` (o `--working-dir`) y `--expected-files a,b`. Sin `--cwd` audita el
 directorio actual.
+
+`idu-pi doctor` es de solo lectura: lee la versión de cada binario que realmente se ejecuta, su
+módulo Go (`go version -m`) y la última release, sin `git fetch` ni instalaciones. `idu-pi update`
+hace fast-forward + build + verificación del checkout de idu-pi (rechaza un árbol con cambios sin
+commit) y reinstala gentle-ai/engram con `go install` en la carpeta del binario que corre
+(`GOBIN`), así un engram fuera de `GOPATH` se reemplaza en su lugar en vez de duplicarse. Lo que
+queda pendiente para una persona (reiniciar OpenCode o los clientes MCP) aparece en `doctor` como
+`needsRestart` hasta que lo confirmas con `idu-pi doctor --ack <herramienta>`.
 
 ---
 

@@ -50,6 +50,8 @@ import { missingDefaultProfiles, missingDefaultProfilesWarning } from "./config-
 import { resolveEffectiveFleet } from "./fleets.js";
 import { readChangelog } from "./changelog.js";
 import { packageRoot, readPackageVersion } from "./version.js";
+import { ackPendingAction, collectDoctorReport, defaultDoctorDeps, defaultDoctorStatePath, formatDoctorReport, type ToolName } from "./doctor.js";
+import { formatUpdateSteps, runUpdate, UPDATE_TARGETS, type UpdateTarget } from "./update.js";
 import type { BriefRole } from "./brief.js";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, join, resolve } from "node:path";
@@ -192,6 +194,36 @@ async function main(): Promise<void> {
 			const missingWarning = missingDefaultProfilesWarning(missingDefaultProfiles(effective.config), effective.filePath);
 			if (missingWarning) console.log(`\n${missingWarning}`);
 			console.log("============================\n");
+			break;
+		}
+
+		case "doctor": {
+			const ackIdx = args.indexOf("--ack");
+			if (ackIdx !== -1) {
+				const tool = args[ackIdx + 1];
+				if (!tool || !["idu-pi", "gentle-ai", "engram", "gentle-pi"].includes(tool)) {
+					console.error("Usage: idu-pi doctor --ack <idu-pi|gentle-ai|engram|gentle-pi>");
+					process.exit(1);
+				}
+				const cleared = ackPendingAction(defaultDoctorStatePath(), tool as ToolName);
+				console.log(cleared ? `Pending action for ${tool} cleared.` : `Nothing pending for ${tool}.`);
+				break;
+			}
+			const report = await collectDoctorReport(defaultDoctorDeps(), { offline: args.includes("--offline") });
+			console.log(args.includes("--json") ? JSON.stringify(report, null, 2) : formatDoctorReport(report));
+			break;
+		}
+
+		case "update": {
+			const byFlag: Record<string, UpdateTarget> = { "--idupi": "idu-pi", "--gentle-ai": "gentle-ai", "--engram": "engram" };
+			const targets = args.includes("--all") ? UPDATE_TARGETS : UPDATE_TARGETS.filter((t) => Object.entries(byFlag).some(([flag, v]) => v === t && args.includes(flag)));
+			if (targets.length === 0) {
+				console.error("Usage: idu-pi update <--all | --idupi | --gentle-ai | --engram ...> [--dry-run] [--json]");
+				process.exit(1);
+			}
+			const steps = await runUpdate(targets, defaultDoctorDeps(), { dryRun: args.includes("--dry-run") });
+			console.log(args.includes("--json") ? JSON.stringify(steps, null, 2) : formatUpdateSteps(steps));
+			if (steps.some((s) => s.status === "failed")) process.exit(1);
 			break;
 		}
 
@@ -1375,6 +1407,9 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi status [runId]                      Display detected CLIs & profiles or status of run");
 	out("  idu-pi result <runId> [--verbose]          Display final execution result of run");
 	out("  idu-pi --version, -V [--json]              Print the idu-pi version");
+	out("  idu-pi doctor [--json] [--offline]         Installed tools: path, version, source, latest, pending restarts");
+	out("  idu-pi doctor --ack <tool>                 Clear a pending restart after doing it");
+	out("  idu-pi update <--all|--idupi|--gentle-ai|--engram> [--dry-run] [--json]  Update with each tool's own mechanism and verify");
 	out("  idu-pi changelog [--since <ref>] [--limit <n>] [--json]  List commits since a ref (default: latest v* tag)");
 	out("  idu-pi wait <runId> [--follow]             Wait for background run (with optional live streaming)");
 	out("  idu-pi sessions                            Display session hierarchy tree");
