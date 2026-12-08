@@ -78,6 +78,7 @@ async/
 
 # Logs and temp files
 *.log
+!test/fixtures/summary-conformance/**/*.raw.log
 npm-debug.log*
 yarn-error.log*
 pnpm-debug.log*

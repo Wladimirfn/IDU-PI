@@ -1,0 +1,9 @@
+{
+  "harness": "opencode",
+  "status": "completed",
+  "errorClass": null,
+  "anomalyCode": null,
+  "reportedModel": "deepseek-v4-flash",
+  "hasSummary": true,
+  "description": "Valid OpenCode NDJSON text part"
+}

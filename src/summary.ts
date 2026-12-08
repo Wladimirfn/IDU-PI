@@ -1,3 +1,163 @@
+import type { FailureOrigin, ProtocolAnomalyCode, StructuredErrorClass } from "./types.js";
+
+export interface SummaryOutcome {
+	summary: string;
+	protocolError?: string;
+	anomalyCode?: ProtocolAnomalyCode;
+	errorClass?: StructuredErrorClass;
+	failureOrigin?: FailureOrigin;
+	reportedModel?: string;
+	emptyOutput: boolean;
+}
+
+interface EnvelopeErrorSignal {
+	status?: number;
+	code?: string;
+	type?: string;
+	message?: string;
+}
+
+export function classifyStructuredEnvelopeError(signal: EnvelopeErrorSignal): {
+	errorClass: StructuredErrorClass;
+	failureOrigin: FailureOrigin;
+} {
+	const status = typeof signal.status === "number" ? signal.status : undefined;
+	const code = (signal.code || "").toLowerCase();
+	const errType = (signal.type || "").toLowerCase();
+	const msg = (signal.message || "").toLowerCase();
+
+	if (
+		status === 429 ||
+		/rate_?limit|quota|insufficient_quota|usage_limit|credit/.test(code) ||
+		/rate_?limit|quota/.test(errType)
+	) {
+		return { errorClass: "QUOTA_EXHAUSTED", failureOrigin: "provider_or_account" };
+	}
+	if (
+		status === 401 ||
+		/unauth|invalid_api_key|auth|token_expired|oauth/.test(code) ||
+		/authentication|auth_error/.test(errType)
+	) {
+		return { errorClass: "AUTH_EXPIRED", failureOrigin: "provider_or_account" };
+	}
+	if (
+		status === 403 ||
+		/model_not_in_plan|permission_denied|forbidden|unsupported_model|model_not_found/.test(code)
+	) {
+		return { errorClass: "MODEL_NOT_IN_PLAN", failureOrigin: "provider_or_account" };
+	}
+	if (
+		status === 502 ||
+		status === 503 ||
+		status === 504 ||
+		status === 529 ||
+		/overloaded|service_unavailable|bad_gateway|gateway_timeout/.test(code) ||
+		/overloaded/.test(errType)
+	) {
+		return { errorClass: "PROVIDER_UNAVAILABLE", failureOrigin: "provider_or_account" };
+	}
+
+	if (/\b(?:weekly limit|rate limit|quota exceeded|too many requests|usage limit|credit balance|429)\b/i.test(msg)) {
+		return { errorClass: "QUOTA_EXHAUSTED", failureOrigin: "provider_or_account" };
+	}
+	if (/\b(?:unauthorized|authentication failed|invalid api key|token expired|re-?authenticate|oauth.*expired|401)\b/i.test(msg)) {
+		return { errorClass: "AUTH_EXPIRED", failureOrigin: "provider_or_account" };
+	}
+	if (/\b(?:model_not_in_plan|not in your plan|model not found|unsupported model|403)\b/i.test(msg)) {
+		return { errorClass: "MODEL_NOT_IN_PLAN", failureOrigin: "provider_or_account" };
+	}
+	if (/\b(?:service unavailable|overloaded|bad gateway|gateway timeout|provider not available|502|503|504|529)\b/i.test(msg)) {
+		return { errorClass: "PROVIDER_UNAVAILABLE", failureOrigin: "provider_or_account" };
+	}
+
+	return { errorClass: "HARNESS_ERROR_ENVELOPE", failureOrigin: "cli_protocol" };
+}
+
+function extractEnvelopeSignalFromObject(obj: unknown, fallbackMessage?: string): EnvelopeErrorSignal {
+	if (!obj || typeof obj !== "object") {
+		return { message: fallbackMessage };
+	}
+	const rec = obj as Record<string, unknown>;
+	const data = rec.data && typeof rec.data === "object" ? (rec.data as Record<string, unknown>) : undefined;
+	const rawStatus = rec.status ?? rec.statusCode ?? data?.status ?? data?.statusCode;
+	const rawCode = rec.code ?? data?.code ?? rec.name;
+	const rawType = rec.type ?? data?.type;
+	const rawMsg = data?.message ?? rec.message ?? fallbackMessage;
+	return {
+		status: typeof rawStatus === "number" ? rawStatus : undefined,
+		code: typeof rawCode === "string" ? rawCode : undefined,
+		type: typeof rawType === "string" ? rawType : undefined,
+		message: typeof rawMsg === "string" ? rawMsg : fallbackMessage,
+	};
+}
+
+function extractReportedModelFromEvent(parsed: Record<string, unknown>): string | undefined {
+	const directCandidates = [
+		parsed.model,
+		(parsed.message as Record<string, unknown> | undefined)?.model,
+		(parsed.session as Record<string, unknown> | undefined)?.model,
+		(parsed.meta as Record<string, unknown> | undefined)?.model,
+		(parsed.result as Record<string, unknown> | undefined)?.model,
+	];
+	for (const candidate of directCandidates) {
+		if (typeof candidate === "string" && candidate.trim() && candidate.trim().length <= 120) {
+			return candidate.trim();
+		}
+	}
+	if (parsed.modelUsage && typeof parsed.modelUsage === "object" && !Array.isArray(parsed.modelUsage)) {
+		const keys = Object.keys(parsed.modelUsage as Record<string, unknown>).filter(Boolean);
+		if (keys.length > 0 && keys[0].length <= 120) return keys[0];
+	}
+	return undefined;
+}
+
+const RAW_TOOL_CALL_LEAK_RE =
+	/<tool_call>\s*<function=|<tool_call\b[^>]*>|<function=[a-z0-9_.-]+>[\s\S]*?<\/function>|<minimax:tool_call\b/i;
+
+function stripCodeBlocksForAnomalyCheck(text: string): string {
+	const lines = text.split(/\r?\n/);
+	const outsideLines: string[] = [];
+	let activeFenceChar: "`" | "~" | null = null;
+	let activeFenceLen = 0;
+
+	for (const line of lines) {
+		if (activeFenceChar === null) {
+			const openMatch = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+			if (openMatch) {
+				const fence = openMatch[1];
+				const info = openMatch[2] ?? "";
+				const fenceChar = fence[0] as "`" | "~";
+				// Per CommonMark, backtick fence info strings cannot contain backticks
+				// (otherwise it's an inline code span on the same line, not a fenced block).
+				if (fenceChar === "~" || !info.includes("`")) {
+					activeFenceChar = fenceChar;
+					activeFenceLen = fence.length;
+					continue;
+				}
+			}
+			outsideLines.push(line);
+		} else {
+			const closeRe = new RegExp(`^\\s{0,3}${activeFenceChar}{${activeFenceLen},}\\s*$`);
+			if (closeRe.test(line)) {
+				activeFenceChar = null;
+				activeFenceLen = 0;
+			}
+		}
+	}
+
+	// Strip inline code spans outside fenced blocks (supports multi-backtick spans).
+	return outsideLines.join("\n").replace(/(`+)([^\r\n]*?)\1/g, "");
+}
+
+function hasLeakedToolCallMarkup(text: string, taskPrompt?: string): boolean {
+	if (!text) return false;
+	if (taskPrompt && /<tool_call|<function=|<minimax:tool_call/i.test(taskPrompt)) {
+		return false;
+	}
+	const outsideCode = stripCodeBlocksForAnomalyCheck(text);
+	return RAW_TOOL_CALL_LEAK_RE.test(outsideCode);
+}
+
 function hasStructuredDeliverable(text: string): boolean {
 	const trimmed = text.trim();
 	if (!trimmed) return false;
@@ -23,10 +183,30 @@ function withPriorStructuredDeliverable(trailing: string, assistantTexts: string
 	return prior ? `${prior}\n\n${cleanTrailing}` : cleanTrailing;
 }
 
-export function extractCleanSummary(stdout: string, harness = ""): string {
-	if (!stdout) return "";
+const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 
-	const trimmed = stdout.trim();
+function stripBomAndAnsi(text: string): string {
+	const withoutBom = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+	return withoutBom.replace(ANSI_CSI_RE, "");
+}
+
+export function extractSummaryOutcome(
+	stdout: string,
+	harness = "",
+	opts?: { task?: string },
+): SummaryOutcome {
+	const sanitizedStdout = stdout ? stripBomAndAnsi(stdout) : "";
+	if (!sanitizedStdout.trim()) {
+		return {
+			summary: "",
+			anomalyCode: "EMPTY_TERMINAL_RESULT",
+			errorClass: "EMPTY_TERMINAL_RESULT",
+			failureOrigin: "cli_protocol",
+			emptyOutput: true,
+		};
+	}
+
+	const trimmed = sanitizedStdout.trim();
 
 	// Try parsing NDJSON lines (OpenCode / Claude stream-json / Command Code json / Pi json / mcode stream-json / kimi stream-json)
 	const lines = trimmed.split("\n");
@@ -34,10 +214,14 @@ export function extractCleanSummary(stdout: string, harness = ""): string {
 	const piTurnTexts: string[] = [];
 	const piMessageEndTexts: string[] = [];
 	let definitiveResult = "";
+	let protocolError: string | undefined;
+	let envelopeErrorSignal: EnvelopeErrorSignal | undefined;
+	let reportedModel: string | undefined;
 	let sawExitPlanDenial = false;
 	let cmdcStreamedText = "";
 	const normalizedHarness = harness.toLowerCase();
 	const isCmdc = normalizedHarness === "commandcode" || normalizedHarness === "cmdc";
+	const isAgy = normalizedHarness === "antigravity" || normalizedHarness === "agy";
 
 	const errorLabelForHarness = (): string => {
 		if (normalizedHarness === "qwen" || normalizedHarness === "qwen-code") return "Qwen Code error";
@@ -69,6 +253,10 @@ export function extractCleanSummary(stdout: string, harness = ""): string {
 		try {
 			const parsed = JSON.parse(l);
 
+			if (parsed && typeof parsed === "object" && !reportedModel) {
+				reportedModel = extractReportedModelFromEvent(parsed as Record<string, unknown>);
+			}
+
 			// minimax Code (mcode exec): supports both `--output-format json` (`exec.result`)
 			// and `--output-format stream-json` (`exec.completed.result`).
 			const execResult =
@@ -81,13 +269,23 @@ export function extractCleanSummary(stdout: string, harness = ""): string {
 				if (typeof execResult.output === "string" && execResult.output.trim()) {
 					definitiveResult = execResult.output.trim();
 				} else if (typeof execResult.error === "string" && execResult.error.trim()) {
-					definitiveResult = `minimax Code error: ${execResult.error.trim()}`;
+					const errText = `minimax Code error: ${execResult.error.trim()}`;
+					definitiveResult = errText;
+					protocolError = errText;
+					envelopeErrorSignal = { message: execResult.error.trim() };
 				}
 			}
 
 			// Claude Code & Qwen Code final result event
 			if (parsed.type === "result" && typeof parsed.result === "string" && parsed.result.trim()) {
-				definitiveResult = parsed.result.trim();
+				if (parsed.is_error === true) {
+					const errText = `${errorLabelForHarness()}: ${parsed.result.trim()}`;
+					definitiveResult = errText;
+					protocolError = errText;
+					envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed.error ?? parsed, parsed.result.trim());
+				} else {
+					definitiveResult = parsed.result.trim();
+				}
 			}
 			if (
 				parsed.type === "result" &&
@@ -101,33 +299,58 @@ export function extractCleanSummary(stdout: string, harness = ""): string {
 
 			// Command Code (cmdc) / Qwen / Claude error envelope on `type: "result"`
 			if (parsed.type === "result") {
-				if (typeof parsed.finalText === "string" && parsed.finalText.trim()) {
+				if (typeof parsed.finalText === "string" && parsed.finalText.trim() && parsed.is_error !== true && !parsed.error) {
 					definitiveResult = parsed.finalText.trim();
 				} else if (parsed.error && typeof parsed.error.message === "string" && parsed.error.message.trim()) {
-					definitiveResult = `${errorLabelForHarness()}: ${parsed.error.message.trim()}`;
+					const errText = `${errorLabelForHarness()}: ${parsed.error.message.trim()}`;
+					definitiveResult = errText;
+					protocolError = errText;
+					envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed.error, parsed.error.message.trim());
 				} else if (typeof parsed.error === "string" && parsed.error.trim()) {
-					definitiveResult = `${errorLabelForHarness()}: ${parsed.error.trim()}`;
+					const errText = `${errorLabelForHarness()}: ${parsed.error.trim()}`;
+					definitiveResult = errText;
+					protocolError = errText;
+					envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed, parsed.error.trim());
 				} else if (parsed.is_error && Array.isArray(parsed.errors) && parsed.errors.length > 0) {
 					const joined = parsed.errors
 						.map((item: unknown) => (typeof item === "string" ? item : JSON.stringify(item)))
 						.filter(Boolean)
 						.join("; ");
-					if (joined) definitiveResult = `${errorLabelForHarness()}: ${joined}`;
+					if (joined) {
+						const errText = `${errorLabelForHarness()}: ${joined}`;
+						definitiveResult = errText;
+						protocolError = errText;
+						envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed.errors[0], joined);
+					}
+				} else if (parsed.is_error === true && !protocolError) {
+					protocolError = `${errorLabelForHarness()}: reported is_error=true without message`;
+					envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed);
 				}
 			}
 
 			// OpenCode NDJSON top-level error event (e.g. variant/model/auth error)
 			if (parsed.type === "error" && parsed.error && typeof parsed.error === "object") {
 				const errMsg = parsed.error.data?.message ?? parsed.error.message;
-				if (typeof errMsg === "string" && errMsg.trim() && !definitiveResult) {
-					definitiveResult = `${errorLabelForHarness()}: ${errMsg.trim()}`;
+				if (typeof errMsg === "string" && errMsg.trim()) {
+					const errText = `${errorLabelForHarness()}: ${errMsg.trim()}`;
+					if (!definitiveResult) definitiveResult = errText;
+					protocolError = errText;
+					envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed.error, errMsg.trim());
 				}
 			}
 
-			// Command Code (cmdc) event stream (run_end or text_delta)
+			// Command Code (cmdc) event stream (run_end, error, or text_delta)
 			if (parsed.type === "event" && parsed.event) {
 				if (parsed.event.type === "run_end" && typeof parsed.event.result?.finalText === "string" && parsed.event.result.finalText.trim()) {
 					definitiveResult = parsed.event.result.finalText.trim();
+				} else if (parsed.event.type === "error") {
+					const errMsg = parsed.event.error?.message ?? parsed.event.message ?? parsed.event.error;
+					if (typeof errMsg === "string" && errMsg.trim()) {
+						const errText = `${errorLabelForHarness()}: ${errMsg.trim()}`;
+						if (!definitiveResult) definitiveResult = errText;
+						protocolError = errText;
+						envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed.event.error ?? parsed.event, errMsg.trim());
+					}
 				} else if (parsed.event.type === "text_delta" && typeof parsed.event.delta === "string") {
 					cmdcStreamedText += parsed.event.delta;
 				}
@@ -136,7 +359,7 @@ export function extractCleanSummary(stdout: string, harness = ""): string {
 			// Antigravity (agy) result events (stream-json or json)
 			if (parsed.event === "result" && typeof parsed.result?.response === "string" && parsed.result.response.trim()) {
 				definitiveResult = parsed.result.response.trim();
-			} else if (typeof parsed.response === "string" && parsed.response.trim()) {
+			} else if (isAgy && typeof parsed.response === "string" && parsed.response.trim()) {
 				definitiveResult = parsed.response.trim();
 			}
 
@@ -189,30 +412,73 @@ export function extractCleanSummary(stdout: string, harness = ""): string {
 		assistantTexts.push(cmdcStreamedText.trim());
 	}
 
+	let summary = "";
 	if (definitiveResult) {
-		return withPriorStructuredDeliverable(definitiveResult, assistantTexts, sawExitPlanDenial);
-	}
-
-	if (assistantTexts.length > 0) {
+		summary = withPriorStructuredDeliverable(definitiveResult, assistantTexts, sawExitPlanDenial);
+	} else if (assistantTexts.length > 0) {
 		const nonEmpty = assistantTexts.map((t) => t.trim()).filter(Boolean);
 		if (nonEmpty.length > 0) {
 			// Skip trivial trailing acks (< 20 chars) when an earlier substantive message exists,
 			// while still capturing concise 20-100 char final replies instead of stale preambles.
 			const lastMeaningful = [...nonEmpty].reverse().find((t) => t.length >= 20) ?? nonEmpty[nonEmpty.length - 1];
-			return withPriorStructuredDeliverable(lastMeaningful, nonEmpty, sawExitPlanDenial);
+			summary = withPriorStructuredDeliverable(lastMeaningful, nonEmpty, sawExitPlanDenial);
+		}
+	} else {
+		// Plain-text fallback: strip wrapper header and footer markers
+		const cleaned = trimmed
+			.replace(/^=== IDU RUN START:[^=]+===\s*[\r\n]+(?:[^\r\n]+[\r\n]+){1,6}={20,}[\r\n]+/i, "")
+			.replace(/[\r\n]+=== PROCESS (?:CLOSED|EXITED|ERROR)[^\r\n]*===[\r\n]*$/i, "")
+			.trim();
+
+		// If the harness is cmdc/commandcode, or output is an unparsed NDJSON stream, never leak raw NDJSON
+		const looksLikeNdjson = cleaned.startsWith("{") && cleaned.endsWith("}") && cleaned.includes("\n{");
+		const looksLikeSingleJson = cleaned.startsWith("{") && cleaned.endsWith("}");
+		if (!looksLikeNdjson && !(isCmdc && looksLikeSingleJson)) {
+			summary = isCmdc ? "" : cleaned;
 		}
 	}
 
-	// Plain-text fallback: strip wrapper header and footer markers
-	const cleaned = trimmed
-		.replace(/^=== IDU RUN START:[^=]+===\s*[\r\n]+(?:[^\r\n]+[\r\n]+){1,6}={20,}[\r\n]+/i, "")
-		.replace(/[\r\n]+=== PROCESS (?:CLOSED|EXITED|ERROR)[^\r\n]*===[\r\n]*$/i, "")
-		.trim();
-
-	// If the harness is cmdc/commandcode, or output is an unparsed NDJSON stream, never leak raw NDJSON
-	if (isCmdc || (cleaned.startsWith("{") && cleaned.endsWith("}") && cleaned.includes("\n{"))) {
-		return "";
+	const emptyOutput = !summary.trim();
+	if (protocolError) {
+		const classified = classifyStructuredEnvelopeError(envelopeErrorSignal ?? { message: protocolError });
+		return {
+			summary,
+			protocolError,
+			anomalyCode: "HARNESS_ERROR_ENVELOPE",
+			errorClass: classified.errorClass,
+			failureOrigin: classified.failureOrigin,
+			...(reportedModel ? { reportedModel } : {}),
+			emptyOutput,
+		};
 	}
+	if (!emptyOutput && hasLeakedToolCallMarkup(summary, opts?.task)) {
+		return {
+			summary,
+			protocolError: "Malformed tool-call markup leaked as plain text instead of executing tools",
+			anomalyCode: "MALFORMED_TOOL_CALL_TEXT",
+			errorClass: "MALFORMED_TOOL_CALL_TEXT",
+			failureOrigin: "cli_protocol",
+			...(reportedModel ? { reportedModel } : {}),
+			emptyOutput: false,
+		};
+	}
+	if (emptyOutput) {
+		return {
+			summary: "",
+			anomalyCode: "EMPTY_TERMINAL_RESULT",
+			errorClass: "EMPTY_TERMINAL_RESULT",
+			failureOrigin: "cli_protocol",
+			...(reportedModel ? { reportedModel } : {}),
+			emptyOutput: true,
+		};
+	}
+	return {
+		summary,
+		...(reportedModel ? { reportedModel } : {}),
+		emptyOutput: false,
+	};
+}
 
-	return cleaned;
+export function extractCleanSummary(stdout: string, harness = ""): string {
+	return extractSummaryOutcome(stdout, harness).summary;
 }

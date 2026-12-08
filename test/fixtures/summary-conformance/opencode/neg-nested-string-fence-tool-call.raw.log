@@ -1,0 +1,1 @@
+{"type":"text","model":"deepseek-v4-flash","part":{"text":"Regression example:\n\n````ts\nconst sample = \"```\\n<tool_call><function=web_fetch></function></tool_call>\\n```\";\n````\n\nValid summary outside the 4-backtick fence."}}

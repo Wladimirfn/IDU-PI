@@ -1,0 +1,2 @@
+{"type":"assistant","message":{"model":"claude-opus-4-6","content":[{"type":"text","text":"Analyzed src/runner.ts and verified fail-closed error handling."}]}}
+{"type":"result","is_error":false,"result":"Analyzed src/runner.ts and verified fail-closed error handling.","modelUsage":{"claude-opus-4-6":{"inputTokens":120,"outputTokens":45}}}

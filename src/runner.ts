@@ -11,10 +11,12 @@ import {
 	existsSync,
 } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { IDU_HOME } from "./config.js";
-import type { RunnerSpec, RunRecord, SessionTreeEntry } from "./types.js";
+import type { FailureOrigin, RunnerSpec, RunRecord, SessionTreeEntry, StructuredErrorClass } from "./types.js";
+import { captureCliFingerprint, computeBriefHash } from "./cli-fingerprint.js";
+import { isNoRulesActive, recordRunOutcomeForRemediations } from "./remediations.js";
 import {
 	writeSessionRecordAtomic,
 	loadSessionTree,
@@ -23,12 +25,13 @@ import {
 import { killProcessTree, sampleProcessRssBytes } from "./process-utils.js";
 import { shouldCountTurn, canonicalHarnessName } from "./session-policy.js";
 import { getSessionKey, extractNativeSessionId } from "./session-ids.js";
-import { extractCleanSummary } from "./summary.js";
+import { extractSummaryOutcome } from "./summary.js";
 import { extractUsage } from "./usage.js";
 import { redactSecretsInText } from "./security-scan.js";
 import { errorMessage } from "./errors.js";
 import { DISK_SYNC_INTERVAL_MS, STARTUP_GRACE_MS } from "./timeouts.js";
 import { NAN_BASE_URL, resolveNanApiKey } from "./nan-auth.js";
+import { captureProcessIdentity } from "./ecosystem/handshake.js";
 import {
 	addClaim,
 	endSession,
@@ -45,6 +48,23 @@ import {
 } from "./worker-memory.js";
 
 const ECOSYSTEM_HEARTBEAT_INTERVAL_MS = 60_000;
+
+export function classifySpawnError(err: unknown): {
+	errorClass: StructuredErrorClass;
+	failureOrigin: FailureOrigin;
+} {
+	const code =
+		err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+			? ((err as { code: string }).code || "").toUpperCase()
+			: "";
+	if (code === "ENOENT") {
+		return { errorClass: "SPAWN_BINARY_NOT_FOUND", failureOrigin: "host_os" };
+	}
+	if (code === "EPERM" || code === "EACCES" || code === "EBUSY" || code === "UNKNOWN") {
+		return { errorClass: "HOST_WINDOWS_FS_OR_DEFENDER", failureOrigin: "host_os" };
+	}
+	return { errorClass: "SPAWN_FAILED", failureOrigin: "host_os" };
+}
 
 /**
  * Builds the in-memory subprocess environment right before `spawn()` so host
@@ -115,29 +135,16 @@ export function buildWorkerSpawnEnv(
 				const primaryPathKey = pathKeys[0] ?? "PATH";
 				const currentPath = pathKeys.map((k) => merged[k]).find((v) => Boolean(v)) ?? "";
 
-				let realBin = merged.ENGRAM_BIN?.trim();
-				if (!realBin || resolve(realBin).toLowerCase().startsWith(normShimDir)) {
-					try {
-						const lookupCmd = process.platform === "win32" ? "where" : "which";
-						const lookupArg = process.platform === "win32" ? "engram.exe" : "engram";
-						const candidates = execFileSync(lookupCmd, [lookupArg], {
-							stdio: ["ignore", "pipe", "ignore"],
-							env: merged,
-							windowsHide: true,
-						})
-							.toString("utf8")
-							.split(/\r?\n/)
-							.map((line) => line.trim())
-							.filter(Boolean);
-						realBin = candidates.find(
-							(cand) => !resolve(cand).toLowerCase().startsWith(normShimDir),
-						);
-					} catch {
-						realBin = undefined;
-					}
+				// Only forward IDU_REAL_ENGRAM_BIN when the host explicitly supplied an
+				// out-of-PATH ENGRAM_BIN; otherwise let the shim resolve `engram` on
+				// stripped PATH so we do not needlessly hand the unshimmed binary path
+				// to shell-capable workers.
+				const explicitRealBin = merged.ENGRAM_BIN?.trim();
+				if (explicitRealBin && !resolve(explicitRealBin).toLowerCase().startsWith(normShimDir)) {
+					merged.IDU_REAL_ENGRAM_BIN = explicitRealBin;
+				} else {
+					delete merged.IDU_REAL_ENGRAM_BIN;
 				}
-
-				merged.IDU_REAL_ENGRAM_BIN = realBin || (process.platform === "win32" ? "engram.exe" : "engram");
 				merged.IDU_ENGRAM_SHIM_DIR = shimDir;
 				merged.ENGRAM_BIN = shimBin;
 
@@ -243,6 +250,16 @@ async function runDaemon(): Promise<void> {
 	}
 
 	record.runnerPid = runnerPid;
+	const briefHash = computeBriefHash(record.request?.task);
+	if (briefHash) record.briefHash = briefHash;
+	if (isNoRulesActive({ noRules: spec.noRules, env: { ...process.env, ...spec.env } })) {
+		record.activeRuleSetHash = null;
+	} else if (record.activeRuleSetHash === undefined) {
+		record.activeRuleSetHash = "none";
+	}
+	const cliFingerprint = captureCliFingerprint(spec.command, spec.args);
+	if (cliFingerprint.cliVersion) record.cliVersion = cliFingerprint.cliVersion;
+	if (cliFingerprint.cliBinarySha256) record.cliBinarySha256 = cliFingerprint.cliBinarySha256;
 	writeSessionRecordAtomic(spec.sessionPath, record);
 
 	// Machine-wide ecosystem registry is advisory. Every call is guarded: a
@@ -262,12 +279,17 @@ async function runDaemon(): Promise<void> {
 			/* registry unavailable: worker execution proceeds */
 		}
 	};
-	const claimEcosystemProcess = (): void => {
+	const claimEcosystemProcess = async (pid?: number, suffix?: string): Promise<void> => {
 		try {
+			const identity =
+				typeof pid === "number" && pid > 0
+					? (await captureProcessIdentity(pid)) ?? undefined
+					: undefined;
 			const claim = addClaim({
 				sessionId: spec.sessionId,
 				kind: "process",
-				purpose: `idu-worker:${ecosystemProfile}`,
+				purpose: suffix ? `idu-worker:${ecosystemProfile}:${suffix}` : `idu-worker:${ecosystemProfile}`,
+				...(identity ? { identity } : {}),
 			});
 			ecosystemClaimIds.push(claim.claimId);
 		} catch {
@@ -285,7 +307,7 @@ async function runDaemon(): Promise<void> {
 		}
 	};
 	registerEcosystemSession();
-	claimEcosystemProcess();
+	void claimEcosystemProcess(runnerPid, "runner");
 
 	let logFd: number;
 	try {
@@ -334,7 +356,10 @@ async function runDaemon(): Promise<void> {
 			windowsHide: true,
 		});
 	} catch (spawnErr) {
+		const classified = classifySpawnError(spawnErr);
 		record.status = "failed";
+		record.errorClass = classified.errorClass;
+		record.failureOrigin = classified.failureOrigin;
 		record.error = errorMessage(spawnErr);
 		record.completedAt = new Date().toISOString();
 		writeSessionRecordAtomic(spec.sessionPath, record);
@@ -347,7 +372,7 @@ async function runDaemon(): Promise<void> {
 	}
 
 	const childPid = child.pid;
-	if (childPid) claimEcosystemProcess();
+	if (childPid) void claimEcosystemProcess(childPid, "child");
 	record.pid = childPid;
 	record.status = "running";
 	writeSessionRecordAtomic(spec.sessionPath, record);
@@ -437,13 +462,37 @@ async function runDaemon(): Promise<void> {
 			// best effort
 		}
 
-		const cleanSummary = redactSecretsInText(extractCleanSummary(fullOutput, spec.harness));
+		const summaryOutcome = extractSummaryOutcome(fullOutput, spec.harness, {
+			task: record.request?.task,
+		});
+		if (summaryOutcome.reportedModel) {
+			record.reportedModel = summaryOutcome.reportedModel;
+		}
+		const cleanSummary = redactSecretsInText(summaryOutcome.summary);
 		if (record.status !== "timeout") {
-			record.resultSummary =
-				cleanSummary ||
-				(exitCode === 0
-					? "Task completed successfully"
-					: `Process exited with code ${exitCode}`);
+			if (summaryOutcome.protocolError) {
+				const safeProtocolError = redactSecretsInText(summaryOutcome.protocolError);
+				record.status = "failed";
+				record.anomalyCode = summaryOutcome.anomalyCode;
+				record.errorClass = summaryOutcome.errorClass ?? "HARNESS_ERROR_ENVELOPE";
+				record.failureOrigin = summaryOutcome.failureOrigin ?? "cli_protocol";
+				record.error = record.error ? `${record.error}; ${safeProtocolError}` : safeProtocolError;
+				record.resultSummary = cleanSummary || safeProtocolError;
+			} else if (exitCode === 0 && summaryOutcome.emptyOutput) {
+				const emptyMsg = "Worker exited 0 without producing any assistant output";
+				record.status = "failed";
+				record.anomalyCode = "EMPTY_TERMINAL_RESULT";
+				record.errorClass = "EMPTY_TERMINAL_RESULT";
+				record.failureOrigin = "cli_protocol";
+				record.error = record.error || emptyMsg;
+				record.resultSummary = emptyMsg;
+			} else {
+				if (record.status === "failed" && !record.errorClass) {
+					record.errorClass = "NONZERO_EXIT";
+					record.failureOrigin = "worker_exit";
+				}
+				record.resultSummary = cleanSummary || `Process exited with code ${exitCode}`;
+			}
 		}
 
 		// Persist token usage alongside the summary. This is the normal
@@ -518,7 +567,17 @@ async function runDaemon(): Promise<void> {
 			}
 		}
 
+		record.elapsedMs = Math.max(0, Date.now() - startMs);
 		writeSessionRecordAtomic(spec.sessionPath, record);
+
+		try {
+			recordRunOutcomeForRemediations(record, {
+				noRules: spec.noRules,
+				env: { ...process.env, ...spec.env },
+			});
+		} catch {
+			/* fail-open: remediation bookkeeping must never disrupt runner exit */
+		}
 
 		releaseEcosystem();
 
@@ -526,9 +585,14 @@ async function runDaemon(): Promise<void> {
 		process.exit(record.status === "completed" ? 0 : 1);
 	};
 
-	const triggerTimeout = (reason: string) => {
+	const triggerTimeout = (
+		reason: string,
+		timeoutClass: "HARD_CAP_TIMEOUT" | "IDLE_TIMEOUT" | "EXECUTION_TIMEOUT",
+	) => {
 		if (record.status !== "running") return;
 		record.status = "timeout";
+		record.errorClass = timeoutClass;
+		record.failureOrigin = "timeout";
 		record.error = `Execution timed out: ${reason}`;
 		if (childPid) {
 			killProcessTree(childPid, reason);
@@ -599,6 +663,7 @@ async function runDaemon(): Promise<void> {
 		if (spec.hardCapMs && spec.hardCapMs > 0 && elapsedTotal > spec.hardCapMs) {
 			triggerTimeout(
 				`exceeded hard cap of ${spec.hardCapMs}ms (${Math.round(spec.hardCapMs / 60000)}m)`,
+				"HARD_CAP_TIMEOUT",
 			);
 			return;
 		}
@@ -611,12 +676,13 @@ async function runDaemon(): Promise<void> {
 			if (silentDuration > allowedSilence) {
 				triggerTimeout(
 					`inactivity for ${silentDuration}ms without output (idle limit ${allowedSilence}ms)`,
+					"IDLE_TIMEOUT",
 				);
 				return;
 			}
 		} else if (!spec.streams && spec.timeoutMs && spec.timeoutMs > 0) {
 			if (elapsedTotal > spec.timeoutMs) {
-				triggerTimeout(`reached timeout limit of ${spec.timeoutMs}ms`);
+				triggerTimeout(`reached timeout limit of ${spec.timeoutMs}ms`, "EXECUTION_TIMEOUT");
 				return;
 			}
 		}
@@ -624,6 +690,9 @@ async function runDaemon(): Promise<void> {
 	watchdogTimer.unref();
 
 	child.on("error", (err) => {
+		const classified = classifySpawnError(err);
+		record.errorClass = classified.errorClass;
+		record.failureOrigin = classified.failureOrigin;
 		finalize(null, "failed", err.message);
 	});
 

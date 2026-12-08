@@ -1,0 +1,9 @@
+{
+  "harness": "gentle-shell",
+  "status": "completed",
+  "errorClass": null,
+  "anomalyCode": null,
+  "reportedModel": "glm5.3-flash",
+  "hasSummary": true,
+  "description": "Valid gentle-shell message_end output"
+}

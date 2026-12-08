@@ -122,6 +122,18 @@ export interface DelegateRequest {
 	fork?: boolean;
 	/** Opt-in escape hatch allowing a delegated worker to write to Engram (default: false / read-only). */
 	allowEngramWrite?: boolean;
+	/** Bypass ~/.idu/remediations.json (kill-switch; records activeRuleSetHash: null). */
+	noRules?: boolean;
+}
+
+export interface MemoryCandidateProvenance {
+	runId: string;
+	profile: string;
+	harness: string;
+	model?: string;
+	workingDir?: string;
+	capturedAt: string;
+	trustLevel: "untrusted_worker_candidate";
 }
 
 export interface MemoryCandidate {
@@ -129,6 +141,7 @@ export interface MemoryCandidate {
 	type: string;
 	content: string;
 	topic_key?: string;
+	provenance?: MemoryCandidateProvenance;
 }
 
 /**
@@ -171,6 +184,41 @@ export interface UsageReport {
 	incomplete: boolean;
 }
 
+export type ProtocolAnomalyCode =
+	| "HARNESS_ERROR_ENVELOPE"
+	| "MALFORMED_TOOL_CALL_TEXT"
+	| "EMPTY_TERMINAL_RESULT";
+
+export type StructuredErrorClass =
+	| "QUOTA_EXHAUSTED"
+	| "AUTH_EXPIRED"
+	| "MODEL_NOT_IN_PLAN"
+	| "PROVIDER_UNAVAILABLE"
+	| "HARNESS_ERROR_ENVELOPE"
+	| "MALFORMED_TOOL_CALL_TEXT"
+	| "EMPTY_TERMINAL_RESULT"
+	| "HARD_CAP_TIMEOUT"
+	| "IDLE_TIMEOUT"
+	| "EXECUTION_TIMEOUT"
+	| "HOST_WINDOWS_FS_OR_DEFENDER"
+	| "SPAWN_BINARY_NOT_FOUND"
+	| "SPAWN_FAILED"
+	| "NONZERO_EXIT";
+
+export type FailureOrigin =
+	| "cli_protocol"
+	| "provider_or_account"
+	| "timeout"
+	| "host_os"
+	| "worker_exit"
+	| "unknown";
+
+export interface CliBinaryFingerprint {
+	cliVersion?: string;
+	cliBinaryPath?: string;
+	cliBinarySha256?: string;
+}
+
 export interface DelegateResult {
 	runId: string;
 	sessionId: string;
@@ -201,6 +249,8 @@ export interface DelegateResult {
 	waitTimedOut?: boolean;
 	/** Liveness health classification observed when returning status/wait snapshot. */
 	health?: RunRecord["health"];
+	/** Structured protocol anomaly detected even when the subprocess exited 0. */
+	anomalyCode?: ProtocolAnomalyCode;
 	/** Structured Engram memory proposals returned by a read-only-memory worker for orchestrator review. */
 	memoryCandidates?: MemoryCandidate[];
 	usage?: UsageReport;
@@ -239,6 +289,24 @@ export interface RunRecord {
 	logPath: string;
 	resultSummary?: string;
 	error?: string;
+	/** Structured protocol anomaly detected during runner finalization or status recovery. */
+	anomalyCode?: ProtocolAnomalyCode;
+	/** Closed runner/parser-computed failure enum (never substring-mined from untrusted worker text). */
+	errorClass?: StructuredErrorClass;
+	/** High-level origin separating CLI protocol, provider/account, timeout, host OS, and generic exits. */
+	failureOrigin?: FailureOrigin;
+	/** CLI version string captured per run (mtime/size-cached). */
+	cliVersion?: string;
+	/** SHA-256 of the resolved CLI executable captured per run (detects silent auto-updates). */
+	cliBinarySha256?: string;
+	/** Actual model string reported inside the CLI structured output stream, if emitted. */
+	reportedModel?: string;
+	/** Short SHA-256 of normalized request.task so bad briefs can be distinguished from bad CLIs. */
+	briefHash?: string;
+	/** Active remediation/rule set hash applied to this run ("none" if none active, null when --no-rules is set). */
+	activeRuleSetHash?: string | null;
+	/** IDs of active remediations matched during dispatch. */
+	matchedRuleIds?: string[];
 	lastActivityAt?: string;
 	bytesEmitted?: number;
 	secondsSinceLastActivity?: number;
@@ -279,6 +347,7 @@ export interface RunnerSpec {
 	startupGraceMs?: number;
 	streams?: boolean;
 	verbose?: boolean;
+	noRules?: boolean;
 }
 
 export interface SessionTreeEntry {

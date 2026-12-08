@@ -176,6 +176,7 @@ export interface OptimizeProposal {
 	schemaVersion: 1;
 	generatedAt: string;
 	iduHome: string;
+	fleetName?: string;
 	aaSource: "aa-v2-api" | "aa-ssr-catalog" | "cached" | "unavailable";
 	aaFetchedAt: string | null;
 	aaModelCount: number;
@@ -228,6 +229,7 @@ export interface ProfileChangeRecommendation {
 		harness: string;
 		provider?: string;
 		model: string;
+		effort?: ReasoningEffort;
 		description: string;
 	};
 	reason: string;
@@ -239,6 +241,7 @@ export interface OptimizeRunResult {
 	runId: string;
 	executedAt: string;
 	proposalGeneratedAt: string;
+	fleetName?: string;
 	userConfigUntouched: boolean;
 	outcomes: MiniBenchCellOutcome[];
 	recommendations: ProfileChangeRecommendation[];

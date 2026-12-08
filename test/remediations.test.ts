@@ -1,0 +1,450 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import {
+	ACCOUNT_BREAKER_BACKOFF_MS,
+	ACCOUNT_BREAKER_MAX_MS,
+	estimateCensoredTimeoutMs,
+	evaluateRemediationsForDispatch,
+	loadRemediations,
+	maybeQuarantineVersionByProtocolRate,
+	openAccountBreaker,
+	openVersionQuarantine,
+	recordRunOutcomeForRemediations,
+	releaseHarnessQuarantines,
+	resolveAccountKey,
+	upsertTimeoutOverride,
+} from "../src/remediations.js";
+import { checkAndRunVersionCanary } from "../src/cli-canary.js";
+
+test("corrupt remediations.json fails open and --no-rules produces activeRuleSetHash: null bypassing breakers & quarantines", () => {
+	const iduHome = mkdtempSync(join(tmpdir(), "idu-rem-killswitch-"));
+	try {
+		// 1. Corrupt remediations.json must fail-open without throwing
+		writeFileSync(join(iduHome, "remediations.json"), "{corrupt-json!!!", "utf8");
+		const corruptVerdict = evaluateRemediationsForDispatch({
+			profileName: "consult-1",
+			profile: { harness: "claude", provider: "anthropic", model: "opus" },
+			cliVersion: "2.1.0",
+			baseTimeoutMs: 600_000,
+			iduHome,
+		});
+		assert.equal(corruptVerdict.corruptStoreRecovered, true);
+		assert.equal(corruptVerdict.blockedBy, null);
+		assert.equal(corruptVerdict.activeRuleSetHash, "none");
+
+		// 2. Active account breaker blocks BOTH consult-1 and design-1 (shared accountKey, not profile name)
+		const acctKey = resolveAccountKey({ harness: "claude", provider: "anthropic", model: "opus" });
+		assert.equal(acctKey, "anthropic:claude-subscription");
+		openAccountBreaker({
+			accountKey: acctKey,
+			errorClass: "QUOTA_EXHAUSTED",
+			reason: "429 rate limit",
+			iduHome,
+		});
+		openVersionQuarantine({
+			harness: "claude",
+			cliVersion: "2.1.0",
+			errorClass: "HARNESS_ERROR_ENVELOPE",
+			reason: "Malformed output",
+			iduHome,
+		});
+
+		const blockedConsult = evaluateRemediationsForDispatch({
+			profileName: "consult-1",
+			profile: { harness: "claude", provider: "anthropic", model: "opus" },
+			cliVersion: "2.1.0",
+			baseTimeoutMs: 600_000,
+			iduHome,
+		});
+		const blockedDesign = evaluateRemediationsForDispatch({
+			profileName: "design-1",
+			profile: { harness: "claude", provider: "anthropic", model: "opus" },
+			cliVersion: "2.1.0",
+			baseTimeoutMs: 600_000,
+			iduHome,
+		});
+		assert.equal(blockedConsult.blockedBy?.kind, "account_breaker");
+		assert.equal(blockedDesign.blockedBy?.kind, "account_breaker");
+		assert.ok(blockedConsult.activeRuleSetHash && blockedConsult.activeRuleSetHash !== "none");
+
+		// 3. --no-rules / IDU_NO_RULES=1 sets activeRuleSetHash: null and ignores breakers + quarantines
+		const bypassedFlag = evaluateRemediationsForDispatch({
+			profileName: "consult-1",
+			profile: { harness: "claude", provider: "anthropic", model: "opus" },
+			cliVersion: "2.1.0",
+			baseTimeoutMs: 600_000,
+			noRules: true,
+			iduHome,
+		});
+		assert.equal(bypassedFlag.noRulesActive, true);
+		assert.equal(bypassedFlag.activeRuleSetHash, null);
+		assert.equal(bypassedFlag.blockedBy, null);
+		assert.deepEqual(bypassedFlag.matchedRuleIds, []);
+
+		const bypassedEnv = evaluateRemediationsForDispatch({
+			profileName: "consult-1",
+			profile: { harness: "claude", provider: "anthropic", model: "opus" },
+			cliVersion: "2.1.0",
+			baseTimeoutMs: 600_000,
+			env: { IDU_NO_RULES: "1" },
+			iduHome,
+		});
+		assert.equal(bypassedEnv.noRulesActive, true);
+		assert.equal(bypassedEnv.activeRuleSetHash, null);
+		assert.equal(bypassedEnv.blockedBy, null);
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});
+
+test("account breaker uses bounded escalating backoff (15m -> 1h -> 4h, max 6h) and honors retryAfterMs", () => {
+	const iduHome = mkdtempSync(join(tmpdir(), "idu-rem-backoff-"));
+	try {
+		const t0 = Date.parse("2026-12-07T12:00:00.000Z");
+		const b1 = openAccountBreaker({
+			accountKey: "nan:default",
+			errorClass: "QUOTA_EXHAUSTED",
+			reason: "429 #1",
+			iduHome,
+			nowMs: t0,
+		});
+		assert.equal(Date.parse(b1.expiresAt) - t0, ACCOUNT_BREAKER_BACKOFF_MS[0]);
+
+		const b2 = openAccountBreaker({
+			accountKey: "nan:default",
+			errorClass: "QUOTA_EXHAUSTED",
+			reason: "429 #2",
+			iduHome,
+			nowMs: t0 + 1000,
+		});
+		assert.equal(Date.parse(b2.expiresAt) - (t0 + 1000), ACCOUNT_BREAKER_BACKOFF_MS[1]);
+
+		const b3 = openAccountBreaker({
+			accountKey: "nan:default",
+			errorClass: "QUOTA_EXHAUSTED",
+			reason: "429 #3",
+			iduHome,
+			nowMs: t0 + 2000,
+		});
+		assert.equal(Date.parse(b3.expiresAt) - (t0 + 2000), ACCOUNT_BREAKER_BACKOFF_MS[2]);
+
+		// Explicit retryAfterMs > 6h must still be capped at 6h (no rigid 24h lock)
+		const bCapped = openAccountBreaker({
+			accountKey: "openai:default",
+			errorClass: "QUOTA_EXHAUSTED",
+			reason: "429 huge retry-after",
+			retryAfterMs: 24 * 60 * 60 * 1000,
+			iduHome,
+			nowMs: t0,
+		});
+		assert.equal(Date.parse(bCapped.expiresAt) - t0, ACCOUNT_BREAKER_MAX_MS);
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});
+
+test("Kaplan-Meier right-censored timeout estimator raises timeout on 3 censored timeouts instead of lowering it, keeps n<5 unchanged, and respects floorMs", () => {
+	const iduHome = mkdtempSync(join(tmpdir(), "idu-rem-km-"));
+	try {
+		// Small sample (n < 5) must NOT adjust
+		const small = estimateCensoredTimeoutMs(
+			[
+				{ durationMs: 300_000, timedOut: true },
+				{ durationMs: 300_000, timedOut: true },
+				{ durationMs: 300_000, timedOut: true },
+				{ durationMs: 60_000, timedOut: false },
+			],
+			{ currentTimeoutMs: 300_000, floorMs: 300_000, hardMaxMs: 1_800_000 },
+		);
+		assert.equal(small.action, "keep");
+		assert.equal(small.recommendedTimeoutMs, 300_000);
+
+		// 2 fast completions + 3 censored timeouts at 300s -> raw average would be 204s (downward bias!),
+		// but Kaplan-Meier sees right-censored upper tail and steps UP to min(300s * 1.5, hardMax) = 450s!
+		const censored = upsertTimeoutOverride({
+			profile: "work-1",
+			samples: [
+				{ durationMs: 45_000, timedOut: false },
+				{ durationMs: 75_000, timedOut: false },
+				{ durationMs: 300_000, timedOut: true },
+				{ durationMs: 300_000, timedOut: true },
+				{ durationMs: 300_000, timedOut: true },
+			],
+			currentTimeoutMs: 300_000,
+			floorMs: 300_000,
+			hardMaxMs: 1_800_000,
+			iduHome,
+		});
+		assert.equal(censored.estimate.upperTailCensored, true);
+		assert.equal(censored.estimate.action, "increase");
+		assert.equal(censored.estimate.recommendedTimeoutMs, 450_000);
+		assert.ok(censored.entry && censored.entry.timeoutMs === 450_000);
+
+		// Dispatch applies the 450s override cleanly
+		const verdict = evaluateRemediationsForDispatch({
+			profileName: "work-1",
+			profile: { harness: "opencode", provider: "nan", model: "deepseek-v4-flash" },
+			baseTimeoutMs: 300_000,
+			floorTimeoutMs: 300_000,
+			hardMaxTimeoutMs: 1_800_000,
+			iduHome,
+		});
+		assert.equal(verdict.timeoutOverrideApplied, true);
+		assert.equal(verdict.effectiveTimeoutMs, 450_000);
+
+		// Uncensored fast runs must still never drop below compiled floorMs
+		const floorCheck = estimateCensoredTimeoutMs(
+			[
+				{ durationMs: 10_000, timedOut: false },
+				{ durationMs: 12_000, timedOut: false },
+				{ durationMs: 15_000, timedOut: false },
+				{ durationMs: 18_000, timedOut: false },
+				{ durationMs: 20_000, timedOut: false },
+			],
+			{ currentTimeoutMs: 300_000, floorMs: 300_000, hardMaxMs: 1_800_000 },
+		);
+		assert.ok(floorCheck.recommendedTimeoutMs >= 300_000, "must never drop below compiled floorMs");
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});
+
+test("SHA version canary integrates with remediations.json: quarantines on malformed output and auto-releases when fixed SHA passes", async () => {
+	const iduHome = mkdtempSync(join(tmpdir(), "idu-rem-canary-"));
+	try {
+		// Seed v2.3.0
+		await checkAndRunVersionCanary({
+			harness: "opencode",
+			fingerprint: { cliVersion: "2.3.0", cliBinarySha256: "sha-230" },
+			iduHome,
+			canaryProbe: async () => ({ exitCode: 0, stdout: "" }),
+		});
+
+		// Upgrade to broken v2.4.0 -> triggers 1 canary -> opens quarantine in remediations.json
+		let canaryCount = 0;
+		const failedCanary = await checkAndRunVersionCanary({
+			harness: "opencode",
+			fingerprint: { cliVersion: "2.4.0", cliBinarySha256: "sha-240-bad" },
+			iduHome,
+			canaryProbe: async () => {
+				canaryCount += 1;
+				return {
+					exitCode: 0,
+					stdout: JSON.stringify({ type: "error", error: { message: "unknown output format" } }),
+				};
+			},
+			onQuarantineNeeded: (ev) => {
+				openVersionQuarantine({
+					harness: ev.harness,
+					cliVersion: ev.cliVersion,
+					cliBinarySha256: ev.cliBinarySha256,
+					errorClass: ev.errorClass,
+					reason: ev.reason,
+					iduHome,
+				});
+			},
+		});
+		assert.equal(canaryCount, 1);
+		assert.equal(failedCanary.quarantineTriggered, true);
+		assert.ok(loadRemediations({ iduHome }).doc.versionQuarantines["opencode@2.4.0"]);
+
+		// Protocol rate threshold requires n >= 3
+		const tooFew = maybeQuarantineVersionByProtocolRate({
+			harness: "pi",
+			cliVersion: "1.0.0",
+			protocolFailures: 2,
+			totalRuns: 2,
+			errorClass: "EMPTY_TERMINAL_RESULT",
+			iduHome,
+		});
+		assert.equal(tooFew, null);
+
+		// Upgrade opencode to fixed v2.4.1 -> passes canary -> instantly releases prior quarantine
+		const passedCanary = await checkAndRunVersionCanary({
+			harness: "opencode",
+			fingerprint: { cliVersion: "2.4.1", cliBinarySha256: "sha-241-ok" },
+			iduHome,
+			canaryProbe: async () => {
+				canaryCount += 1;
+				return { exitCode: 0, stdout: JSON.stringify({ type: "text", part: { text: "OK" } }) };
+			},
+			onCanaryPassed: (ev) => {
+				releaseHarnessQuarantines(ev.harness, { iduHome });
+			},
+		});
+		assert.equal(canaryCount, 2);
+		assert.equal(passedCanary.passed, true);
+		assert.equal(loadRemediations({ iduHome }).doc.versionQuarantines["opencode@2.4.0"], undefined);
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});
+
+test("recordRunOutcomeForRemediations wires live post-run triggers (quota breaker, protocol quarantine + SHA auto-release, KM timeout, and --no-rules bypass)", () => {
+	const iduHome = mkdtempSync(join(tmpdir(), "idu-rem-live-hook-"));
+	try {
+		const sessionsDir = join(iduHome, "sessions");
+		mkdirSync(sessionsDir, { recursive: true });
+		const t0 = Date.parse("2026-12-08T02:00:00.000Z");
+
+		// 1. --no-rules skips all remediation writes
+		const skipped = recordRunOutcomeForRemediations(
+			{
+				runId: "r-skip",
+				sessionId: "s-skip",
+				request: { task: "t", profile: "consult-1" },
+				profile: { harness: "claude", provider: "anthropic", model: "opus" },
+				command: "claude",
+				args: [],
+				status: "failed",
+				exitCode: 0,
+				errorClass: "QUOTA_EXHAUSTED",
+				failureOrigin: "provider_or_account",
+				startedAt: new Date(t0).toISOString(),
+				completedAt: new Date(t0).toISOString(),
+				logPath: join(iduHome, "logs", "r-skip.log"),
+			},
+			{ iduHome, nowMs: t0, noRules: true },
+		);
+		assert.equal(skipped.updated, false);
+		assert.deepEqual(loadRemediations({ iduHome, nowMs: t0 }).doc.accountBreakers, {});
+
+		// 2. Live QUOTA_EXHAUSTED opens account-level breaker
+		const quotaRes = recordRunOutcomeForRemediations(
+			{
+				runId: "r-quota",
+				sessionId: "s-quota",
+				request: { task: "t", profile: "consult-1" },
+				profile: { harness: "claude", provider: "anthropic", model: "opus" },
+				command: "claude",
+				args: [],
+				status: "failed",
+				exitCode: 0,
+				errorClass: "QUOTA_EXHAUSTED",
+				failureOrigin: "provider_or_account",
+				startedAt: new Date(t0).toISOString(),
+				completedAt: new Date(t0).toISOString(),
+				logPath: join(iduHome, "logs", "r-quota.log"),
+			},
+			{ iduHome, nowMs: t0 },
+		);
+		assert.equal(quotaRes.updated, true);
+		assert.equal(quotaRes.actions[0].kind, "account_breaker_opened");
+		assert.ok(loadRemediations({ iduHome, nowMs: t0 }).doc.accountBreakers["anthropic:claude-subscription"]);
+
+		// 3. 3 protocol failures on opencode@2.4.0 trigger version quarantine, then healthy opencode@2.4.1 with new SHA auto-releases it
+		for (let i = 1; i <= 2; i++) {
+			writeFileSync(
+				join(sessionsDir, `proto-${i}.json`),
+				JSON.stringify({
+					runId: `proto-${i}`,
+					sessionId: `sp-${i}`,
+					request: { task: "t", profile: "work-1" },
+					profile: { harness: "opencode", provider: "nan", model: "deepseek-v4-flash" },
+					status: "failed",
+					exitCode: 0,
+					errorClass: "MALFORMED_TOOL_CALL_TEXT",
+					failureOrigin: "cli_protocol",
+					cliVersion: "2.4.0",
+					cliBinarySha256: "sha-240-bad",
+					startedAt: new Date(t0 - i * 1000).toISOString(),
+					completedAt: new Date(t0 - i * 1000).toISOString(),
+				}),
+				"utf8",
+			);
+		}
+		const qRes = recordRunOutcomeForRemediations(
+			{
+				runId: "proto-3",
+				sessionId: "sp-3",
+				request: { task: "t", profile: "work-1" },
+				profile: { harness: "opencode", provider: "nan", model: "deepseek-v4-flash" },
+				command: "opencode",
+				args: [],
+				status: "failed",
+				exitCode: 0,
+				errorClass: "MALFORMED_TOOL_CALL_TEXT",
+				failureOrigin: "cli_protocol",
+				cliVersion: "2.4.0",
+				cliBinarySha256: "sha-240-bad",
+				startedAt: new Date(t0).toISOString(),
+				completedAt: new Date(t0).toISOString(),
+				logPath: join(iduHome, "logs", "proto-3.log"),
+			},
+			{ iduHome, nowMs: t0 },
+		);
+		assert.equal(qRes.actions.some((a) => a.kind === "version_quarantined"), true);
+		assert.ok(loadRemediations({ iduHome, nowMs: t0 }).doc.versionQuarantines["opencode@2.4.0"]);
+
+		const relRes = recordRunOutcomeForRemediations(
+			{
+				runId: "proto-ok-241",
+				sessionId: "sp-ok",
+				request: { task: "t", profile: "work-1" },
+				profile: { harness: "opencode", provider: "nan", model: "deepseek-v4-flash" },
+				command: "opencode",
+				args: [],
+				status: "completed",
+				exitCode: 0,
+				cliVersion: "2.4.1",
+				cliBinarySha256: "sha-241-fixed",
+				startedAt: new Date(t0 + 5000).toISOString(),
+				completedAt: new Date(t0 + 5000).toISOString(),
+				logPath: join(iduHome, "logs", "proto-ok.log"),
+			},
+			{ iduHome, nowMs: t0 + 5000 },
+		);
+		assert.equal(relRes.actions.some((a) => a.kind === "version_quarantine_released"), true);
+		assert.equal(loadRemediations({ iduHome, nowMs: t0 + 5000 }).doc.versionQuarantines["opencode@2.4.0"], undefined);
+
+		// 4. Timeout run with 5+ samples (3 censored) writes conservative 1.5x KM timeout override
+		const seedRuns = [
+			{ id: "km-1", status: "completed", elapsedMs: 40_000 },
+			{ id: "km-2", status: "completed", elapsedMs: 60_000 },
+			{ id: "km-3", status: "timeout", elapsedMs: 300_000 },
+			{ id: "km-4", status: "timeout", elapsedMs: 300_000 },
+		];
+		for (const sr of seedRuns) {
+			writeFileSync(
+				join(sessionsDir, `${sr.id}.json`),
+				JSON.stringify({
+					runId: sr.id,
+					sessionId: sr.id,
+					request: { task: "t", profile: "work-2" },
+					profile: { harness: "commandcode", timeoutMs: 300_000, hardCapMs: 1_800_000 },
+					status: sr.status,
+					elapsedMs: sr.elapsedMs,
+					startedAt: new Date(t0 - 10_000).toISOString(),
+					completedAt: new Date(t0 - 5_000).toISOString(),
+				}),
+				"utf8",
+			);
+		}
+		const kmRes = recordRunOutcomeForRemediations(
+			{
+				runId: "km-5",
+				sessionId: "km-5",
+				request: { task: "t", profile: "work-2" },
+				profile: { harness: "commandcode", timeoutMs: 300_000, hardCapMs: 1_800_000 },
+				command: "cmdc",
+				args: [],
+				status: "timeout",
+				exitCode: null,
+				errorClass: "EXECUTION_TIMEOUT",
+				failureOrigin: "timeout",
+				elapsedMs: 300_000,
+				startedAt: new Date(t0).toISOString(),
+				completedAt: new Date(t0).toISOString(),
+				logPath: join(iduHome, "logs", "km-5.log"),
+			},
+			{ iduHome, nowMs: t0 },
+		);
+		assert.equal(kmRes.actions.some((a) => a.kind === "timeout_override_updated"), true);
+		assert.equal(loadRemediations({ iduHome, nowMs: t0 }).doc.timeoutOverrides["work-2"]?.timeoutMs, 450_000);
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});

@@ -1,0 +1,9 @@
+{
+  "harness": "claude",
+  "status": "failed",
+  "errorClass": "QUOTA_EXHAUSTED",
+  "anomalyCode": "HARNESS_ERROR_ENVELOPE",
+  "reportedModel": "claude-opus-4-6",
+  "hasSummary": true,
+  "description": "Claude exit-0 quota error envelope must classify QUOTA_EXHAUSTED"
+}

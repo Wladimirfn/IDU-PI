@@ -179,6 +179,41 @@ export function buildCodexReadOnlyEngramConfigArg(): string {
 	return `mcp_servers.engram.args=["mcp","--tools=${ENGRAM_READ_ONLY_TOOLS_CSV}"]`;
 }
 
+function stripJsoncCommentsAndTrailingCommas(input: string): string {
+	let out = "";
+	let inString = false;
+	let escaped = false;
+	for (let i = 0; i < input.length; i++) {
+		const ch = input[i];
+		const next = input[i + 1];
+		if (inString) {
+			out += ch;
+			if (escaped) escaped = false;
+			else if (ch === "\\") escaped = true;
+			else if (ch === '"') inString = false;
+			continue;
+		}
+		if (ch === '"') {
+			inString = true;
+			out += ch;
+			continue;
+		}
+		if (ch === "/" && next === "/") {
+			while (i < input.length && input[i] !== "\n") i++;
+			if (i < input.length) out += "\n";
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			i += 2;
+			while (i < input.length && !(input[i] === "*" && input[i + 1] === "/")) i++;
+			i += 1;
+			continue;
+		}
+		out += ch;
+	}
+	return out.replace(/,\s*([}\]])/g, "$1");
+}
+
 /**
  * Detects whether OpenCode's user config (`opencode.jsonc` or `opencode.json`)
  * declares an `engram` MCP server and extracts its configured binary path when
@@ -195,6 +230,28 @@ export function detectOpenCodeEngramServer(
 		if (!existsSync(filePath)) continue;
 		try {
 			const raw = readFileSync(filePath, "utf8");
+			try {
+				const parsed = JSON.parse(stripJsoncCommentsAndTrailingCommas(raw)) as {
+					mcp?: {
+						engram?: { command?: unknown };
+						servers?: { engram?: { command?: unknown } };
+					};
+				};
+				const entry = parsed?.mcp?.engram ?? parsed?.mcp?.servers?.engram;
+				if (entry && typeof entry === "object") {
+					const cmd = Array.isArray(entry.command)
+						? entry.command[0]
+						: typeof entry.command === "string"
+							? entry.command
+							: undefined;
+					return typeof cmd === "string" && cmd.trim()
+						? { configured: true, command: cmd.trim() }
+						: { configured: true };
+				}
+				continue;
+			} catch {
+				// Fall back to regex only if the JSONC file is syntactically malformed.
+			}
 			const match = raw.match(/"engram"\s*:\s*\{([\s\S]*?)\}/);
 			if (!match) continue;
 			const body = match[1];

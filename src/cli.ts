@@ -54,7 +54,14 @@ import { spawnSync } from "node:child_process";
 // `node cli.js -- setup ...` (how scripts/install.mjs and the Pi extension call it)
 // passes the separator through; drop it so the subcommand is args[0].
 const rawArgs = process.argv.slice(2);
-const args = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
+const strippedSepArgs = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
+const noRulesFlagPresent = strippedSepArgs.includes("--no-rules");
+if (noRulesFlagPresent) {
+	process.env.IDU_NO_RULES = "1";
+}
+const args = noRulesFlagPresent
+	? strippedSepArgs.filter((a) => a !== "--no-rules")
+	: strippedSepArgs;
 const command = args[0] || "mcp";
 
 async function waitRunCommand(
@@ -210,6 +217,104 @@ async function main(): Promise<void> {
 			const intervalMs = (!isNaN(parsedInterval) && parsedInterval > 0) ? parsedInterval : 1000;
 
 			await waitRunCommand(runId, { timeoutMs, follow, verbose, intervalMs });
+			break;
+		}
+
+		case "failures": {
+			const { mineFailureWarrants, formatFailureWarrantsMarkdown } = await import("./failure-miner.js");
+			const daysIdx = args.indexOf("--days");
+			const days = daysIdx !== -1 ? Number.parseInt(args[daysIdx + 1] ?? "", 10) : undefined;
+			const minIdx = args.indexOf("--min-count");
+			const minCount = minIdx !== -1 ? Number.parseInt(args[minIdx + 1] ?? "", 10) : undefined;
+			const report = mineFailureWarrants({
+				days: Number.isFinite(days) && days! > 0 ? days : undefined,
+				minCount: Number.isFinite(minCount) && minCount! > 0 ? minCount : undefined,
+			});
+			if (args.includes("--json")) {
+				console.log(JSON.stringify(report, null, 2));
+			} else {
+				console.log(formatFailureWarrantsMarkdown(report));
+			}
+			break;
+		}
+
+		case "corpus": {
+			const sub = args[1];
+			if (sub === "capture") {
+				const runId = args[2];
+				if (!runId || runId.startsWith("-")) {
+					console.error("Usage: idu-pi corpus capture <runId> [--name <case>] [--out <dir>]");
+					process.exit(1);
+				}
+				const nameIdx = args.indexOf("--name");
+				const caseName = nameIdx !== -1 ? args[nameIdx + 1] : undefined;
+				const outIdx = args.indexOf("--out");
+				const fixturesDir = outIdx !== -1 ? args[outIdx + 1] : undefined;
+				const { captureRunToConformanceFixture } = await import("./corpus.js");
+				const res = captureRunToConformanceFixture({ runId, caseName, fixturesDir });
+				console.log(JSON.stringify(res, null, 2));
+			} else {
+				console.error("Usage: idu-pi corpus capture <runId> [--name <case>] [--out <dir>]");
+				process.exit(1);
+			}
+			break;
+		}
+
+		case "remediations": {
+			const sub = args[1] || "status";
+			if (sub === "status") {
+				const { loadRemediations, computeActiveRuleSetHash, isNoRulesActive } = await import("./remediations.js");
+				const { doc, corruptRecovered } = loadRemediations();
+				console.log(
+					JSON.stringify(
+						{
+							noRulesActive: isNoRulesActive(),
+							activeRuleSetHash: isNoRulesActive() ? null : computeActiveRuleSetHash(doc),
+							corruptRecovered,
+							...doc,
+						},
+						null,
+						2,
+					),
+				);
+			} else if (sub === "check-rollback") {
+				const { evaluatePromotionRegressions } = await import("./optimizer/rollback.js");
+				const evaluations = evaluatePromotionRegressions();
+				console.log(JSON.stringify(evaluations, null, 2));
+			} else if (sub === "rollback") {
+				const cooldownKey = args[2];
+				if (!cooldownKey || cooldownKey.startsWith("-")) {
+					console.error("Usage: idu-pi remediations rollback <fleet::profile>");
+					process.exit(1);
+				}
+				const { executeVerifiedRollback } = await import("./optimizer/rollback.js");
+				const res = executeVerifiedRollback({ cooldownKey });
+				console.log(JSON.stringify(res, null, 2));
+				if (!res.ok) process.exit(1);
+			} else {
+				console.error("Usage: idu-pi remediations [status | check-rollback | rollback <fleet::profile>]");
+				process.exit(1);
+			}
+			break;
+		}
+
+		case "project-immunity": {
+			const { collectProjectTelemetry, formatProjectTelemetryMarkdown } = await import("./project-telemetry.js");
+			const cwdIdx = args.indexOf("--cwd");
+			const projectPath = cwdIdx !== -1 && args[cwdIdx + 1] ? args[cwdIdx + 1] : process.cwd();
+			const daysIdx = args.indexOf("--days");
+			const days = daysIdx !== -1 ? Number.parseInt(args[daysIdx + 1] ?? "", 10) : undefined;
+			const writeSnapshot = args.includes("--write");
+			const report = collectProjectTelemetry({
+				projectPath,
+				days: Number.isFinite(days) && days! > 0 ? days : undefined,
+				writeSnapshot,
+			});
+			if (args.includes("--json")) {
+				console.log(JSON.stringify(report, null, 2));
+			} else {
+				console.log(formatProjectTelemetryMarkdown(report));
+			}
 			break;
 		}
 
@@ -1245,6 +1350,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi machine startup disable <id> [--dry-run|--apply] Reversible user-scope disable (dry-run by default)");
 	out("  idu-pi machine startup restore <id|all>    Restore disabled startup entries from rollback.json");
 	out("  idu-pi security-scan [--diff|--full] [--base <ref>] [--format prompt|json] Deterministic secret/SAST pre-scan");
+	out("  idu-pi failures [--days <n>] [--min-count <n>] [--json] Mine deterministic failure warrants from ~/.idu");
 	out("  idu-pi quota [--fresh]                     Each CLI's own account quota (cached 10m; --fresh spends a live call)");
 	out("  idu-pi preflight <request> [--cwd <dir>]   Run preflight safety check");
 	out("  idu-pi preflight <r> --expected-files <a,b>  Declare expected blast radius");

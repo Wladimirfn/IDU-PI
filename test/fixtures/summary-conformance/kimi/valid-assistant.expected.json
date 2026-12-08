@@ -1,0 +1,9 @@
+{
+  "harness": "kimi",
+  "status": "completed",
+  "errorClass": null,
+  "anomalyCode": null,
+  "reportedModel": "kimi-k2.5",
+  "hasSummary": true,
+  "description": "Valid Kimi assistant message event"
+}

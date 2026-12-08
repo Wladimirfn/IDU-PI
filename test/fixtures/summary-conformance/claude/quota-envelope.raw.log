@@ -1,0 +1,2 @@
+{"type":"assistant","message":{"model":"claude-opus-4-6","content":[]}}
+{"type":"result","is_error":true,"result":"Weekly limit reached for Claude plan","error":{"status":429,"code":"rate_limit_error","message":"Weekly limit reached"}}

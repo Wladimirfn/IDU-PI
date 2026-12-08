@@ -1,0 +1,1 @@
+{"type":"error","model":"openai/gpt-6.1-sol","error":{"status":401,"code":"token_expired","data":{"message":"OAuth session expired, please re-authenticate"}}}

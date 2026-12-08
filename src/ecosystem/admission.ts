@@ -6,6 +6,7 @@
  * No process is ever spawned, probed, or terminated by this module.
  */
 
+import { freemem } from "node:os";
 import { readJsonFile, writeJsonAtomic } from "../json-file.js";
 import { getEcosystemDir, getHardwareProfilePath, getLiveSnapshotPath } from "./probe.js";
 import { DEFAULT_THRESHOLDS, evaluateDiskAlert } from "./roles.js";
@@ -21,6 +22,13 @@ import type {
 
 /** Fallback per-worker RSS when a profile has never been measured (~350 MiB). */
 export const DEFAULT_PROFILE_FOOTPRINT_BYTES = 350 * 1024 * 1024;
+
+/**
+ * Instant hard free-RAM floor (1.5 GiB). Below this threshold new worker spawns
+ * are queued immediately without waiting for the 120 s `ramSustainedMs` window,
+ * preventing burst OOMs when multiple terminals launch at once on 16 GiB hosts.
+ */
+export const HARD_FREE_RAM_FLOOR_BYTES = Math.round(1.5 * 1024 * 1024 * 1024);
 
 /** GPU utilization that counts as "high" for the human-priority signal. */
 export const GPU_UTIL_HIGH_PCT = 70;
@@ -100,6 +108,8 @@ export interface AdmissionOptions {
 	iduHome?: string;
 	/** Preloaded footprints, useful for pure tests. */
 	footprints?: ProfileFootprintMap;
+	/** Instant free-RAM hard floor override in bytes (default: HARD_FREE_RAM_FLOOR_BYTES = 1.5 GiB). */
+	hardFreeRamFloorBytes?: number;
 }
 
 export interface ProfileFootprintEntry {
@@ -416,8 +426,8 @@ export function evaluateAdmission(options: AdmissionOptions): AdmissionDecision 
 	const advisories: string[] = [];
 
 	let cap = requested;
-	const lowerWorkerPriority = pressure.userLoadSpike || pressure.ramAlert;
-	const pauseDiskScan = pressure.scanPaused;
+	let lowerWorkerPriority = pressure.userLoadSpike || pressure.ramAlert;
+	let pauseDiskScan = pressure.scanPaused;
 
 	if (pressure.userLoadSpike) {
 		cap = Math.min(cap, 1);
@@ -444,8 +454,18 @@ export function evaluateAdmission(options: AdmissionOptions): AdmissionDecision 
 		}) ??
 		DEFAULT_PROFILE_FOOTPRINT_BYTES;
 
+	const hardFloorBytes = isFiniteNumber(options.hardFreeRamFloorBytes)
+		? Math.max(0, options.hardFreeRamFloorBytes)
+		: HARD_FREE_RAM_FLOOR_BYTES;
 	const availableBytes = options.snapshot.live?.memory?.availableBytes;
-	if (perWorkerBytes > 0 && isFiniteNumber(availableBytes)) {
+	if (isFiniteNumber(availableBytes) && hardFloorBytes > 0 && availableBytes < hardFloorBytes) {
+		cap = 0;
+		lowerWorkerPriority = true;
+		pauseDiskScan = true;
+		reasons.push(
+			`instant RAM floor: only ${(availableBytes / (1024 ** 3)).toFixed(2)} GiB free (< ${(hardFloorBytes / (1024 ** 3)).toFixed(2)} GiB); queueing new spawns immediately`,
+		);
+	} else if (perWorkerBytes > 0 && isFiniteNumber(availableBytes)) {
 		const fit = Math.max(0, Math.floor(availableBytes / perWorkerBytes));
 		if (fit < cap) {
 			cap = fit;
@@ -509,10 +529,32 @@ export function evaluateDelegationAdmission(options: {
 	requestedWorkers?: number;
 	iduHome?: string;
 	nowMs?: number;
+	/** Optional live free-RAM override in bytes (defaults to OS `freemem()`). */
+	liveFreeRamBytes?: number;
 } = {}): AdmissionDecision | null {
 	if (process.env.IDU_SKIP_MACHINE_ADMISSION === "1") return null;
 	const snapshot = readCachedPressureInput({ iduHome: options.iduHome });
 	if (!snapshot) return null;
+
+	// Blend the cached snapshot with an instant zero-spawn `os.freemem()` read so
+	// a 20-second startup burst cannot hide behind a minutes-old snapshot file.
+	const liveFree = isFiniteNumber(options.liveFreeRamBytes) ? options.liveFreeRamBytes : freemem();
+	if (snapshot.live?.memory && isFiniteNumber(liveFree) && liveFree >= 0) {
+		const conservativeAvailable = Math.min(snapshot.live.memory.availableBytes, liveFree);
+		const total = snapshot.live.memory.totalBytes;
+		snapshot.live = {
+			...snapshot.live,
+			memory: {
+				...snapshot.live.memory,
+				availableBytes: conservativeAvailable,
+				usedPercent:
+					total > 0
+						? Number((((total - conservativeAvailable) / total) * 100).toFixed(2))
+						: snapshot.live.memory.usedPercent,
+			},
+		};
+	}
+
 	return evaluateAdmission({
 		requestedWorkers: options.requestedWorkers ?? 1,
 		profileName: options.profileName,

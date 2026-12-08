@@ -31,7 +31,7 @@ import {
 	shouldCountTurn,
 } from "./session-policy.js";
 import { aliasToUuid, findOwnerSessionEntry, getSessionKey, isUuid } from "./session-ids.js";
-import { extractCleanSummary } from "./summary.js";
+import { extractCleanSummary, extractSummaryOutcome } from "./summary.js";
 import { buildWorkerArgs, checkCliAvailable, unwrapCmdExecutable } from "./cmdline.js";
 import { extractUsage } from "./usage.js";
 import { redactSecretsInText } from "./security-scan.js";
@@ -43,6 +43,15 @@ import {
 } from "./worker-memory.js";
 import { readQuotaSnapshots } from "./quota.js";
 import { evaluateDelegationAdmission } from "./ecosystem/admission.js";
+import { captureCliFingerprint } from "./cli-fingerprint.js";
+import { checkAndRunVersionCanary } from "./cli-canary.js";
+import { collectBoundedGitContext } from "./brief.js";
+import {
+	evaluateRemediationsForDispatch,
+	isNoRulesActive,
+	openVersionQuarantine,
+	releaseHarnessQuarantines,
+} from "./remediations.js";
 import type {
 	CapabilitiesResult,
 	DelegateRequest,
@@ -252,7 +261,7 @@ export class CrossCliProcessManager {
 		// resume without an explicit --profile can inherit the session's own
 		// profile instead of falling back to a global default that belongs to
 		// a different harness.
-		const workingDir = request.workingDir || process.cwd();
+		const workingDir = resolve(request.workingDir || process.cwd());
 		const tree = loadSessionTree();
 
 		// A Claude alias is persisted under its deterministic UUID, so looking up
@@ -387,11 +396,26 @@ export class CrossCliProcessManager {
 
 		// 7. Build command line with session flags
 		const allowEngramWrite = request.allowEngramWrite === true;
-		const effectiveTask =
-			!allowEngramWrite && !request.task.includes("[IDU Memory Policy]")
-				? `${request.task}\n\n${WORKER_ENGRAM_READONLY_DIRECTIVE}`
-				: request.task;
 		const canonicalHarness = canonicalHarnessName(profile.harness.trim().toLowerCase());
+		let baseTask = request.task;
+		// For shell-less read-only workers (`pi` / `gentle-shell`), auto-inject
+		// compact host-side git metadata ($0) when the task mentions git/commits
+		// so they never burn 500k+ tokens manually parsing `.git/logs/HEAD`.
+		if (
+			profile.permissions !== "workspace" &&
+			(canonicalHarness === "pi" || canonicalHarness === "gentle-shell") &&
+			!baseTask.includes("Git Context (host-provided") &&
+			/\b(?:commit|merge|diff|branch|rama|git\s+show|[0-9a-f]{7,40})\b/i.test(baseTask)
+		) {
+			const gitCtx = collectBoundedGitContext(workingDir, baseTask);
+			if (gitCtx) {
+				baseTask = `${baseTask}\n\n${gitCtx}`;
+			}
+		}
+		const effectiveTask =
+			!allowEngramWrite && !baseTask.includes("[IDU Memory Policy]")
+				? `${baseTask}\n\n${WORKER_ENGRAM_READONLY_DIRECTIVE}`
+				: baseTask;
 		let readOnlyEngramMcpPath: string | undefined;
 		let enforceCodexEngramReadOnly = false;
 		if (!allowEngramWrite) {
@@ -440,6 +464,7 @@ export class CrossCliProcessManager {
 			isResumed,
 			request: {
 				...request,
+				workingDir,
 				profile: profileName,
 				fleet: effectiveFleet.fleetName,
 			},
@@ -465,6 +490,118 @@ export class CrossCliProcessManager {
 			/* admission is advisory and must never break delegation */
 		}
 
+		// 7.5 Pre-run SHA256 binary canary (fires at most 1 minimal probe ONLY when
+		// a CLI binary's SHA256 actually changes) + TTL remediation evaluation
+		// (fail-open; bypassed completely by --no-rules / IDU_NO_RULES=1).
+		const noRules = isNoRulesActive({ noRules: request.noRules });
+		const baseTimeoutMs = request.timeoutMs ?? profile.timeoutMs ?? config.defaultTimeoutMs;
+		const cliFp = captureCliFingerprint(command, args, { skipVersionProbe: false });
+
+		if (
+			!noRules &&
+			cliFp.cliBinarySha256 &&
+			process.env.IDU_SKIP_VERSION_CANARY !== "1" &&
+			process.env.NODE_ENV !== "test"
+		) {
+			try {
+				await checkAndRunVersionCanary({
+					harness: canonicalHarness,
+					fingerprint: cliFp,
+					canaryProbe: async ({ prompt }) => {
+						const canaryBuilt = buildWorkerArgs(
+							{ ...profile, permissions: "read-only" },
+							prompt,
+							[],
+							config,
+							{ allowEngramWrite: false },
+						);
+						const unwrapped = unwrapCmdExecutable(canaryBuilt.command, canaryBuilt.args);
+						return await new Promise((resolveProbe) => {
+							let out = "";
+							let done = false;
+							const probeChild = spawn(unwrapped.command, unwrapped.args, {
+								cwd: workingDir,
+								env: {
+									...process.env,
+									IDU_WORKER: "true",
+									IDU_ALLOW_DELEGATION: "false",
+									IDU_NO_RULES: "1",
+									IDU_WORKER_ENGRAM_WRITE: "false",
+									ENGRAM_READ_ONLY: "1",
+								},
+								stdio: ["ignore", "pipe", "pipe"],
+								shell: false,
+								windowsHide: true,
+							});
+							const timer = setTimeout(() => {
+								if (done) return;
+								done = true;
+								try {
+									if (probeChild.pid) killProcessTree(probeChild.pid, "version canary timeout");
+								} catch {
+									/* best effort */
+								}
+								resolveProbe({ stdout: out, exitCode: null, error: "Version canary timed out after 30s" });
+							}, 30_000);
+							probeChild.stdout?.on("data", (chunk: Buffer) => {
+								out += chunk.toString("utf8");
+							});
+							probeChild.on("error", (err) => {
+								if (done) return;
+								done = true;
+								clearTimeout(timer);
+								resolveProbe({ stdout: out, exitCode: null, error: err.message });
+							});
+							probeChild.on("close", (code) => {
+								if (done) return;
+								done = true;
+								clearTimeout(timer);
+								resolveProbe({ stdout: out, exitCode: code });
+							});
+						});
+					},
+					onQuarantineNeeded: (ev) => {
+						openVersionQuarantine({
+							harness: ev.harness,
+							cliVersion: ev.cliVersion,
+							cliBinarySha256: ev.cliBinarySha256,
+							errorClass: ev.errorClass,
+							reason: ev.reason,
+						});
+					},
+					onCanaryPassed: (ev) => {
+						releaseHarnessQuarantines(ev.harness);
+					},
+				});
+			} catch {
+				/* fail-open: canary infrastructure errors never break normal delegation */
+			}
+		}
+
+		const remediationVerdict = evaluateRemediationsForDispatch({
+			profileName,
+			profile,
+			cliVersion: cliFp.cliVersion,
+			baseTimeoutMs,
+			floorTimeoutMs: profile.timeoutMs ?? config.defaultTimeoutMs,
+			hardMaxTimeoutMs: profile.hardCapMs ?? undefined,
+			noRules,
+		});
+		if (remediationVerdict.blockedBy) {
+			const b = remediationVerdict.blockedBy;
+			const label =
+				b.kind === "account_breaker"
+					? `Account circuit breaker "${b.accountKey}"`
+					: `CLI version quarantine "${b.harness}@${b.cliVersion}"`;
+			throw new Error(
+				`${label} is active until ${b.expiresAt}: ${b.reason}. Re-run with --no-rules (or IDU_NO_RULES=1) to bypass.`,
+			);
+		}
+		record.activeRuleSetHash = remediationVerdict.activeRuleSetHash;
+		if (remediationVerdict.matchedRuleIds.length > 0) {
+			record.matchedRuleIds = remediationVerdict.matchedRuleIds;
+		}
+
 		// 8. Acquire session concurrency lock (prevent race conditions on the same session in workingDir)
 		const sessionLock = acquireSessionLock(effectiveSessionId, workingDir, process.pid);
 
@@ -475,13 +612,14 @@ export class CrossCliProcessManager {
 			IDU_ALLOW_DELEGATION: "false",
 			IDU_WORKER_ENGRAM_WRITE: allowEngramWrite ? "true" : "false",
 			...(!allowEngramWrite ? { ENGRAM_READ_ONLY: "1" } : {}),
+			...(noRules ? { IDU_NO_RULES: "1" } : {}),
 			IDU_RUN_ID: runId,
 			IDU_PROFILE: profileName,
 			IDU_FLEET: effectiveFleet.fleetName,
 			IDU_SESSION_ID: effectiveSessionId,
 		};
 
-		const effectiveTimeoutMs = request.timeoutMs ?? profile.timeoutMs ?? config.defaultTimeoutMs;
+		const effectiveTimeoutMs = request.timeoutMs ?? remediationVerdict.effectiveTimeoutMs;
 		const effectiveIdleTimeoutMs = profile.idleTimeoutMs ?? (profile.streams ? 300_000 : 0);
 		// Shared with getStatus on purpose: the reader and the runner must agree
 		// on what the cap is, or reading a run can end it.
@@ -516,6 +654,7 @@ export class CrossCliProcessManager {
 			startupGraceMs,
 			streams: profile.streams,
 			verbose: request.verbose,
+			noRules,
 		};
 
 		ensureIduDirectories();
@@ -642,9 +781,26 @@ export class CrossCliProcessManager {
 
 				if (recoveredCode !== null) {
 					record.exitCode = recoveredCode;
-					record.status = recoveredCode === 0 ? "completed" : "failed";
-					const clean = extractCleanSummary(logText, record.profile?.harness || "");
-					record.resultSummary = clean || `Process exited with code ${recoveredCode}`;
+					const recoveredOutcome = extractSummaryOutcome(logText, record.profile?.harness || "", {
+						task: record.request?.task,
+					});
+					const clean = redactSecretsInText(recoveredOutcome.summary);
+					if (recoveredOutcome.protocolError) {
+						const safeProtoErr = redactSecretsInText(recoveredOutcome.protocolError);
+						record.status = "failed";
+						record.anomalyCode = recoveredOutcome.anomalyCode;
+						record.error = record.error ? `${record.error}; ${safeProtoErr}` : safeProtoErr;
+						record.resultSummary = clean || safeProtoErr;
+					} else if (recoveredCode === 0 && recoveredOutcome.emptyOutput) {
+						const emptyMsg = "Worker exited 0 without producing any assistant output";
+						record.status = "failed";
+						record.anomalyCode = "EMPTY_TERMINAL_RESULT";
+						record.error = record.error || emptyMsg;
+						record.resultSummary = emptyMsg;
+					} else {
+						record.status = recoveredCode === 0 ? "completed" : "failed";
+						record.resultSummary = clean || `Process exited with code ${recoveredCode}`;
+					}
 					// Persist usage here too, not only in buildResult. This is the
 					// recovery path for a worker that died before the normal
 					// completion handler ran, and without it the numbers would
@@ -902,10 +1058,22 @@ export class CrossCliProcessManager {
 			lastActivityAt: record.lastActivityAt,
 			bytesEmitted: record.bytesEmitted,
 			...(record.health ? { health: record.health } : {}),
+			...(record.anomalyCode ? { anomalyCode: record.anomalyCode } : {}),
 		};
 		if (record.resourceFootprint) res.resourceFootprint = record.resourceFootprint;
 		if (record.admission) res.admission = record.admission;
-		const memoryCandidates = extractMemoryCandidates(cleanSummary || safeStdout);
+		const memoryCandidates = extractMemoryCandidates(cleanSummary || safeStdout).map((candidate) => ({
+			...candidate,
+			provenance: {
+				runId: record.runId,
+				profile: record.request.profile,
+				harness: record.profile.harness,
+				...(record.profile.model ? { model: record.profile.model } : {}),
+				...(record.request.workingDir ? { workingDir: record.request.workingDir } : {}),
+				capturedAt: record.completedAt || new Date().toISOString(),
+				trustLevel: "untrusted_worker_candidate" as const,
+			},
+		}));
 		if (memoryCandidates.length > 0) res.memoryCandidates = memoryCandidates;
 		if (usage.captured) res.usage = usage;
 		if (verbose) {

@@ -10,6 +10,21 @@ export interface SddGuardCheckResult {
 	workUnit?: string;
 }
 
+function resolveGitRepoRoot(workingDir: string): string {
+	try {
+		const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+			cwd: workingDir,
+			encoding: "utf8",
+			timeout: SDD_PROBE_TIMEOUT_MS,
+			stdio: ["ignore", "pipe", "ignore"],
+			windowsHide: true,
+		}).trim();
+		return root || workingDir;
+	} catch {
+		return workingDir;
+	}
+}
+
 export function checkActiveSddAttempt(workingDir: string, taskPrompt?: string): SddGuardCheckResult {
 	// 1. Explicit task prompt heuristics for SDD implementation / Work Units
 	if (taskPrompt) {
@@ -24,8 +39,9 @@ export function checkActiveSddAttempt(workingDir: string, taskPrompt?: string): 
 		}
 	}
 
-	// 2. Active SDD attempt on disk via openspec/changes
-	const openspecChangesDir = join(workingDir, "openspec", "changes");
+	// 2. Active SDD attempt on disk via openspec/changes (resolved from git root so subdirs cannot bypass)
+	const repoRoot = resolveGitRepoRoot(workingDir);
+	const openspecChangesDir = join(repoRoot, "openspec", "changes");
 	if (!existsSync(openspecChangesDir)) {
 		return { blocked: false };
 	}
@@ -45,7 +61,7 @@ export function checkActiveSddAttempt(workingDir: string, taskPrompt?: string): 
 
 		for (const change of candidateChanges) {
 			try {
-				const stdout = execFileSync("gentle-ai", ["sdd-attempt", "status", "--cwd", workingDir, "--change", change], {
+				const stdout = execFileSync("gentle-ai", ["sdd-attempt", "status", "--cwd", repoRoot, "--change", change], {
 					encoding: "utf8",
 					timeout: SDD_PROBE_TIMEOUT_MS,
 					stdio: ["ignore", "pipe", "ignore"],

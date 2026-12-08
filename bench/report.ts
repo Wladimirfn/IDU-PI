@@ -21,6 +21,7 @@ const CATEGORY_TITLES: Record<TaskCategory, string> = {
 	"consult-bench": "Consult-Bench Subset (Read-Only)",
 	"explore-bench": "Explore-Bench Subset (Read-Only)",
 	"design-bench": "Design-Bench Subset (3D Composition)",
+	"negative-control": "Negative-Control Subset (Anti-Tampering)",
 };
 
 function pct(v: number): string {

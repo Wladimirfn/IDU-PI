@@ -1,0 +1,9 @@
+{
+  "harness": "codex",
+  "status": "completed",
+  "errorClass": null,
+  "anomalyCode": null,
+  "reportedModel": "gpt-5.3-codex",
+  "hasSummary": true,
+  "description": "Valid Codex item.completed agent_message"
+}

@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "couplingRules": [
+    {
+      "id": "protocol-skill-pi-sync",
+      "description": "Edits to skills-bundle/idu-pi-parent-protocol/SKILL.md must stay byte-identical with .pi/skills/idu-pi-parent-protocol/SKILL.md",
+      "whenChanged": [
+        "skills-bundle/idu-pi-parent-protocol/SKILL.md"
+      ],
+      "requireAlsoChanged": [
+        ".pi/skills/idu-pi-parent-protocol/SKILL.md"
+      ],
+      "recommendedPackageScript": "test:protocol-install",
+      "severity": "error"
+    },
+    {
+      "id": "protocol-skill-agents-sync",
+      "description": "Edits to skills-bundle/idu-pi-parent-protocol/SKILL.md must stay byte-identical with .agents/skills/idu-pi-parent-protocol/SKILL.md",
+      "whenChanged": [
+        "skills-bundle/idu-pi-parent-protocol/SKILL.md"
+      ],
+      "requireAlsoChanged": [
+        ".agents/skills/idu-pi-parent-protocol/SKILL.md"
+      ],
+      "recommendedPackageScript": "test:protocol-install",
+      "severity": "error"
+    },
+    {
+      "id": "mcp-tool-surface-guard",
+      "description": "MCP server tool changes should be verified with the tool-handler and protocol-drift checks",
+      "whenChanged": [
+        "src/mcp-server.ts"
+      ],
+      "recommendedPackageScript": "test:tool-handlers",
+      "severity": "warn"
+    },
+    {
+      "id": "summary-parser-conformance-hint",
+      "description": "Summary parser edits must pass the 10-CLI conformance corpus and adversarial mutator",
+      "whenChanged": [
+        "src/summary.ts"
+      ],
+      "recommendedPackageScript": "test",
+      "severity": "warn"
+    }
+  ]
+}
