@@ -42,8 +42,8 @@ export interface UpdateStep {
 }
 
 export interface UpdateDeps extends DoctorDeps {
-	/** Runs a build/install command for the idu-pi checkout; defaults to `run`. */
-	runInRepo?: (command: string, args: string[], cwd: string) => { status: number | null; stdout: string; stderr: string };
+	/** Runs a build/install command for the idu-pi checkout; defaults to `run`. `env` is merged over the process environment. */
+	runInRepo?: (command: string, args: string[], cwd: string, env?: Record<string, string>) => { status: number | null; stdout: string; stderr: string };
 }
 
 export interface UpdateOptions {
@@ -58,6 +58,35 @@ const PENDING: Record<UpdateTarget, string> = {
 };
 
 const fmt = (command: string, args: string[]) => [command, ...args].join(" ");
+
+/**
+ * Lets a pnpm whose version differs from `packageManager` run instead of trying
+ * to switch to the pinned one. Needed once corepack is gone (Node 25+): a global
+ * pnpm 11 then tries to fetch the pinned pnpm 12, which fails on Windows and
+ * rewrites pnpm-lock.yaml on the way. `--frozen-lockfile` still refuses any
+ * install that would change the lockfile. Unknown to older pnpm, which ignores it.
+ */
+export const PNPM_VERSION_SWITCH_OFF: Record<string, string> = { pnpm_config_pm_on_fail: "ignore" };
+
+export interface PnpmRunner {
+	command: string;
+	prefix: string[];
+	env?: Record<string, string>;
+}
+
+/** corepack honours the pinned pnpm; without it (Node 25+), the pnpm on PATH. */
+export function resolvePnpm(which: (command: string) => string | null): PnpmRunner | null {
+	if (which("corepack")) return { command: "corepack", prefix: ["pnpm"] };
+	if (which("pnpm")) return { command: "pnpm", prefix: [], env: PNPM_VERSION_SWITCH_OFF };
+	return null;
+}
+
+const NO_PNPM = "neither corepack nor pnpm is on PATH (Node 25+ no longer ships corepack): install pnpm with `npm install -g pnpm` and run the update again";
+
+function fmtPnpm(pnpm: PnpmRunner, args: string[]): string {
+	const env = Object.entries(pnpm.env ?? {}).map(([k, v]) => `${k}=${v} `).join("");
+	return `${env}${fmt(pnpm.command, [...pnpm.prefix, ...args])}`;
+}
 
 
 function updateIduPi(deps: UpdateDeps, options: UpdateOptions): UpdateStep {
@@ -74,9 +103,12 @@ function updateIduPi(deps: UpdateDeps, options: UpdateOptions): UpdateStep {
 	const upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}");
 	if (upstream.status !== 0) return { ...step, message: "the current branch has no upstream to fast-forward from" };
 
-	const install = ["corepack", ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts"]] as const;
-	const build = ["corepack", ["pnpm", "build"]] as const;
-	step.commands = [fmt("git", ["pull", "--ff-only"]), `${fmt(install[0], [...install[1]])} (only when package.json or pnpm-lock.yaml changed)`, fmt(build[0], [...build[1]]), "idu-pi --version"];
+	// Checked before pulling: a pull that cannot be built leaves a broken install.
+	const pnpm = resolvePnpm(deps.which);
+	if (!pnpm) return { ...step, message: NO_PNPM };
+	const installArgs = ["install", "--frozen-lockfile", "--ignore-scripts"];
+	const buildArgs = ["build"];
+	step.commands = [fmt("git", ["pull", "--ff-only"]), `${fmtPnpm(pnpm, installArgs)} (only when package.json or pnpm-lock.yaml changed)`, fmtPnpm(pnpm, buildArgs), "idu-pi --version"];
 	if (options.dryRun) return { ...step, status: "dry_run", message: `would fast-forward ${upstream.stdout.trim()} in ${root}` };
 
 	const before = git("rev-parse", "HEAD").stdout.trim();
@@ -85,13 +117,15 @@ function updateIduPi(deps: UpdateDeps, options: UpdateOptions): UpdateStep {
 	const after = git("rev-parse", "HEAD").stdout.trim();
 	if (after === before) return { ...step, status: "current", to: deps.iduVersion, message: `already at ${upstream.stdout.trim()}` };
 
-	const runInRepo = deps.runInRepo ?? ((command, args, cwd) => deps.run(deps.platform === "win32" ? `${command}.cmd` : command, args, { cwd }));
+	const runInRepo =
+		deps.runInRepo ??
+		((command, args, cwd, env) => deps.run(deps.platform === "win32" ? `${command}.cmd` : command, args, { cwd, env: env ? { ...process.env, ...env } : undefined }));
 	const manifestChanged = git("diff", "--name-only", before, after, "--", "package.json", "pnpm-lock.yaml").stdout.trim() !== "";
 	if (manifestChanged) {
-		const res = runInRepo(install[0], [...install[1]], root);
+		const res = runInRepo(pnpm.command, [...pnpm.prefix, ...installArgs], root, pnpm.env);
 		if (res.status !== 0) return { ...step, message: `dependency install failed: ${(res.stderr || res.stdout).trim().slice(-400)}` };
 	}
-	const built = runInRepo(build[0], [...build[1]], root);
+	const built = runInRepo(pnpm.command, [...pnpm.prefix, ...buildArgs], root, pnpm.env);
 	if (built.status !== 0) return { ...step, message: `build failed: ${(built.stderr || built.stdout).trim().slice(-400)}` };
 
 	const version = deps.run(process.execPath, [join(root, "dist", "src", "cli.js"), "--version"]);
