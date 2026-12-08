@@ -334,3 +334,23 @@ test("runCommand runs a Windows .cmd shim whose path contains spaces", { skip: p
 		assert.match(res.stdout, /tool 1\.2\.3 --version/);
 	});
 });
+
+/** The 8.3 short form of a path (Windows CI runners report C:\Users\RUNNER~1), or null when the volume has none. */
+function shortPath(path: string): string | null {
+	const res = spawnSync(process.env.ComSpec ?? "cmd.exe", ["/d", "/c", `for %I in ("${path}") do @echo %~sI`], { encoding: "utf8", windowsVerbatimArguments: true });
+	const out = res.stdout.trim();
+	return res.status === 0 && out && out.toLowerCase() !== path.toLowerCase() ? out : null;
+}
+
+test("update --idupi accepts a checkout root reached through a Windows 8.3 short path", { skip: process.platform !== "win32" }, async () => {
+	await withTmp(async (dir) => {
+		const { installed } = repoPair(dir, { file: "notes.txt", content: "x", message: "docs: notes" });
+		const longDir = join(installed, "..", "a-folder-name-longer-than-eight");
+		const { renameSync } = await import("node:fs");
+		renameSync(installed, longDir);
+		const short = shortPath(longDir);
+		if (!short) return; // short names disabled on this volume: nothing to prove here
+		const [step] = await runUpdate(["idu-pi"], iduDeps(short, join(dir, "s.json"), []), { dryRun: true });
+		assert.equal(step.status, "dry_run", step.message);
+	});
+});

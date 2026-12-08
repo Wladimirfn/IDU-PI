@@ -8,7 +8,7 @@
  * installs; only `--ack` writes, to clear a pending action the user has done.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { getIduHome } from "./config-defaults.js";
 import { packageRoot, readPackageVersion } from "./version.js";
@@ -168,9 +168,18 @@ export function githubRepoOf(module: string): string | null {
 	return m ? `${m[1]}/${m[2]}` : null;
 }
 
+/** Canonical path: resolves symlinks and expands Windows 8.3 short names (C:\Users\RUNNER~1). */
+function canonical(path: string): string {
+	try {
+		return realpathSync.native(path);
+	} catch {
+		return resolve(path);
+	}
+}
+
 function samePath(a: string, b: string, platform: NodeJS.Platform): boolean {
-	const na = resolve(a).replace(/[\\/]+$/, "");
-	const nb = resolve(b).replace(/[\\/]+$/, "");
+	const na = canonical(a).replace(/[\\/]+$/, "");
+	const nb = canonical(b).replace(/[\\/]+$/, "");
 	return platform === "win32" ? na.toLowerCase() === nb.toLowerCase() : na === nb;
 }
 
