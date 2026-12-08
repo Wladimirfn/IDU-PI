@@ -169,6 +169,17 @@ test("passive project telemetry isolates projects, deduplicates repeated bad bri
 		const md = formatProjectTelemetryMarkdown(reportA);
 		assert.match(md, /app-alpha/);
 		assert.match(md, /vitest/);
+
+		// Gradle / Android Kotlin project detection
+		const projectC = join(root, "android-app");
+		mkdirSync(join(projectC, "app", "src", "test"), { recursive: true });
+		writeFileSync(join(projectC, "settings.gradle.kts"), 'rootProject.name = "idupi"\n', "utf8");
+		writeFileSync(join(projectC, "gradlew.bat"), "@echo off\n", "utf8");
+		const gradleSuite = detectNativeTestFramework(projectC);
+		assert.equal(gradleSuite.framework, "gradle");
+		assert.equal(gradleSuite.testDir, "app/src/test");
+		assert.equal(gradleSuite.fileExtension, "Test.kt");
+		assert.equal(gradleSuite.runCommand, ".\\gradlew.bat test");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

@@ -11,6 +11,7 @@ export type NativeTestFrameworkName =
 	| "jest"
 	| "node:test"
 	| "pytest"
+	| "gradle"
 	| "cargo"
 	| "go"
 	| "unknown";
@@ -148,6 +149,31 @@ export function detectNativeTestFramework(repoRoot: string): DetectedNativeTestS
 
 	if (existsSync(join(repoRoot, "pyproject.toml")) || existsSync(join(repoRoot, "pytest.ini"))) {
 		return { framework: "pytest", testDir: "tests", fileExtension: ".py", runCommand: "pytest" };
+	}
+	if (
+		existsSync(join(repoRoot, "build.gradle.kts")) ||
+		existsSync(join(repoRoot, "build.gradle")) ||
+		existsSync(join(repoRoot, "settings.gradle.kts")) ||
+		existsSync(join(repoRoot, "settings.gradle")) ||
+		existsSync(join(repoRoot, "gradlew")) ||
+		existsSync(join(repoRoot, "gradlew.bat"))
+	) {
+		const isKotlin =
+			existsSync(join(repoRoot, "build.gradle.kts")) ||
+			existsSync(join(repoRoot, "settings.gradle.kts")) ||
+			existsSync(join(repoRoot, "app", "build.gradle.kts"));
+		const testDir = existsSync(join(repoRoot, "app", "src", "test")) ? "app/src/test" : "src/test";
+		const runCommand = existsSync(join(repoRoot, "gradlew.bat"))
+			? ".\\gradlew.bat test"
+			: existsSync(join(repoRoot, "gradlew"))
+				? "./gradlew test"
+				: "gradle test";
+		return {
+			framework: "gradle",
+			testDir,
+			fileExtension: isKotlin ? "Test.kt" : "Test.java",
+			runCommand,
+		};
 	}
 	if (existsSync(join(repoRoot, "Cargo.toml"))) {
 		return { framework: "cargo", testDir: "tests", fileExtension: ".rs", runCommand: "cargo test" };

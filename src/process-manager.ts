@@ -254,7 +254,7 @@ export class CrossCliProcessManager {
 		// resume without an explicit --profile can inherit the session's own
 		// profile instead of falling back to a global default that belongs to
 		// a different harness.
-		const workingDir = request.workingDir || process.cwd();
+		const workingDir = resolve(request.workingDir || process.cwd());
 		const tree = loadSessionTree();
 
 		// A Claude alias is persisted under its deterministic UUID, so looking up
@@ -442,6 +442,7 @@ export class CrossCliProcessManager {
 			isResumed,
 			request: {
 				...request,
+				workingDir,
 				profile: profileName,
 				fleet: effectiveFleet.fleetName,
 			},
