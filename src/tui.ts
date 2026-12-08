@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { buildWorkerArgs } from "./cmdline.js";
 import { IDU_HOME, loadIduConfig } from "./config.js";
 import { missingDefaultProfiles } from "./config-defaults.js";
+import { readPackageVersion } from "./version.js";
 import { inspectProfileEffort, type EffortInspection } from "./effort.js";
 import {
 	extractRoleRank,
@@ -186,21 +187,6 @@ function wrapText(text: string, width: number): string[] {
 	return lines;
 }
 
-function readPackageVersion(): string {
-	try {
-		const here = dirname(fileURLToPath(import.meta.url));
-		for (const rel of [join("..", "..", "package.json"), join("..", "package.json")]) {
-			const p = join(here, rel);
-			if (existsSync(p)) {
-				const parsed = JSON.parse(readFileSync(p, "utf8")) as { version?: string };
-				if (parsed.version) return parsed.version;
-			}
-		}
-	} catch {
-		// fall back cleanly
-	}
-	return "2.3.0";
-}
 
 function formatDurationMs(ms?: number): string {
 	if (!ms || ms <= 0) return "-";

@@ -2,6 +2,7 @@
 import { runFleetCli } from "./fleet-cli.js";
 import { runOptimizeCli } from "./optimizer/index.js";
 import { runAgentsTui } from "./tui.js";
+import { readPackageVersion } from "./version.js";
 
 const rawArgs = process.argv.slice(2);
 const args = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
@@ -12,7 +13,10 @@ function parseFlag(flag: string): string | undefined {
 	return args[idx + 1].trim() || undefined;
 }
 
-if (args[0] === "optimize") {
+if (args[0] === "--version" || args[0] === "-V") {
+	console.log(`idupi ${readPackageVersion()}`);
+	process.exit(0);
+} else if (args[0] === "optimize") {
 	runOptimizeCli(args.slice(1)).catch((err) => {
 		console.error("Fatal idupi optimize error:", err);
 		process.exit(1);
@@ -42,6 +46,7 @@ if (args[0] === "optimize") {
 			"  idupi fleet <cmd>        Manage named fleets, migrate slots, set-agent & test-model",
 			"  idupi machine <cmd>      Universal machine-ecosystem layer (probe/status/housekeeping/...)",
 			"  idupi optimize           Run the 3-stage fleet optimizer (propose -> --run-bench -> --apply)",
+			"  idupi --version, -V      Print the idupi version",
 			"  idupi --help             Show this help text",
 		].join("\n"),
 	);

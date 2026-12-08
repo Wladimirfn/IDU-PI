@@ -48,6 +48,8 @@ import {
 import { installPiMcpConfig, installProfilesConfig, resolvePiAgentDir } from "./setup.js";
 import { missingDefaultProfiles, missingDefaultProfilesWarning } from "./config-defaults.js";
 import { resolveEffectiveFleet } from "./fleets.js";
+import { readChangelog } from "./changelog.js";
+import { packageRoot, readPackageVersion } from "./version.js";
 import type { BriefRole } from "./brief.js";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, join, resolve } from "node:path";
@@ -65,6 +67,12 @@ const args = noRulesFlagPresent
 	? strippedSepArgs.filter((a) => a !== "--no-rules")
 	: strippedSepArgs;
 const command = args[0] || "mcp";
+
+if (command === "--version" || command === "-V") {
+	const version = readPackageVersion();
+	console.log(args.includes("--json") ? JSON.stringify({ name: "idu-pi", version }) : `idu-pi ${version}`);
+	process.exit(0);
+}
 
 async function waitRunCommand(
 	runId: string,
@@ -184,6 +192,35 @@ async function main(): Promise<void> {
 			const missingWarning = missingDefaultProfilesWarning(missingDefaultProfiles(effective.config), effective.filePath);
 			if (missingWarning) console.log(`\n${missingWarning}`);
 			console.log("============================\n");
+			break;
+		}
+
+		case "changelog": {
+			const root = packageRoot();
+			const sinceIdx = args.indexOf("--since");
+			const since = sinceIdx !== -1 ? args[sinceIdx + 1] : undefined;
+			const limitIdx = args.indexOf("--limit");
+			const limit = limitIdx !== -1 ? Number(args[limitIdx + 1]) : undefined;
+			if ((sinceIdx !== -1 && (!since || since.startsWith("-"))) || (limit !== undefined && !(Number.isInteger(limit) && limit > 0))) {
+				console.error("Usage: idu-pi changelog [--since <ref>] [--limit <n>] [--json]");
+				process.exit(1);
+			}
+			if (!root) {
+				console.error("changelog: no encontré el package.json de idu-pi.");
+				process.exit(1);
+			}
+			try {
+				const log = readChangelog({ repoDir: root, since, limit });
+				if (args.includes("--json")) {
+					console.log(JSON.stringify(log, null, 2));
+				} else {
+					console.log(`Cambios ${log.since ? `desde ${log.since}` : "recientes (no hay tags v*)"}: ${log.entries.length}`);
+					for (const e of log.entries) console.log(`  ${e.hash}  ${e.date}  ${e.subject}`);
+				}
+			} catch (err) {
+				console.error(err instanceof Error ? err.message : String(err));
+				process.exit(1);
+			}
 			break;
 		}
 
@@ -1332,11 +1369,13 @@ function runMotionValidator(project: string, video?: string, debug?: string): nu
 }
 
 function printUsage(out: (line: string) => void = console.log): void {
-	out("IDU Cross-CLI Agent Router v2.3.0");
+	out(`IDU Cross-CLI Agent Router v${readPackageVersion()}`);
 	out("Usage:");
 	out("  idu-pi mcp                                 Run stdio MCP server");
 	out("  idu-pi status [runId]                      Display detected CLIs & profiles or status of run");
 	out("  idu-pi result <runId> [--verbose]          Display final execution result of run");
+	out("  idu-pi --version, -V [--json]              Print the idu-pi version");
+	out("  idu-pi changelog [--since <ref>] [--limit <n>] [--json]  List commits since a ref (default: latest v* tag)");
 	out("  idu-pi wait <runId> [--follow]             Wait for background run (with optional live streaming)");
 	out("  idu-pi sessions                            Display session hierarchy tree");
 	out("  idu-pi capabilities [--fleet <f>]          Print JSON capabilities");
