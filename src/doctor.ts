@@ -67,16 +67,7 @@ export function defaultDoctorStatePath(): string {
 export function defaultDoctorDeps(): DoctorDeps {
 	return {
 		which: findOnPath,
-		run: (command, args, options) => {
-			const res = spawnSync(command, args, {
-				encoding: "utf8",
-				cwd: options?.cwd,
-				env: options?.env ?? process.env,
-				timeout: 60_000,
-				windowsHide: true,
-			});
-			return { status: res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? (res.error ? String(res.error) : "") };
-		},
+		run: (command, args, options) => runCommand(command, args, options),
 		fetchLatestRelease: fetchGithubLatestRelease,
 		iduRoot: packageRoot(),
 		iduVersion: readPackageVersion(),
@@ -110,6 +101,42 @@ async function fetchGithubLatestRelease(repo: string): Promise<string | null> {
 	} catch {
 		return null;
 	}
+}
+
+/** Quotes one argument for a cmd.exe command line. */
+function cmdQuote(arg: string): string {
+	return /[\s"&|<>^()]/.test(arg) ? `"${arg.replace(/"/g, '""')}"` : arg;
+}
+
+/**
+ * spawnSync that can also run Windows `.cmd`/`.bat` shims (npm links, corepack):
+ * those cannot be spawned directly, so they go through `cmd.exe /d /s /c` with a
+ * verbatim, fully quoted command line, which keeps paths with spaces intact.
+ */
+export function runCommand(
+	command: string,
+	args: string[],
+	options?: { cwd?: string; env?: NodeJS.ProcessEnv },
+	platform: NodeJS.Platform = process.platform,
+): RunResult {
+	const shim = platform === "win32" && /\.(cmd|bat)$/i.test(command);
+	const res = shim
+		? spawnSync(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", `"${[command, ...args].map(cmdQuote).join(" ")}"`], {
+				encoding: "utf8",
+				cwd: options?.cwd,
+				env: options?.env ?? process.env,
+				timeout: 300_000,
+				windowsHide: true,
+				windowsVerbatimArguments: true,
+			})
+		: spawnSync(command, args, { encoding: "utf8", cwd: options?.cwd, env: options?.env ?? process.env, timeout: 300_000, windowsHide: true });
+	return { status: res.status, stdout: res.stdout ?? "", stderr: res.stderr || (res.error ? String(res.error) : "") };
+}
+
+/** True when `root` is itself the top level of a git checkout, not a folder nested inside another repository. */
+export function isCheckoutRoot(root: string, deps: Pick<DoctorDeps, "run" | "platform">): boolean {
+	const top = deps.run("git", ["-C", root, "rev-parse", "--show-toplevel"]);
+	return top.status === 0 && samePath(top.stdout.trim(), root, deps.platform);
 }
 
 export function parseVersion(text: string): string | null {
@@ -200,7 +227,7 @@ async function inspectIduPi(deps: DoctorDeps, offline: boolean): Promise<ToolSta
 	status.version = deps.iduVersion === "unknown" ? null : deps.iduVersion;
 	if (!deps.iduRoot) return status;
 	const git = (...args: string[]) => deps.run("git", ["-C", deps.iduRoot as string, ...args]);
-	if (git("rev-parse", "--is-inside-work-tree").status !== 0) {
+	if (!isCheckoutRoot(deps.iduRoot, deps)) {
 		status.source = /node_modules/.test(deps.iduRoot) ? "npm" : "binary";
 		status.notes.push("not a git checkout: update it with the installer that put it here");
 		return status;

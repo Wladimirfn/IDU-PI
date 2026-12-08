@@ -12,6 +12,7 @@ import {
 	formatDoctorReport,
 	parseGoBuildInfo,
 	recordPendingAction,
+	runCommand,
 	type DoctorDeps,
 	type RunResult,
 } from "../src/doctor.js";
@@ -269,5 +270,67 @@ test("CLI: doctor --json --offline prints every tool; update without a target ex
 
 		const ack = spawnSync(process.execPath, [CLI, "doctor", "--ack", "nope"], { encoding: "utf8", env, timeout: 30000 });
 		assert.equal(ack.status, 1);
+	});
+});
+
+test("update --idupi skips a folder nested inside another repository and refuses untracked files", async () => {
+	await withTmp(async (dir) => {
+		const { installed } = repoPair(dir, { file: "notes.txt", content: "x", message: "docs: notes" });
+		const nested = join(installed, "node_modules", "idu-pi");
+		mkdirSync(nested, { recursive: true });
+		const builds: string[][] = [];
+		const [step] = await runUpdate(["idu-pi"], iduDeps(nested, join(dir, "s.json"), builds), { dryRun: true });
+		assert.equal(step.status, "skipped");
+		assert.match(step.message, /not the root of a git checkout/);
+
+		rmSync(join(installed, "node_modules"), { recursive: true, force: true });
+		writeFileSync(join(installed, "keep.js"), "user work");
+		const [untracked] = await runUpdate(["idu-pi"], iduDeps(installed, join(dir, "s.json"), builds));
+		assert.equal(untracked.status, "failed");
+		assert.match(untracked.message, /untracked/);
+		assert.match(untracked.message, /keep\.js/);
+		assert.deepEqual(builds, []);
+	});
+});
+
+test("update fails when the Go tool's --version exits non-zero after the install, and links the release changes on success", async () => {
+	await withTmp(async (dir) => {
+		const machine = fakeMachine(join(dir, "s.json"));
+		const baseRun = machine.deps.run;
+		let broken = true;
+		machine.deps.run = (command, args, options) => {
+			if (command === "go" && args[0] === "install") return ok("");
+			if (command === ENGRAM && args[0] === "--version" && broken) return { status: 1, stdout: "engram 3.7.2", stderr: "boom" };
+			return baseRun(command, args, options);
+		};
+		machine.versions[ENGRAM] = "3.7.2";
+		const [failed] = await runUpdate(["engram"], machine.deps);
+		assert.equal(failed.status, "failed");
+		assert.match(failed.message, /exit 1/);
+
+		broken = false;
+		const baseRun2 = machine.deps.run;
+		machine.deps.run = (command, args, options) => {
+			if (command === "go" && args[0] === "install") {
+				machine.versions[ENGRAM] = "3.8.0";
+				return ok("");
+			}
+			return baseRun2(command, args, options);
+		};
+		const [updated] = await runUpdate(["engram"], machine.deps);
+		assert.equal(updated.status, "updated", updated.message);
+		assert.equal(updated.changesUrl, "https://github.com/Gentleman-Programming/engram/compare/v3.7.2...v3.8.0");
+	});
+});
+
+test("runCommand runs a Windows .cmd shim whose path contains spaces", { skip: process.platform !== "win32" }, async () => {
+	await withTmp((dir) => {
+		const folder = join(dir, "with space");
+		mkdirSync(folder);
+		const shim = join(folder, "tool.cmd");
+		writeFileSync(shim, "@echo off\r\necho tool 1.2.3 %1\r\n");
+		const res = runCommand(shim, ["--version"]);
+		assert.equal(res.status, 0, res.stderr);
+		assert.match(res.stdout, /tool 1\.2\.3 --version/);
 	});
 });

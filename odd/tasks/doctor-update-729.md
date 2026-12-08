@@ -31,3 +31,4 @@ Assumptions (marked): Go tools are updated with `go install <module from go vers
 - L3: risk item 5 (installers/update): independent verification before merge.
 - L4: full suite 532/532, CI gates pass locally. Smoke on this machine: doctor shows gentle-ai 5.1.0 -> 5.2.0 available and engram outside GOPATH with the GOBIN update; `update --engram --dry-run` plans `GOBIN=<engram dir> go install ...@latest`.
 - L5: RED not observed separately: tests and code were written in the same pass (new module, no prior behavior).
+- L6: independent audit (audit-5, opencode kimi-k3.1-pro) verdict partial: nested git root accepted, untracked files ignored by the dirty guard, Windows .cmd shims not spawnable, Go --version exit status ignored, no change summary for Go tools. All fixed with regression tests (13/13); suite 535 pass / 0 fail. gentle-pi `latest` stays null by design (linked from its own checkout).

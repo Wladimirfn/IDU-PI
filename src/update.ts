@@ -16,6 +16,8 @@ import {
 	collectDoctorReport,
 	compareVersions,
 	defaultDoctorDeps,
+	githubRepoOf,
+	isCheckoutRoot,
 	parseVersion,
 	recordPendingAction,
 	type DoctorDeps,
@@ -34,6 +36,8 @@ export interface UpdateStep {
 	commands: string[];
 	message: string;
 	changelog?: ChangelogEntry[];
+	/** For Go tools: the release comparison between the installed and the new version. */
+	changesUrl?: string;
 	pendingAction?: string;
 }
 
@@ -55,21 +59,18 @@ const PENDING: Record<UpdateTarget, string> = {
 
 const fmt = (command: string, args: string[]) => [command, ...args].join(" ");
 
-function windowsCommand(command: string, platform: NodeJS.Platform): { command: string; prefix: string[] } {
-	// corepack is a .cmd shim on Windows; spawning it directly fails without a shell.
-	return platform === "win32" ? { command: "cmd.exe", prefix: ["/d", "/s", "/c", command] } : { command, prefix: [] };
-}
 
 function updateIduPi(deps: UpdateDeps, options: UpdateOptions): UpdateStep {
 	const step: UpdateStep = { tool: "idu-pi", status: "failed", from: deps.iduVersion, to: null, commands: [], message: "" };
 	const root = deps.iduRoot;
 	if (!root) return { ...step, message: "could not find the idu-pi checkout (package.json)" };
 	const git = (...args: string[]) => deps.run("git", ["-C", root, ...args]);
-	if (git("rev-parse", "--is-inside-work-tree").status !== 0) {
-		return { ...step, status: "skipped", message: `${root} is not a git checkout; update it with the installer that put it there` };
+	if (!isCheckoutRoot(root, deps)) {
+		return { ...step, status: "skipped", message: `${root} is not the root of a git checkout; update it with the installer that put it there` };
 	}
-	const dirty = git("status", "--porcelain", "--untracked-files=no").stdout.trim();
-	if (dirty) return { ...step, message: `the checkout has uncommitted changes; commit or stash them first:\n${dirty}` };
+	// Untracked files count too: a pull or build could overwrite them. Ignored files (dist/, node_modules/) do not.
+	const dirty = git("status", "--porcelain", "--untracked-files=all").stdout.trim();
+	if (dirty) return { ...step, message: `the checkout has uncommitted or untracked changes; commit, stash or remove them first:\n${dirty}` };
 	const upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}");
 	if (upstream.status !== 0) return { ...step, message: "the current branch has no upstream to fast-forward from" };
 
@@ -84,10 +85,7 @@ function updateIduPi(deps: UpdateDeps, options: UpdateOptions): UpdateStep {
 	const after = git("rev-parse", "HEAD").stdout.trim();
 	if (after === before) return { ...step, status: "current", to: deps.iduVersion, message: `already at ${upstream.stdout.trim()}` };
 
-	const runInRepo = deps.runInRepo ?? ((command, args, cwd) => {
-		const w = windowsCommand(command, deps.platform);
-		return deps.run(w.command, [...w.prefix, ...args], { cwd });
-	});
+	const runInRepo = deps.runInRepo ?? ((command, args, cwd) => deps.run(deps.platform === "win32" ? `${command}.cmd` : command, args, { cwd }));
 	const manifestChanged = git("diff", "--name-only", before, after, "--", "package.json", "pnpm-lock.yaml").stdout.trim() !== "";
 	if (manifestChanged) {
 		const res = runInRepo(install[0], [...install[1]], root);
@@ -139,13 +137,16 @@ function updateGoTool(tool: "gentle-ai" | "engram", status: ToolStatus, deps: Up
 				: `go install ${target} failed: ${detail}`,
 		};
 	}
-	const to = parseVersion(deps.run(status.path, ["--version"]).stdout);
-	if (!to) return { ...step, message: `${tool} did not report a version after the install` };
+	const check = deps.run(status.path, ["--version"]);
+	const to = check.status === 0 ? parseVersion(check.stdout) : null;
+	if (!to) return { ...step, message: `${tool} --version failed after the install (exit ${check.status}): ${(check.stderr || check.stdout).trim().slice(-300)}` };
 	if (status.version && compareVersions(to, status.version) === 0) {
 		return { ...step, status: "current", to, message: `${tool} ${to} is already the latest` };
 	}
 	recordPendingAction(deps.statePath, tool as ToolName, PENDING[tool], options.now?.());
-	return { ...step, status: "updated", to, pendingAction: PENDING[tool], message: `${tool} ${status.version ?? "?"} -> ${to} in ${gobin}` };
+	const repo = githubRepoOf(status.module);
+	const changesUrl = repo && status.version ? `https://github.com/${repo}/compare/v${status.version}...v${to}` : undefined;
+	return { ...step, status: "updated", to, changesUrl, pendingAction: PENDING[tool], message: `${tool} ${status.version ?? "?"} -> ${to} in ${gobin}` };
 }
 
 export async function runUpdate(targets: UpdateTarget[], deps: UpdateDeps = defaultDoctorDeps(), options: UpdateOptions = {}): Promise<UpdateStep[]> {
@@ -172,6 +173,7 @@ export function formatUpdateSteps(steps: UpdateStep[]): string {
 			for (const e of s.changelog.slice(0, 30)) out.push(`    ${e.hash}  ${e.subject}`);
 			if (s.changelog.length > 30) out.push(`    ... ${s.changelog.length - 30} more (idu-pi changelog --since ${s.changelog[s.changelog.length - 1].hash}~1)`);
 		}
+		if (s.changesUrl) out.push(`  changes: ${s.changesUrl}`);
 		if (s.pendingAction) out.push(`  pending: ${s.pendingAction} (then: idu-pi doctor --ack ${s.tool})`);
 	}
 	return out.join("\n");
