@@ -70,3 +70,15 @@ Remotion compositions in the same project.
 3. Capture `e00-styleboard.png` at frame 0 (or hero frame) and wait for approval.
 4. Build `<Sequence>` scenes matching `timeline.json`, verify `quietWindow`/`reviewAt` beats, capture `keyframes/eNN.png`, run `validate-audio` + `audit`.
 5. Render delivery MP4 with `idu-pi video render --project <dir>`.
+
+## Optional final step: deliver to the phone (IDUPI)
+
+After a full `idu-pi video render` whose style, audit, audio and motion gates all
+passed, the MP4 is delivered to IDUPI Entregas automatically when the `idupi`
+destination is on (`--no-deliver` skips it). To send a finished artifact manually:
+`idu-pi deliver <path> --to idupi [--name "<visible name>"]`. The destination is
+opt-in: `delivery.idupi` (`enabled`, `baseUrl`, `tokenFile`) in `~/.idu/config.json`,
+or `{ "idupi": { "enabled": true } }` in `<project>/.idu/delivery.json`. When IDUPI
+does not answer, the delivery stays pending and the flow still finishes
+(`idu-pi deliver --pending`, then `idu-pi deliver --retry`). Never deliver a draft:
+no partial render, no skipped gate, no `block` or `fell-back` verdict.

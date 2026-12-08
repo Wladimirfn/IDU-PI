@@ -458,6 +458,7 @@ idu-pi changelog [--since <ref>]    # commits desde un tag/ref (por defecto el �
 idu-pi doctor [--json] [--offline]  # herramientas instaladas: ruta, versión, origen, última versión, reinicios pendientes
 idu-pi update --all                 # actualiza cada herramienta con su mecanismo y verifica (--idupi, --gentle-ai, --engram, --dry-run)
 idu-pi setup compatibility --check  # video/música/voz: ready | degraded | missing con la razón (--full arranca voicebox y Lofi Live AI)
+idu-pi deliver <ruta> --to idupi    # envía un artefacto terminado al teléfono (IDUPI Entregas); --pending / --retry
 pnpm run cli capabilities           # perfiles en JSON
 pnpm run cli capabilities --quota   # añade la cuota de cada cuenta
 pnpm run cli preflight "tarea" --cwd "C:/ruta/proyecto"
@@ -486,6 +487,14 @@ arranca los motores locales que encuentra (voicebox en `127.0.0.1:17493` desde
 no instala nada. `install`, `update` y `doctor` muestran este chequeo al final. Las
 instrucciones para agentes (rol → skill, arranque, gates, qué hacer si un motor está caído)
 están en `skills-bundle/idu-pi-parent-protocol/compatibility.md`.
+
+La entrega a IDUPI es opt-in: `"delivery": { "idupi": { "enabled": true, "baseUrl":
+"http://127.0.0.1:8788", "tokenFile": "<ruta a .idupi-token>" } }` en `~/.idu/config.json`, o
+`{ "idupi": { "enabled": true } }` en `<proyecto>/.idu/delivery.json`. El token sale de
+`IDUPI_TOKEN` o de `tokenFile` y nunca se imprime. Un `idu-pi video render` completo que pasó
+todos sus gates entrega el MP4 solo (`--no-deliver` lo evita); si IDUPI no responde la entrega
+queda pendiente sin bloquear el render. La salida muestra solo el resultado, el nombre del
+archivo y el id de entrega.
 
 ---
 

@@ -405,3 +405,15 @@ pin bump requires a full render and both gates before it is accepted.
   conditional skills, engine status, and the style brief contract.
 - `references/style-brief.md` — intent decision, grouped style question, `style-brief.md`
   template, asset policy, and the `e00` approval gate.
+
+## Optional final step: deliver to the phone (IDUPI)
+
+After a full `idu-pi video render` whose style, audit, audio and motion gates all
+passed, the MP4 is delivered to IDUPI Entregas automatically when the `idupi`
+destination is on (`--no-deliver` skips it). To send a finished artifact manually:
+`idu-pi deliver <path> --to idupi [--name "<visible name>"]`. The destination is
+opt-in: `delivery.idupi` (`enabled`, `baseUrl`, `tokenFile`) in `~/.idu/config.json`,
+or `{ "idupi": { "enabled": true } }` in `<project>/.idu/delivery.json`. When IDUPI
+does not answer, the delivery stays pending and the flow still finishes
+(`idu-pi deliver --pending`, then `idu-pi deliver --retry`). Never deliver a draft:
+no partial render, no skipped gate, no `block` or `fell-back` verdict.

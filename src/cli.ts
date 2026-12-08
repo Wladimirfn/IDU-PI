@@ -53,6 +53,7 @@ import { packageRoot, readPackageVersion } from "./version.js";
 import { ackPendingAction, collectDoctorReport, defaultDoctorDeps, defaultDoctorStatePath, formatDoctorReport, type ToolName } from "./doctor.js";
 import { formatUpdateSteps, runUpdate, UPDATE_TARGETS, type UpdateTarget } from "./update.js";
 import { defaultCompatDeps, formatCompatibility, runCompatibility, SUBSYSTEMS } from "./compatibility.js";
+import { defaultDeliveryDeps, deliverToIdupi, formatDelivery, isDeliverableRender, readPendingDeliveries, retryPendingDeliveries } from "./delivery.js";
 import type { BriefRole } from "./brief.js";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, join, resolve } from "node:path";
@@ -195,6 +196,37 @@ async function main(): Promise<void> {
 			const missingWarning = missingDefaultProfilesWarning(missingDefaultProfiles(effective.config), effective.filePath);
 			if (missingWarning) console.log(`\n${missingWarning}`);
 			console.log("============================\n");
+			break;
+		}
+
+		case "deliver": {
+			if (args.includes("--pending")) {
+				const pending = readPendingDeliveries(defaultDeliveryDeps().pendingPath);
+				if (args.includes("--json")) console.log(JSON.stringify(pending.map(({ path: _path, ...rest }) => rest), null, 2));
+				else console.log(pending.length ? pending.map((p) => `${p.queuedAt}  ${p.name}  ${p.reason}`).join("\n") : "No pending deliveries.");
+				break;
+			}
+			if (args.includes("--retry")) {
+				const results = await retryPendingDeliveries();
+				console.log(args.includes("--json") ? JSON.stringify(results, null, 2) : results.length ? results.map(formatDelivery).join("\n") : "No pending deliveries.");
+				if (results.some((r) => r.status === "failed")) process.exit(1);
+				break;
+			}
+			const target = args[1];
+			const toIdx = args.indexOf("--to");
+			const destination = toIdx === -1 ? "idupi" : args[toIdx + 1];
+			if (!target || target.startsWith("--") || destination !== "idupi") {
+				console.error("Usage: idu-pi deliver <path> [--to idupi] [--name <name>] [--json] | idu-pi deliver --pending | idu-pi deliver --retry");
+				process.exit(1);
+			}
+			const nameIdx = args.indexOf("--name");
+			const result = await deliverToIdupi(target, defaultDeliveryDeps(), {
+				name: nameIdx === -1 ? undefined : args[nameIdx + 1],
+				projectRoot: process.cwd(),
+				force: true,
+			});
+			console.log(args.includes("--json") ? JSON.stringify(result, null, 2) : formatDelivery(result));
+			if (result.status === "failed") process.exit(1);
 			break;
 		}
 
@@ -756,7 +788,7 @@ async function main(): Promise<void> {
 						"     idu-pi video validate [--project <dir>] [--video <file>] [--debug [dir]]\n" +
 						"     idu-pi video validate-audio [--project <dir>] [--guion <file>] [--transcribir] [--no-stt] [--stt-python <exe>] [--json]\n" +
 						"     idu-pi video render [--project <dir>] [--out <mp4>] [--audio <file>] [--end <s>] [--no-validate]\n" +
-						"                        [--width <px>] [--height <px>] [--gpu] [--angle <backend>] [--skip-style-gate] [--skip-audio-gate]",
+						"                        [--width <px>] [--height <px>] [--gpu] [--angle <backend>] [--skip-style-gate] [--skip-audio-gate] [--no-deliver]",
 				);
 				process.exit(1);
 			}
@@ -896,6 +928,11 @@ async function main(): Promise<void> {
 				const gate = runMotionValidator(projectRoot, out);
 				if (gate !== 0) {
 					console.error("El render terminó, pero el gate de motion falló: no publicar.");
+				}
+				// #676: only a full render whose style, audit, audio and motion gates all ran and passed is a deliverable.
+				if (isDeliverableRender(args, gate)) {
+					const delivery = await deliverToIdupi(out, defaultDeliveryDeps(), { projectRoot });
+					if (delivery.status !== "skipped") console.log(formatDelivery(delivery));
 				}
 				process.exit(gate);
 			}
@@ -1435,6 +1472,8 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi --version, -V [--json]              Print the idu-pi version");
 	out("  idu-pi doctor [--json] [--offline] [--no-compat]  Installed tools (path, version, source, latest, pending restarts) and compatibility");
 	out("  idu-pi doctor --ack <tool>                 Clear a pending restart after doing it");
+	out("  idu-pi deliver <path> [--to idupi] [--name <n>] [--json]  Send a finished artifact to the phone (IDUPI Entregas)");
+	out("  idu-pi deliver --pending | --retry         List or re-send deliveries left pending while IDUPI was down");
 	out("  idu-pi update <--all|--idupi|--gentle-ai|--engram> [--dry-run] [--json]  Update with each tool's own mechanism and verify");
 	out("  idu-pi changelog [--since <ref>] [--limit <n>] [--json]  List commits since a ref (default: latest v* tag)");
 	out("  idu-pi wait <runId> [--follow]             Wait for background run (with optional live streaming)");
