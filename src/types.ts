@@ -122,6 +122,8 @@ export interface DelegateRequest {
 	fork?: boolean;
 	/** Opt-in escape hatch allowing a delegated worker to write to Engram (default: false / read-only). */
 	allowEngramWrite?: boolean;
+	/** Bypass ~/.idu/remediations.json (kill-switch; records activeRuleSetHash: null). */
+	noRules?: boolean;
 }
 
 export interface MemoryCandidateProvenance {
@@ -301,8 +303,10 @@ export interface RunRecord {
 	reportedModel?: string;
 	/** Short SHA-256 of normalized request.task so bad briefs can be distinguished from bad CLIs. */
 	briefHash?: string;
-	/** Active remediation/rule set hash applied to this run ("none" when no remediations applied). */
-	activeRuleSetHash?: string;
+	/** Active remediation/rule set hash applied to this run ("none" if none active, null when --no-rules is set). */
+	activeRuleSetHash?: string | null;
+	/** IDs of active remediations matched during dispatch. */
+	matchedRuleIds?: string[];
 	lastActivityAt?: string;
 	bytesEmitted?: number;
 	secondsSinceLastActivity?: number;
@@ -343,6 +347,7 @@ export interface RunnerSpec {
 	startupGraceMs?: number;
 	streams?: boolean;
 	verbose?: boolean;
+	noRules?: boolean;
 }
 
 export interface SessionTreeEntry {

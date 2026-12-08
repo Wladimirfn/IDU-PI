@@ -54,7 +54,14 @@ import { spawnSync } from "node:child_process";
 // `node cli.js -- setup ...` (how scripts/install.mjs and the Pi extension call it)
 // passes the separator through; drop it so the subcommand is args[0].
 const rawArgs = process.argv.slice(2);
-const args = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
+const strippedSepArgs = rawArgs[0] === "--" ? rawArgs.slice(1) : rawArgs;
+const noRulesFlagPresent = strippedSepArgs.includes("--no-rules");
+if (noRulesFlagPresent) {
+	process.env.IDU_NO_RULES = "1";
+}
+const args = noRulesFlagPresent
+	? strippedSepArgs.filter((a) => a !== "--no-rules")
+	: strippedSepArgs;
 const command = args[0] || "mcp";
 
 async function waitRunCommand(
@@ -248,6 +255,44 @@ async function main(): Promise<void> {
 				console.log(JSON.stringify(res, null, 2));
 			} else {
 				console.error("Usage: idu-pi corpus capture <runId> [--name <case>] [--out <dir>]");
+				process.exit(1);
+			}
+			break;
+		}
+
+		case "remediations": {
+			const sub = args[1] || "status";
+			if (sub === "status") {
+				const { loadRemediations, computeActiveRuleSetHash, isNoRulesActive } = await import("./remediations.js");
+				const { doc, corruptRecovered } = loadRemediations();
+				console.log(
+					JSON.stringify(
+						{
+							noRulesActive: isNoRulesActive(),
+							activeRuleSetHash: isNoRulesActive() ? null : computeActiveRuleSetHash(doc),
+							corruptRecovered,
+							...doc,
+						},
+						null,
+						2,
+					),
+				);
+			} else if (sub === "check-rollback") {
+				const { evaluatePromotionRegressions } = await import("./optimizer/rollback.js");
+				const evaluations = evaluatePromotionRegressions();
+				console.log(JSON.stringify(evaluations, null, 2));
+			} else if (sub === "rollback") {
+				const cooldownKey = args[2];
+				if (!cooldownKey || cooldownKey.startsWith("-")) {
+					console.error("Usage: idu-pi remediations rollback <fleet::profile>");
+					process.exit(1);
+				}
+				const { executeVerifiedRollback } = await import("./optimizer/rollback.js");
+				const res = executeVerifiedRollback({ cooldownKey });
+				console.log(JSON.stringify(res, null, 2));
+				if (!res.ok) process.exit(1);
+			} else {
+				console.error("Usage: idu-pi remediations [status | check-rollback | rollback <fleet::profile>]");
 				process.exit(1);
 			}
 			break;

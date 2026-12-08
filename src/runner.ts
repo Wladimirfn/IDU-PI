@@ -16,6 +16,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { IDU_HOME } from "./config.js";
 import type { FailureOrigin, RunnerSpec, RunRecord, SessionTreeEntry, StructuredErrorClass } from "./types.js";
 import { captureCliFingerprint, computeBriefHash } from "./cli-fingerprint.js";
+import { isNoRulesActive } from "./remediations.js";
 import {
 	writeSessionRecordAtomic,
 	loadSessionTree,
@@ -251,7 +252,11 @@ async function runDaemon(): Promise<void> {
 	record.runnerPid = runnerPid;
 	const briefHash = computeBriefHash(record.request?.task);
 	if (briefHash) record.briefHash = briefHash;
-	record.activeRuleSetHash = record.activeRuleSetHash ?? "none";
+	if (isNoRulesActive({ noRules: spec.noRules, env: { ...process.env, ...spec.env } })) {
+		record.activeRuleSetHash = null;
+	} else if (record.activeRuleSetHash === undefined) {
+		record.activeRuleSetHash = "none";
+	}
 	const cliFingerprint = captureCliFingerprint(spec.command, spec.args);
 	if (cliFingerprint.cliVersion) record.cliVersion = cliFingerprint.cliVersion;
 	if (cliFingerprint.cliBinarySha256) record.cliBinarySha256 = cliFingerprint.cliBinarySha256;

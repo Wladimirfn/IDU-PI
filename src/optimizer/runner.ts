@@ -86,6 +86,11 @@ interface CooldownLedger {
 			runId: string;
 			harness: string;
 			model?: string;
+			backupPath?: string | null;
+			previousHarness?: string;
+			previousModel?: string;
+			rolledBackAt?: string;
+			suppressedUntil?: string;
 		}
 	>;
 }
@@ -941,6 +946,10 @@ export function applyOptimization(options: ApplyOptions = {}): OptimizeApplyOutc
 		if (!options.ignoreCooldown) {
 			const prev = cooldownLedger.entries[`${resolvedFleet.fleetName}::${rec.profileName}`];
 			if (prev) {
+				if (prev.suppressedUntil) {
+					const suppressTs = new Date(prev.suppressedUntil).getTime();
+					if (Number.isFinite(suppressTs) && nowMs < suppressTs) return false;
+				}
 				const age = nowMs - new Date(prev.appliedAt).getTime();
 				if (Number.isFinite(age) && age < cooldownMs) return false;
 			}
@@ -976,6 +985,16 @@ export function applyOptimization(options: ApplyOptions = {}): OptimizeApplyOutc
 		if (!options.ignoreCooldown) {
 			const prev = cooldownLedger.entries[cooldownKey];
 			if (prev) {
+				if (prev.suppressedUntil) {
+					const suppressTs = new Date(prev.suppressedUntil).getTime();
+					if (Number.isFinite(suppressTs) && nowMs < suppressTs) {
+						skippedProfiles.push({
+							profileName: rec.profileName,
+							reason: `Re-promotion suppressed after rollback until ${prev.suppressedUntil}`,
+						});
+						continue;
+					}
+				}
 				const age = nowMs - new Date(prev.appliedAt).getTime();
 				if (Number.isFinite(age) && age < cooldownMs) {
 					const remainingDays = ((cooldownMs - age) / (24 * 60 * 60 * 1000)).toFixed(1);
@@ -1006,6 +1025,9 @@ export function applyOptimization(options: ApplyOptions = {}): OptimizeApplyOutc
 			runId: runResult.runId,
 			harness: nextProfile.harness,
 			model: nextProfile.model,
+			backupPath,
+			previousHarness: before.harness,
+			previousModel: before.model,
 		};
 		updatedProfiles.push({
 			profileName: rec.profileName,

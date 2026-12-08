@@ -43,6 +43,8 @@ import {
 } from "./worker-memory.js";
 import { readQuotaSnapshots } from "./quota.js";
 import { evaluateDelegationAdmission } from "./ecosystem/admission.js";
+import { captureCliFingerprint } from "./cli-fingerprint.js";
+import { evaluateRemediationsForDispatch, isNoRulesActive } from "./remediations.js";
 import type {
 	CapabilitiesResult,
 	DelegateRequest,
@@ -465,6 +467,34 @@ export class CrossCliProcessManager {
 			/* admission is advisory and must never break delegation */
 		}
 
+		// 7.5 Evaluate TTL remediations (fail-open; bypassed completely by --no-rules / IDU_NO_RULES=1)
+		const noRules = isNoRulesActive({ noRules: request.noRules });
+		const baseTimeoutMs = request.timeoutMs ?? profile.timeoutMs ?? config.defaultTimeoutMs;
+		const cliFp = captureCliFingerprint(command, args, { skipVersionProbe: true });
+		const remediationVerdict = evaluateRemediationsForDispatch({
+			profileName,
+			profile,
+			cliVersion: cliFp.cliVersion,
+			baseTimeoutMs,
+			floorTimeoutMs: profile.timeoutMs ?? config.defaultTimeoutMs,
+			hardMaxTimeoutMs: profile.hardCapMs ?? undefined,
+			noRules,
+		});
+		if (remediationVerdict.blockedBy) {
+			const b = remediationVerdict.blockedBy;
+			const label =
+				b.kind === "account_breaker"
+					? `Account circuit breaker "${b.accountKey}"`
+					: `CLI version quarantine "${b.harness}@${b.cliVersion}"`;
+			throw new Error(
+				`${label} is active until ${b.expiresAt}: ${b.reason}. Re-run with --no-rules (or IDU_NO_RULES=1) to bypass.`,
+			);
+		}
+		record.activeRuleSetHash = remediationVerdict.activeRuleSetHash;
+		if (remediationVerdict.matchedRuleIds.length > 0) {
+			record.matchedRuleIds = remediationVerdict.matchedRuleIds;
+		}
+
 		// 8. Acquire session concurrency lock (prevent race conditions on the same session in workingDir)
 		const sessionLock = acquireSessionLock(effectiveSessionId, workingDir, process.pid);
 
@@ -475,13 +505,14 @@ export class CrossCliProcessManager {
 			IDU_ALLOW_DELEGATION: "false",
 			IDU_WORKER_ENGRAM_WRITE: allowEngramWrite ? "true" : "false",
 			...(!allowEngramWrite ? { ENGRAM_READ_ONLY: "1" } : {}),
+			...(noRules ? { IDU_NO_RULES: "1" } : {}),
 			IDU_RUN_ID: runId,
 			IDU_PROFILE: profileName,
 			IDU_FLEET: effectiveFleet.fleetName,
 			IDU_SESSION_ID: effectiveSessionId,
 		};
 
-		const effectiveTimeoutMs = request.timeoutMs ?? profile.timeoutMs ?? config.defaultTimeoutMs;
+		const effectiveTimeoutMs = request.timeoutMs ?? remediationVerdict.effectiveTimeoutMs;
 		const effectiveIdleTimeoutMs = profile.idleTimeoutMs ?? (profile.streams ? 300_000 : 0);
 		// Shared with getStatus on purpose: the reader and the runner must agree
 		// on what the cap is, or reading a run can end it.
@@ -516,6 +547,7 @@ export class CrossCliProcessManager {
 			startupGraceMs,
 			streams: profile.streams,
 			verbose: request.verbose,
+			noRules,
 		};
 
 		ensureIduDirectories();
