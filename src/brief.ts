@@ -83,17 +83,31 @@ function runBoundedGit(cwd: string, args: string[], timeoutMs = 1500): string | 
 	}
 }
 
+function extractCompactHunkHeaders(diffText: string, maxLines = 40): string[] {
+	const out: string[] = [];
+	for (const line of diffText.split(/\r?\n/)) {
+		if (line.startsWith("+++ b/")) {
+			out.push(`  ${line.slice(6)}:`);
+		} else if (line.startsWith("@@ ")) {
+			out.push(`    ${line}`);
+		}
+		if (out.length >= maxLines) break;
+	}
+	return out;
+}
+
 /**
  * Collects compact, read-only git metadata on the host ($0 tokens, zero shell
  * granted to workers) so shell-less read-only workers (`pi`, `gentle-shell`)
- * never burn hundreds of thousands of tokens manually reading `.git/logs/HEAD`.
+ * never burn hundreds of thousands of tokens manually reading `.git/logs/HEAD`
+ * or paginating 3,000-line files blindly.
  */
 export function collectBoundedGitContext(
 	cwd: string,
 	task: string,
 	opts?: { maxChars?: number },
 ): string | null {
-	const maxChars = Math.max(400, opts?.maxChars ?? 1800);
+	const maxChars = Math.max(400, opts?.maxChars ?? 3200);
 	const branch = runBoundedGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
 	if (!branch) return null;
 
@@ -114,8 +128,20 @@ export function collectBoundedGitContext(
 		if (objType !== "commit") continue;
 		const statOut = runBoundedGit(cwd, ["show", "--stat", "--no-color", "--format=medium", ref]);
 		if (!statOut) continue;
-		const clippedStat = statOut.split(/\r?\n/).slice(0, 30).join("\n");
+		const clippedStat = statOut.split(/\r?\n/).slice(0, 24).join("\n");
 		sections.push(`- Commit ${ref} (--stat):\n${clippedStat}`);
+
+		// Include compact hunk line headers (`@@ -a,b +c,d @@`) without diff body
+		// so read-only workers can jump directly to changed line windows.
+		const unifiedOut = runBoundedGit(cwd, ["show", "--unified=0", "--no-color", "--format=", ref]);
+		if (unifiedOut) {
+			const hunks = extractCompactHunkHeaders(unifiedOut, 40);
+			if (hunks.length > 0) {
+				sections.push(
+					`- Commit ${ref} changed line ranges (jump directly to these windows instead of reading whole files):\n${hunks.join("\n")}`,
+				);
+			}
+		}
 		attachedCommits += 1;
 	}
 

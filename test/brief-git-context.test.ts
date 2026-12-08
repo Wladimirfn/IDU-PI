@@ -36,6 +36,8 @@ test("collectBoundedGitContext injects branch, recent log, and referenced commit
 		assert.match(ctx!, /feat: initial app/);
 		assert.match(ctx!, new RegExp(`Commit ${sha} \\(--stat\\):`));
 		assert.match(ctx!, /app\.ts/);
+		assert.match(ctx!, /changed line ranges/i);
+		assert.match(ctx!, /@@ -0,0 \+1 @@/);
 		assert.ok(!ctx!.includes("Commit deadbeef9999"), "non-commit hex strings must be ignored");
 
 		const brief = buildWorkerBrief({
