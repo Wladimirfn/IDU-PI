@@ -1,0 +1,85 @@
+name: Bug report
+description: Something in idu-pi or idupi does not work as documented.
+title: "fix: "
+labels: ["type:bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Paste commands and their output as text. Screenshots are not needed, so an agent can fill in this form too.
+  - type: input
+    id: version
+    attributes:
+      label: idu-pi version
+      description: Output of `idu-pi --version` (or the commit, from `git -C <idu-pi checkout> rev-parse --short HEAD`).
+      placeholder: idu-pi 2.3.0
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - WSL
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: os-detail
+    attributes:
+      label: OS version and shell
+      placeholder: Windows 11 24H2, PowerShell 7.5 / Ubuntu 24.04, bash
+  - type: dropdown
+    id: harness
+    attributes:
+      label: Harness(es) involved
+      description: The orchestrator or worker CLIs where the problem shows up.
+      multiple: true
+      options:
+        - Claude Code
+        - OpenCode
+        - Pi
+        - Codex
+        - Antigravity (agy)
+        - Command Code
+        - Gemini CLI
+        - None / idu-pi CLI only
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The exact commands, in order.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Observed behavior
+      description: What happened instead, including the exit code when relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: idu-pi status output
+      description: Output of `idu-pi status` (remove anything private).
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Run ids, paths, stderr or log excerpts. Replace tokens, usernames and private paths with placeholders.
+      render: text
