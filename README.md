@@ -466,6 +466,7 @@ idu-pi changelog [--since <ref>]    # commits desde un tag/ref (por defecto el �
 idu-pi doctor [--json] [--offline]  # herramientas instaladas: ruta, versión, origen, última versión, reinicios pendientes
 idu-pi update --all                 # actualiza cada herramienta con su mecanismo y verifica (--idupi, --gentle-ai, --engram, --dry-run)
 idu-pi updates [--all] [--json]     # versiones nuevas de todo lo que usan los CLIs y los MCP (familia, CLIs npm, servidores MCP, apps ancladas)
+idu-pi updates --notes <id> [--json]  # novedades entre la versión instalada y la última (releases de GitHub o winget show)
 idu-pi setup compatibility --check  # video/música/voz: ready | degraded | missing con la razón (--full arranca voicebox y Lofi Live AI)
 idu-pi deliver <ruta> --to idupi    # envía un artefacto terminado al teléfono (IDUPI Entregas); --pending / --retry
 pnpm run cli capabilities           # perfiles en JSON
@@ -498,6 +499,10 @@ una versión nueva o está roto (un MCP cuyo comando ya no existe); `--all` list
 trae en `update` el comando que lo actualiza según su origen (npm con `--allow-scripts` cuando el
 paquete lo necesita, `winget upgrade`, `idu-pi update`), o `null` si hay que hacerlo a mano, como
 un MCP fijado a una versión en la config del harness.
+`idu-pi updates --notes <id>` junta las notas de cada release publicada después de la versión
+instalada (GitHub; las prerelease solo si la última lo es), o lo que informa `winget show` para
+una app. Sin token, la API de GitHub permite 60 consultas por hora; si definís `GITHUB_TOKEN` (o
+`GH_TOKEN`) se usa ese.
 
 `idu-pi setup compatibility --check [--json]` es de solo lectura y apto para un agente:
 devuelve `video`, `music` y `voice` con `ready | degraded | missing` y la razón. `--full`

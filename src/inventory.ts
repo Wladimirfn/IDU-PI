@@ -16,7 +16,7 @@
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
-import { collectDoctorReport, compareVersions, defaultDoctorDeps, findOnPath, runCommand, type RunResult, type ToolStatus } from "./doctor.js";
+import { collectDoctorReport, compareVersions, defaultDoctorDeps, findOnPath, githubRepoOf, runCommand, type RunResult, type ToolStatus } from "./doctor.js";
 import { getIduConfigPath } from "./config-defaults.js";
 
 export type InventoryKind = "family" | "cli" | "mcp" | "app";
@@ -36,6 +36,8 @@ export interface InventoryItem {
 	/** argv that applies the update, or null when it must be done by hand. */
 	update: string[] | null;
 	status: "ok" | "broken";
+	/** Where its release notes live (a GitHub releases page when known), for "ver novedades". */
+	notesUrl: string | null;
 	notes: string[];
 }
 
@@ -108,7 +110,10 @@ export function defaultInventoryDeps(): InventoryDeps {
 		run: (command, args) => runCommand(findOnPath(command) ?? command, args),
 		fetchJson: async (url) => {
 			try {
-				const res = await fetch(url, { signal: AbortSignal.timeout(10_000), headers: { accept: "application/json" } });
+				// Unauthenticated GitHub API calls are limited to 60 an hour; use a token when one is set.
+				const token = url.startsWith("https://api.github.com/") ? (process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN) : undefined;
+				const headers: Record<string, string> = { accept: "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) };
+				const res = await fetch(url, { signal: AbortSignal.timeout(20_000), headers });
 				return res.ok ? await res.json() : null;
 			} catch {
 				return null;
@@ -319,6 +324,21 @@ function readMcpServers(deps: InventoryDeps): FoundServer[] {
 	return found;
 }
 
+/**
+ * A release-notes page from an npm `repository` field (string or `{url}`): the
+ * GitHub releases page when the repository is on GitHub, else the repository.
+ */
+export function releaseNotesUrl(repository: unknown): string | null {
+	const raw = typeof repository === "string" ? repository : typeof asRecord(repository)?.url === "string" ? (asRecord(repository)!.url as string) : null;
+	if (!raw) return null;
+	const short = /^github:([\w.-]+\/[\w.-]+)$/.exec(raw) ?? /^([\w.-]+\/[\w.-]+)$/.exec(raw);
+	if (short) return `https://github.com/${short[1].replace(/\.git$/, "")}/releases`;
+	const gh = /github\.com[/:]([\w.-]+)\/([\w.-]+?)(?:\.git)?(?:[/#?].*)?$/.exec(raw);
+	if (gh) return `https://github.com/${gh[1]}/${gh[2]}/releases`;
+	const url = raw.replace(/^git\+/, "").replace(/\.git$/, "");
+	return /^https?:\/\//.test(url) ? url : null;
+}
+
 // ---------------------------------------------------------------- collection
 
 function newer(installed: string | null, latest: string | null): boolean | null {
@@ -327,7 +347,7 @@ function newer(installed: string | null, latest: string | null): boolean | null 
 }
 
 function item(partial: Partial<InventoryItem> & Pick<InventoryItem, "id" | "name" | "kind" | "source">): InventoryItem {
-	return { installed: null, latest: null, updateAvailable: null, usedBy: [], update: null, status: "ok", notes: [], ...partial };
+	return { installed: null, latest: null, updateAvailable: null, usedBy: [], update: null, status: "ok", notesUrl: null, notes: [], ...partial };
 }
 
 function parseJson(text: string): Record<string, unknown> {
@@ -358,6 +378,7 @@ export async function collectInventory(deps: InventoryDeps = defaultInventoryDep
 				installed: tool.version,
 				latest: tool.latest,
 				updateAvailable: tool.updateAvailable,
+				notesUrl: tool.module && githubRepoOf(tool.module) ? `https://github.com/${githubRepoOf(tool.module)}/releases` : null,
 				update: tool.update ? tool.update.split(" ") : null,
 				notes: tool.notes,
 			}),
@@ -390,6 +411,7 @@ export async function collectInventory(deps: InventoryDeps = defaultInventoryDep
 				latest,
 				updateAvailable: newer(version, latest),
 				update: ["npm", "install", "-g", `${name}@${latest ?? "latest"}`, ...(needsScripts ? [`--allow-scripts=${name}`] : [])],
+				notesUrl: releaseNotesUrl(manifest.repository) ?? `https://www.npmjs.com/package/${name}?activeTab=versions`,
 			}),
 		);
 	}
@@ -467,6 +489,7 @@ async function mcpTarget(
 			installed: launch.version,
 			latest: floating ? launch.version : latest,
 			updateAvailable: floating ? false : newer(launch.version, latest),
+			notesUrl: releaseNotesUrl(latestDoc?.repository),
 			notes: floating ? ["resolves the latest version every time it starts"] : [],
 		});
 	}
@@ -475,7 +498,10 @@ async function mcpTarget(
 		if (items.has(id)) return items.get(id)!;
 		const doc = !offline ? asRecord(await deps.fetchJson(`https://pypi.org/pypi/${launch.name}/json`)) : null;
 		const latest = typeof asRecord(doc?.info)?.version === "string" ? (asRecord(doc!.info)!.version as string) : null;
-		return item({ id, name: launch.name, kind: "mcp", source: "pypi", latest, notes: [`uvx resolves it from its cache; \`uvx --refresh ${launch.name}\` pulls ${latest ?? "the latest"}`] });
+		const urls = asRecord(asRecord(doc?.info)?.project_urls) ?? {};
+		const notesKey = Object.keys(urls).find((k) => /change|release/i.test(k)) ?? Object.keys(urls).find((k) => /source|repo|home/i.test(k));
+		const notesUrl = notesKey && typeof urls[notesKey] === "string" ? (releaseNotesUrl(urls[notesKey]) ?? (urls[notesKey] as string)) : null;
+		return item({ id, name: launch.name, kind: "mcp", source: "pypi", latest, notesUrl, notes: [`uvx resolves it from its cache; \`uvx --refresh ${launch.name}\` pulls ${latest ?? "the latest"}`] });
 	}
 	if (launch.type === "script") {
 		const isIdu = /dist[\\/]src[\\/]mcp-server\.js$/i.test(launch.path);
@@ -487,6 +513,76 @@ async function mcpTarget(
 	const family = [...FAMILY_FROM_DOCTOR].find((f) => stem(runner) === f);
 	if (family && items.has(`family:${family}`)) return items.get(`family:${family}`)!;
 	return mcp({ source: "binary", notes: [`started by ${runner}; no known updater`] });
+}
+
+// ---------------------------------------------------------------- release notes
+
+export interface ReleaseNote {
+	version: string;
+	body: string;
+}
+
+export interface ReleaseNotes {
+	id: string;
+	url: string | null;
+	releases: ReleaseNote[];
+	/** Markdown, newest first, capped; empty when nothing could be read. */
+	text: string;
+}
+
+const NOTES_CAP = 30_000;
+// 100 per page times out (504) on repos with long notes such as openai/codex; 30 does not.
+const NOTES_PAGE_SIZE = 30;
+const NOTES_MAX_PAGES = 8;
+const TAG = /^(?:[a-z][\w-]*-)?v?(\d+\.\d+\.\d+(?:-[\w.]+)?)$/i;
+
+/** GitHub releases after `installed` up to `latest`, newest first; prereleases only when the latest is one. */
+export function releaseNotesBetween(list: unknown[], installed: string | null, latest: string | null): ReleaseNote[] {
+	const wantPre = Boolean(latest && latest.includes("-"));
+	const out: ReleaseNote[] = [];
+	for (const entry of list) {
+		const r = asRecord(entry);
+		const tag = typeof r?.tag_name === "string" ? TAG.exec(r.tag_name) : null;
+		if (!r || !tag) continue;
+		const version = tag[1];
+		if ((r.prerelease === true || version.includes("-")) && !wantPre) continue;
+		if (installed && compareVersions(version, installed) <= 0) continue;
+		if (latest && compareVersions(version, latest) > 0) continue;
+		out.push({ version, body: typeof r.body === "string" ? r.body.trim() : "" });
+	}
+	return out.sort((a, b) => compareVersions(b.version, a.version));
+}
+
+/** What changed between the installed and the latest version of one item: the "ver novedades" text. */
+export async function readReleaseNotes(it: InventoryItem, deps: Pick<InventoryDeps, "run" | "fetchJson">): Promise<ReleaseNotes> {
+	const result: ReleaseNotes = { id: it.id, url: it.notesUrl, releases: [], text: "" };
+	if (it.source === "winget") {
+		const id = it.id.slice("winget:".length);
+		const show = deps.run("winget", ["show", "--id", id, "--exact", "--disable-interactivity", "--accept-source-agreements"]);
+		result.text = show.status === 0 ? show.stdout.trim().slice(0, NOTES_CAP) : "";
+		return result;
+	}
+	const gh = it.notesUrl ? /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/releases$/.exec(it.notesUrl) : null;
+	if (!gh) return result;
+	// Busy repos publish many prereleases (codex: dozens of alphas between stables), so page back
+	// until a release at or below the installed version shows up.
+	const list: unknown[] = [];
+	for (let page = 1; page <= NOTES_MAX_PAGES; page++) {
+		const batch = await deps.fetchJson(`https://api.github.com/repos/${gh[1]}/${gh[2]}/releases?per_page=${NOTES_PAGE_SIZE}&page=${page}`);
+		if (!Array.isArray(batch) || batch.length === 0) break;
+		list.push(...batch);
+		const reachedInstalled = batch.some((entry) => {
+			const tag = TAG.exec(String(asRecord(entry)?.tag_name ?? ""));
+			return Boolean(tag && it.installed && compareVersions(tag[1], it.installed) <= 0);
+		});
+		if (reachedInstalled || batch.length < NOTES_PAGE_SIZE) break;
+	}
+	result.releases = releaseNotesBetween(list, it.installed, it.latest);
+	result.text = result.releases
+		.map((r) => `## ${r.version}\n\n${r.body}`)
+		.join("\n\n")
+		.slice(0, NOTES_CAP);
+	return result;
 }
 
 // ---------------------------------------------------------------- output

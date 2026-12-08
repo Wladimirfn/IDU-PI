@@ -7,6 +7,9 @@ import {
 	parseCodexMcpServers,
 	parseNpmSpec,
 	parseWingetUpgrade,
+	readReleaseNotes,
+	releaseNotesBetween,
+	releaseNotesUrl,
 	stripJsonComments,
 	type InventoryDeps,
 } from "../src/inventory.js";
@@ -110,7 +113,7 @@ function fakeDeps(over: Partial<InventoryDeps> = {}): InventoryDeps {
 				playwright: { command: "corepack", args: ["pnpm", "dlx", "@playwright/mcp@latest"] },
 			},
 		}),
-		[`${NPM_ROOT}/@colbymchenry/codegraph/package.json`]: JSON.stringify({ name: "@colbymchenry/codegraph", bin: { codegraph: "dist/cli.js" } }),
+		[`${NPM_ROOT}/@colbymchenry/codegraph/package.json`]: JSON.stringify({ name: "@colbymchenry/codegraph", bin: { codegraph: "dist/cli.js" }, repository: { url: "git+https://github.com/colbymchenry/codegraph.git" } }),
 		[`${NPM_ROOT}/gentle-pi/package.json`]: JSON.stringify({ name: "gentle-pi", bin: { "gentle-shell": "bin/x.mjs" }, scripts: { postinstall: "node x" } }),
 		[`${NPM_ROOT}/ccstatusline/package.json`]: JSON.stringify({ name: "ccstatusline", bin: "dist/index.js" }),
 	};
@@ -134,8 +137,9 @@ function fakeDeps(over: Partial<InventoryDeps> = {}): InventoryDeps {
 			if (command === "winget") return { status: 0, stdout: WINGET, stderr: "" };
 			return { status: 1, stdout: "", stderr: `unexpected ${key}` };
 		},
-		fetchJson: async (url) => (url === "https://registry.npmjs.org/@upstash%2Fcontext7-mcp/latest" ? { version: "2.3.0" } : null),
-		doctor: async () => [family("idu-pi", { source: "repo", latest: "abc1234", update: "idu-pi update --idupi" }), family("gentle-ai", { version: "5.1.0", latest: "5.2.0", updateAvailable: true }), family("engram"), family("gentle-pi", { source: "npm" })],
+		fetchJson: async (url) =>
+			url === "https://registry.npmjs.org/@upstash%2Fcontext7-mcp/latest" ? { version: "2.3.0", repository: { type: "git", url: "https://github.com/upstash/context7.git" } } : null,
+		doctor: async () => [family("idu-pi", { source: "repo", latest: "abc1234", update: "idu-pi update --idupi" }), family("gentle-ai", { version: "5.1.0", latest: "5.2.0", updateAvailable: true, module: "github.com/gentleman-programming/gentle-ai/v5/cmd/gentle-ai" }), family("engram"), family("gentle-pi", { source: "npm" })],
 		wingetWatch: [],
 		...over,
 	};
@@ -181,6 +185,13 @@ test("collectInventory finds updates across the family, npm globals, MCP pins an
 	assert.ok(byId.has("winget:Git.Git"));
 	assert.equal(byId.has("winget:ByteDance.CapCut"), false, "apps outside the anchor list stay out");
 
+	// Release notes for the "ver novedades" button.
+	assert.equal(cg.notesUrl, "https://github.com/colbymchenry/codegraph/releases");
+	assert.equal(ctx.notesUrl, "https://github.com/upstash/context7/releases");
+	assert.equal(gentle.notesUrl, "https://github.com/gentleman-programming/gentle-ai/releases");
+	assert.equal(agy.notesUrl, null);
+	assert.equal(byId.get("npm:ccstatusline")!.notesUrl, "https://www.npmjs.com/package/ccstatusline?activeTab=versions");
+
 	const shown = formatInventory(items);
 	assert.match(shown, /gentle-ai/);
 	assert.match(shown, /playwright.*broken/);
@@ -195,4 +206,56 @@ test("collectInventory honours a configured winget watch list and works offline"
 	const ctx = byId.get("npm-pin:@upstash/context7-mcp")!;
 	assert.equal(ctx.latest, null, "offline never calls the registry");
 	assert.equal(ctx.updateAvailable, null);
+});
+
+test("releaseNotesUrl turns npm repository fields into a GitHub releases page", () => {
+	assert.equal(releaseNotesUrl("git+https://github.com/openai/codex.git"), "https://github.com/openai/codex/releases");
+	assert.equal(releaseNotesUrl({ url: "git+ssh://git@github.com/a/b.git" }), "https://github.com/a/b/releases");
+	assert.equal(releaseNotesUrl("github:a/b"), "https://github.com/a/b/releases");
+	assert.equal(releaseNotesUrl("https://github.com/remotion-dev/remotion/tree/main/packages/cli"), "https://github.com/remotion-dev/remotion/releases");
+	assert.equal(releaseNotesUrl("https://gitlab.com/x/y.git"), "https://gitlab.com/x/y");
+	assert.equal(releaseNotesUrl(undefined), null);
+});
+
+test("releaseNotesBetween keeps only the releases after the installed version up to the latest, newest first", () => {
+	const releases = [
+		{ tag_name: "v1.6.7", body: "seven", prerelease: false },
+		{ tag_name: "v1.7.0-alpha.1", body: "alpha", prerelease: true },
+		{ tag_name: "v1.6.3", body: "three" },
+		{ tag_name: "v1.1.4", body: "installed" },
+		{ tag_name: "rust-v0.1", body: "other track" },
+	];
+	assert.deepEqual(
+		releaseNotesBetween(releases, "1.1.4", "1.6.7").map((r: { version: string; body: string }) => [r.version, r.body]),
+		[
+			["1.6.7", "seven"],
+			["1.6.3", "three"],
+		],
+	);
+});
+
+test("readReleaseNotes gathers GitHub release bodies for an item, and winget show for an app", async () => {
+	const deps = fakeDeps({
+		fetchJson: async (url) =>
+			url === "https://api.github.com/repos/colbymchenry/codegraph/releases?per_page=30&page=1"
+				? [
+						{ tag_name: "v1.6.7", body: "codex hook" },
+						{ tag_name: "v1.1.4", body: "old" },
+					]
+				: null,
+	});
+	const items = await collectInventory(deps, { offline: true });
+	const cg = items.find((i) => i.id === "npm:@colbymchenry/codegraph")!;
+	cg.latest = "1.6.7";
+	const notes = await readReleaseNotes(cg, deps);
+	assert.equal(notes.url, "https://github.com/colbymchenry/codegraph/releases");
+	assert.deepEqual(notes.releases.map((r) => r.version), ["1.6.7"]);
+	assert.match(notes.text, /## 1\.6\.7\n\ncodex hook/);
+
+	const agy = items.find((i) => i.id === "winget:Google.AntigravityIDE")!;
+	const shown = await readReleaseNotes(agy, { ...deps, run: (c, a) => (c === "winget" && a[0] === "show" ? { status: 0, stdout: "Notas de la versión:\n  faster agents\n", stderr: "" } : deps.run(c, a)) });
+	assert.match(shown.text, /faster agents/);
+
+	const none = await readReleaseNotes({ ...cg, notesUrl: null }, deps);
+	assert.equal(none.text, "");
 });

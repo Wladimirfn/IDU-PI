@@ -51,7 +51,7 @@ import { resolveEffectiveFleet } from "./fleets.js";
 import { readChangelog } from "./changelog.js";
 import { packageRoot, readPackageVersion } from "./version.js";
 import { ackPendingAction, collectDoctorReport, defaultDoctorDeps, defaultDoctorStatePath, formatDoctorReport, type ToolName } from "./doctor.js";
-import { collectInventory, defaultInventoryDeps, formatInventory } from "./inventory.js";
+import { collectInventory, defaultInventoryDeps, formatInventory, readReleaseNotes } from "./inventory.js";
 import { formatUpdateSteps, runUpdate, UPDATE_TARGETS, type UpdateTarget } from "./update.js";
 import { defaultCompatDeps, formatCompatibility, runCompatibility, SUBSYSTEMS } from "./compatibility.js";
 import { defaultDeliveryDeps, deliverToIdupi, formatDelivery, isDeliverableRender, readPendingDeliveries, retryPendingDeliveries } from "./delivery.js";
@@ -255,7 +255,21 @@ async function main(): Promise<void> {
 		}
 
 		case "updates": {
-			const items = await collectInventory(defaultInventoryDeps(), { offline: args.includes("--offline") });
+			const inventoryDeps = defaultInventoryDeps();
+			const items = await collectInventory(inventoryDeps, { offline: args.includes("--offline") });
+			const notesIdx = args.indexOf("--notes");
+			if (notesIdx !== -1) {
+				const wanted = args[notesIdx + 1];
+				const target = items.find((i) => i.id === wanted) ?? items.find((i) => i.name === wanted) ?? items.find((i) => i.id.endsWith(`:${wanted}`));
+				if (!wanted || !target) {
+					console.error(`Usage: idu-pi updates --notes <id|name> [--json]; ${wanted ? `no tracked item '${wanted}'` : "missing id"} (see idu-pi updates --all --json)`);
+					process.exit(1);
+				}
+				const notes = await readReleaseNotes(target, inventoryDeps);
+				if (args.includes("--json")) console.log(JSON.stringify({ item: target, notes }, null, 2));
+				else console.log(notes.text || `No release notes could be read for ${target.name}${notes.url ? `; see ${notes.url}` : ""}.`);
+				break;
+			}
 			const all = args.includes("--all");
 			if (args.includes("--json")) {
 				const shown = all ? items : items.filter((i) => i.updateAvailable === true || i.status === "broken");
@@ -1484,6 +1498,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi result <runId> [--verbose]          Display final execution result of run");
 	out("  idu-pi --version, -V [--json]              Print the idu-pi version");
 	out("  idu-pi doctor [--json] [--offline] [--no-compat]  Installed tools (path, version, source, latest, pending restarts) and compatibility");
+	out("  idu-pi updates --notes <id|name> [--json]  Release notes between the installed and the latest version of one item");
 	out("  idu-pi updates [--all] [--json] [--offline]  Newer versions of everything the CLIs and MCP servers depend on (family, npm CLIs, MCP servers, anchored apps); current items stay hidden");
 	out("  idu-pi doctor --ack <tool>                 Clear a pending restart after doing it");
 	out("  idu-pi deliver <path> [--to idupi] [--name <n>] [--json]  Send a finished artifact to the phone (IDUPI Entregas)");
