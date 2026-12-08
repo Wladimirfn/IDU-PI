@@ -44,7 +44,14 @@ import {
 import { readQuotaSnapshots } from "./quota.js";
 import { evaluateDelegationAdmission } from "./ecosystem/admission.js";
 import { captureCliFingerprint } from "./cli-fingerprint.js";
-import { evaluateRemediationsForDispatch, isNoRulesActive } from "./remediations.js";
+import { checkAndRunVersionCanary } from "./cli-canary.js";
+import { collectBoundedGitContext } from "./brief.js";
+import {
+	evaluateRemediationsForDispatch,
+	isNoRulesActive,
+	openVersionQuarantine,
+	releaseHarnessQuarantines,
+} from "./remediations.js";
 import type {
 	CapabilitiesResult,
 	DelegateRequest,
@@ -389,11 +396,26 @@ export class CrossCliProcessManager {
 
 		// 7. Build command line with session flags
 		const allowEngramWrite = request.allowEngramWrite === true;
-		const effectiveTask =
-			!allowEngramWrite && !request.task.includes("[IDU Memory Policy]")
-				? `${request.task}\n\n${WORKER_ENGRAM_READONLY_DIRECTIVE}`
-				: request.task;
 		const canonicalHarness = canonicalHarnessName(profile.harness.trim().toLowerCase());
+		let baseTask = request.task;
+		// For shell-less read-only workers (`pi` / `gentle-shell`), auto-inject
+		// compact host-side git metadata ($0) when the task mentions git/commits
+		// so they never burn 500k+ tokens manually parsing `.git/logs/HEAD`.
+		if (
+			profile.permissions !== "workspace" &&
+			(canonicalHarness === "pi" || canonicalHarness === "gentle-shell") &&
+			!baseTask.includes("Git Context (host-provided") &&
+			/\b(?:commit|merge|diff|branch|rama|git\s+show|[0-9a-f]{7,40})\b/i.test(baseTask)
+		) {
+			const gitCtx = collectBoundedGitContext(workingDir, baseTask);
+			if (gitCtx) {
+				baseTask = `${baseTask}\n\n${gitCtx}`;
+			}
+		}
+		const effectiveTask =
+			!allowEngramWrite && !baseTask.includes("[IDU Memory Policy]")
+				? `${baseTask}\n\n${WORKER_ENGRAM_READONLY_DIRECTIVE}`
+				: baseTask;
 		let readOnlyEngramMcpPath: string | undefined;
 		let enforceCodexEngramReadOnly = false;
 		if (!allowEngramWrite) {
@@ -468,10 +490,94 @@ export class CrossCliProcessManager {
 			/* admission is advisory and must never break delegation */
 		}
 
-		// 7.5 Evaluate TTL remediations (fail-open; bypassed completely by --no-rules / IDU_NO_RULES=1)
+		// 7.5 Pre-run SHA256 binary canary (fires at most 1 minimal probe ONLY when
+		// a CLI binary's SHA256 actually changes) + TTL remediation evaluation
+		// (fail-open; bypassed completely by --no-rules / IDU_NO_RULES=1).
 		const noRules = isNoRulesActive({ noRules: request.noRules });
 		const baseTimeoutMs = request.timeoutMs ?? profile.timeoutMs ?? config.defaultTimeoutMs;
-		const cliFp = captureCliFingerprint(command, args, { skipVersionProbe: true });
+		const cliFp = captureCliFingerprint(command, args, { skipVersionProbe: false });
+
+		if (
+			!noRules &&
+			cliFp.cliBinarySha256 &&
+			process.env.IDU_SKIP_VERSION_CANARY !== "1" &&
+			process.env.NODE_ENV !== "test"
+		) {
+			try {
+				await checkAndRunVersionCanary({
+					harness: canonicalHarness,
+					fingerprint: cliFp,
+					canaryProbe: async ({ prompt }) => {
+						const canaryBuilt = buildWorkerArgs(
+							{ ...profile, permissions: "read-only" },
+							prompt,
+							[],
+							config,
+							{ allowEngramWrite: false },
+						);
+						const unwrapped = unwrapCmdExecutable(canaryBuilt.command, canaryBuilt.args);
+						return await new Promise((resolveProbe) => {
+							let out = "";
+							let done = false;
+							const probeChild = spawn(unwrapped.command, unwrapped.args, {
+								cwd: workingDir,
+								env: {
+									...process.env,
+									IDU_WORKER: "true",
+									IDU_ALLOW_DELEGATION: "false",
+									IDU_NO_RULES: "1",
+									IDU_WORKER_ENGRAM_WRITE: "false",
+									ENGRAM_READ_ONLY: "1",
+								},
+								stdio: ["ignore", "pipe", "pipe"],
+								shell: false,
+								windowsHide: true,
+							});
+							const timer = setTimeout(() => {
+								if (done) return;
+								done = true;
+								try {
+									if (probeChild.pid) killProcessTree(probeChild.pid, "version canary timeout");
+								} catch {
+									/* best effort */
+								}
+								resolveProbe({ stdout: out, exitCode: null, error: "Version canary timed out after 30s" });
+							}, 30_000);
+							probeChild.stdout?.on("data", (chunk: Buffer) => {
+								out += chunk.toString("utf8");
+							});
+							probeChild.on("error", (err) => {
+								if (done) return;
+								done = true;
+								clearTimeout(timer);
+								resolveProbe({ stdout: out, exitCode: null, error: err.message });
+							});
+							probeChild.on("close", (code) => {
+								if (done) return;
+								done = true;
+								clearTimeout(timer);
+								resolveProbe({ stdout: out, exitCode: code });
+							});
+						});
+					},
+					onQuarantineNeeded: (ev) => {
+						openVersionQuarantine({
+							harness: ev.harness,
+							cliVersion: ev.cliVersion,
+							cliBinarySha256: ev.cliBinarySha256,
+							errorClass: ev.errorClass,
+							reason: ev.reason,
+						});
+					},
+					onCanaryPassed: (ev) => {
+						releaseHarnessQuarantines(ev.harness);
+					},
+				});
+			} catch {
+				/* fail-open: canary infrastructure errors never break normal delegation */
+			}
+		}
+
 		const remediationVerdict = evaluateRemediationsForDispatch({
 			profileName,
 			profile,

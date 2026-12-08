@@ -65,7 +65,7 @@ export interface ProjectTelemetryReport {
 	nativeTestSuite: DetectedNativeTestSuite;
 	scannedProjectRuns: number;
 	profiles: ProjectProfileTelemetry[];
-	/** Passive routing hints per role (only populated when a profile has >= 3 distinct briefs). */
+	/** Advisory passive routing hints per role (informational only; requires >= 5 distinct briefs). */
 	recommendedByRole: Record<
 		string,
 		{ profile: string; briefDedupedSuccessRate: number; distinctBriefs: number; confidence: "medium" | "high" }
@@ -325,7 +325,7 @@ export function collectProjectTelemetry(opts: CollectProjectTelemetryOptions): P
 			const cleanRunSuccessRate = b.totalRuns > 0 ? b.completedRuns / b.totalRuns : 0;
 			const briefDedupedSuccessRate = distinctBriefs > 0 ? briefWins / distinctBriefs : 0;
 			const confidence: "low" | "medium" | "high" =
-				distinctBriefs >= 10 ? "high" : distinctBriefs >= 3 ? "medium" : "low";
+				distinctBriefs >= 10 ? "high" : distinctBriefs >= 5 ? "medium" : "low";
 			return {
 				profile: b.profile,
 				role: extractRolePrefix(b.profile),

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { WORKER_ENGRAM_READONLY_DIRECTIVE } from "./worker-memory.js";
@@ -24,6 +25,8 @@ export interface BuildWorkerBriefOptions {
 	tests?: string;
 	forbid?: readonly string[];
 	allowEngramWrite?: boolean;
+	/** Pre-inject bounded host-side git metadata (`git log -n 5` + referenced commit stats) at $0. Defaults to true for read-only roles. */
+	includeGitContext?: boolean;
 }
 
 export interface BuiltWorkerBrief {
@@ -63,6 +66,63 @@ export function findLatestOddTask(cwd: string = process.cwd()): string | null {
 	return best ? relative(cwd, best.path).replace(/\\/g, "/") : null;
 }
 
+const COMMIT_REF_RE = /\b([0-9a-f]{7,40})\b/gi;
+
+function runBoundedGit(cwd: string, args: string[], timeoutMs = 1500): string | null {
+	try {
+		const out = execFileSync("git", args, {
+			cwd,
+			encoding: "utf8",
+			timeout: timeoutMs,
+			stdio: ["ignore", "pipe", "ignore"],
+			windowsHide: true,
+		});
+		return out.trim() || null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Collects compact, read-only git metadata on the host ($0 tokens, zero shell
+ * granted to workers) so shell-less read-only workers (`pi`, `gentle-shell`)
+ * never burn hundreds of thousands of tokens manually reading `.git/logs/HEAD`.
+ */
+export function collectBoundedGitContext(
+	cwd: string,
+	task: string,
+	opts?: { maxChars?: number },
+): string | null {
+	const maxChars = Math.max(400, opts?.maxChars ?? 1800);
+	const branch = runBoundedGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
+	if (!branch) return null;
+
+	const logLines = runBoundedGit(cwd, ["log", "-n", "5", "--oneline", "--no-color"]);
+	const sections: string[] = [`Git Context (host-provided, read-only):`, `- Branch: ${branch}`];
+	if (logLines) {
+		sections.push(`- Recent commits:\n${logLines.split(/\r?\n/).map((l) => `  ${l}`).join("\n")}`);
+	}
+
+	const candidateRefs = Array.from(
+		new Set(Array.from(task.matchAll(COMMIT_REF_RE)).map((m) => m[1])),
+	).slice(0, 4);
+
+	let attachedCommits = 0;
+	for (const ref of candidateRefs) {
+		if (attachedCommits >= 2) break;
+		const objType = runBoundedGit(cwd, ["cat-file", "-t", ref]);
+		if (objType !== "commit") continue;
+		const statOut = runBoundedGit(cwd, ["show", "--stat", "--no-color", "--format=medium", ref]);
+		if (!statOut) continue;
+		const clippedStat = statOut.split(/\r?\n/).slice(0, 30).join("\n");
+		sections.push(`- Commit ${ref} (--stat):\n${clippedStat}`);
+		attachedCommits += 1;
+	}
+
+	const combined = sections.join("\n");
+	return combined.length > maxChars ? `${combined.slice(0, maxChars - 24)}\n... (git context clipped)` : combined;
+}
+
 /**
  * Generates a compact, privacy-hardened worker brief ready to pass directly to
  * `idu_delegate`, eliminating repetitive manual boilerplate across orchestrator turns.
@@ -76,6 +136,8 @@ export function buildWorkerBrief(options: BuildWorkerBriefOptions): BuiltWorkerB
 		options.oddPath?.trim() || (options.autoOdd ? findLatestOddTask(cwd) : null) || null;
 	const files = (options.files ?? []).map((f) => f.trim()).filter(Boolean);
 	const extraForbids = (options.forbid ?? []).map((f) => f.trim()).filter(Boolean);
+	const shouldIncludeGit = options.includeGitContext ?? spec.readOnly;
+	const gitContext = shouldIncludeGit ? collectBoundedGitContext(cwd, options.task) : null;
 
 	const lines: string[] = [
 		`Role: ${spec.label} (${spec.profile}).`,
@@ -84,6 +146,9 @@ export function buildWorkerBrief(options: BuildWorkerBriefOptions): BuiltWorkerB
 
 	if (oddPath) {
 		lines.push(`ODD Task Doc: ${oddPath} (read for context; do not overwrite orchestrator tracking unless asked).`);
+	}
+	if (gitContext) {
+		lines.push(gitContext);
 	}
 	if (files.length > 0) {
 		lines.push(`Allowed Scope: ${files.join(", ")}`);
