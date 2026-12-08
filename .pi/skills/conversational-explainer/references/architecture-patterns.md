@@ -36,7 +36,7 @@ Use `CastChoreography` (`CastEnsemble` + `ActiveSpeechCallout`) instead of repea
 
 - **Chatterbox Multilingual CUDA (cloned voice):**
   - Split turns strictly into **12–19 word sentences/clauses**; merge fragments `< 7 words` with neighbors (prevents short-chunk gasps and long-tail hiss/repetition loops).
-  - Recommended energetic params: `exaggeration=0.82`, `cfg_weight=0.32`, `temperature=0.72`, `repetition_penalty=2.0`, post-master `atempo=1.14` + `3.2 kHz +3.6 dB` presence + `-15 LUFS` loudnorm with `0.6 s` tail pad before ffmpeg (prevents EOF loudnorm clicks).
+  - Recommended energetic params: `exaggeration=0.82`, `cfg_weight=0.32`, `temperature=0.72`, `repetition_penalty=2.0`, post-master `atempo=1.14` + `3.2 kHz +3.6 dB` presence + a measured static gain to `-15 LUFS` plus a peak limiter, with a `0.6 s` tail pad before ffmpeg. Never single-pass `loudnorm`: it lifts the pause floor and the TTS hiss.
   - Always trim soft leading/trailing inhales (`abs > 0.022`, `15–22 ms` fades) and run tail-click verification.
 - **Kokoro-82M Spanish (`ef_dora`, `em_alex`):**
   - Avoid starting a new sentence right after a period with an accented initial vowel (e.g., `". Únicamente..."` clipped to `"te"`) or ultra-short two-word fragments (`". Menos ruido"` clipped `"Menos"`). Fold into a natural clause (`", porque solo pasan..."`, `"Así tienes menos ruido..."`).

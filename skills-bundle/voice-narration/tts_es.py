@@ -29,6 +29,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import voz_validator as vv  # noqa: E402
+import tts_cleanup  # noqa: E402
 
 # Ordered multi-word / compound rules first, then single-token acronyms/loanwords.
 DEFAULT_PHONETIC_RULES: tuple[tuple[str, str], ...] = (
@@ -327,8 +328,16 @@ def synthesize_validated_clip(
     require_stt: bool = True,
     wer_error: float = vv.DEFAULT_WER_ERROR,
     transcribe_fn: Callable[[Path], str] | None = None,
+    word_cleanup: bool = True,
+    align_fn: Callable[[np.ndarray, int, str], list[tuple[float, float]]] | None = None,
 ) -> dict:
     """Generate a Spanish scene clip sentence-by-sentence with automatic validation/retry.
+
+    Every take is force-aligned against the text it was asked to read and
+    everything outside its words is silenced (`tts_cleanup`), which removes the
+    invented Chatterbox hiss tails that energy trims keep (#734). `align_fn`
+    defaults to MMS_FA when torch + torchaudio are installed; without them the
+    cleanup is reported as unavailable and the hiss check still blocks the take.
 
     Returns a dictionary containing `scene_id`, `duration_s`, `chunks`, `verdict`,
     and `passed` (`True` unless all attempts failed validation).
@@ -352,6 +361,22 @@ def synthesize_validated_clip(
         res_map, _ = vv.transcribe_clips([wav_path], stt_python=stt_python)
         return res_map[str(wav_path)]
 
+    cleanup_status = "off"
+    if word_cleanup:
+        if align_fn is None and tts_cleanup.mms_fa_available():
+            align_fn = tts_cleanup.mms_fa_word_spans
+        cleanup_status = "on" if align_fn is not None else "unavailable: install torch + torchaudio for MMS_FA"
+
+    def _clean_words(wave_in: np.ndarray, sr_in: int, text: str) -> tuple[np.ndarray, dict]:
+        if align_fn is None or not word_cleanup:
+            return wave_in, {"status": cleanup_status}
+        try:
+            spans = align_fn(wave_in, sr_in, text)
+        except Exception as err:  # alignment is best effort; the hiss check still gates the take
+            return wave_in, {"status": f"alignment failed: {err}"}
+        cleaned_words, meta = tts_cleanup.mask_outside_words(wave_in, sr_in, spans)
+        return cleaned_words, {"status": "on", **meta}
+
     accepted_waves: list[np.ndarray] = []
     sample_rate: int | None = None
     chunk_reports: list[dict] = []
@@ -367,7 +392,7 @@ def synthesize_validated_clip(
             for attempt in range(1, max_retries + 1):
                 wav_arr, sr = synthesize_chunk_fn(tts_chunk, attempt)
                 sample_rate = sample_rate or sr
-                raw_chunk = np.asarray(wav_arr, dtype=np.float32)
+                raw_chunk, cleanup_meta = _clean_words(np.asarray(wav_arr, dtype=np.float32), sr, tts_chunk)
                 cleaned, hyp, trim_meta = trim_chunk_boundaries_verified(
                     raw_chunk,
                     sr,
@@ -395,6 +420,7 @@ def synthesize_validated_clip(
                     "tts_input": tts_chunk,
                     "transcript": hyp,
                     "trimmed": trim_meta,
+                    "word_cleanup": cleanup_meta,
                     "tail": tail,
                     "verdict": verdict["verdict"],
                     "errors": verdict["errors"],
