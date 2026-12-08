@@ -298,6 +298,26 @@ async function main(): Promise<void> {
 			break;
 		}
 
+		case "project-immunity": {
+			const { collectProjectTelemetry, formatProjectTelemetryMarkdown } = await import("./project-telemetry.js");
+			const cwdIdx = args.indexOf("--cwd");
+			const projectPath = cwdIdx !== -1 && args[cwdIdx + 1] ? args[cwdIdx + 1] : process.cwd();
+			const daysIdx = args.indexOf("--days");
+			const days = daysIdx !== -1 ? Number.parseInt(args[daysIdx + 1] ?? "", 10) : undefined;
+			const writeSnapshot = args.includes("--write");
+			const report = collectProjectTelemetry({
+				projectPath,
+				days: Number.isFinite(days) && days! > 0 ? days : undefined,
+				writeSnapshot,
+			});
+			if (args.includes("--json")) {
+				console.log(JSON.stringify(report, null, 2));
+			} else {
+				console.log(formatProjectTelemetryMarkdown(report));
+			}
+			break;
+		}
+
 		case "capabilities": {
 			const fleetIdx = args.indexOf("--fleet");
 			const fleet = fleetIdx !== -1 && args[fleetIdx + 1] && !args[fleetIdx + 1].startsWith("-") ? args[fleetIdx + 1] : undefined;

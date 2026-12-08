@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { getIduHome } from "./config.js";
 import { recordDecision } from "./decision-ledger.js";
+import { evaluateProjectChecks, type CouplingViolation } from "./project-checks.js";
 
 export type ChangeMode = "additive" | "modification" | "refactor" | "destructive";
 
@@ -16,6 +17,7 @@ export const TCB_PROTECTED_PATTERNS: readonly string[] = [
 	"src/cmdline.ts",
 	"src/cli-fingerprint.ts",
 	"src/remediations.ts",
+	"src/project-checks.ts",
 	"src/quality.ts",
 	"src/runner.ts",
 	"src/process-manager.ts",
@@ -78,6 +80,10 @@ export interface PostflightResult {
 	tcbTouchedFiles: string[];
 	/** Protected TCB paths modified without an explicit non-wildcard declaration in expectedFiles. */
 	unauthorizedTcbFiles: string[];
+	/** Declarative coupling rule violations from git-versioned .idu/checks.json (zero arbitrary code). */
+	couplingViolations: CouplingViolation[];
+	/** Allowlisted package.json script names recommended by triggered .idu/checks.json rules. */
+	recommendedScripts: string[];
 	summary: string;
 }
 
@@ -457,6 +463,8 @@ export function runPostflight(input: PostflightInput): PostflightResult {
 			tcbTouched: false,
 			tcbTouchedFiles: [],
 			unauthorizedTcbFiles: [],
+			couplingViolations: [],
+			recommendedScripts: [],
 			summary,
 		};
 	}
@@ -487,8 +495,11 @@ export function runPostflight(input: PostflightInput): PostflightResult {
 	const unauthorizedTcbFiles = tcbTouchedFiles.filter(
 		(f) => !isTcbExplicitlyAuthorized(f, expectedFiles),
 	);
+	const checksEval = evaluateProjectChecks(observedChangedFiles, repoRoot);
+	const blockingCouplingViolations = checksEval.violations.filter((v) => v.severity === "error");
 	const matchesIntent = unexpectedFiles.length === 0;
-	const blastRadiusSafe = matchesIntent && unauthorizedTcbFiles.length === 0;
+	const blastRadiusSafe =
+		matchesIntent && unauthorizedTcbFiles.length === 0 && blockingCouplingViolations.length === 0;
 
 	const baselineNote =
 		preExistingDirtyFiles.length > 0
@@ -500,21 +511,29 @@ export function runPostflight(input: PostflightInput): PostflightResult {
 			: tcbTouched
 				? ` [TCB touched: ${tcbTouchedFiles.join(", ")}]`
 				: "";
+	const couplingNote =
+		checksEval.violations.length > 0
+			? ` [Coupling rules violated: ${checksEval.violations.map((v) => v.ruleId).join(", ")}]`
+			: "";
 
 	let summary: string;
 	if (!matchesIntent) {
-		summary = `Postflight warning: ${unexpectedFiles.length} file(s) modified outside expected scope: ${unexpectedFiles.join(", ")}${baselineNote}${tcbNote}`;
+		summary = `Postflight warning: ${unexpectedFiles.length} file(s) modified outside expected scope: ${unexpectedFiles.join(", ")}${baselineNote}${tcbNote}${couplingNote}`;
 	} else if (unauthorizedTcbFiles.length > 0) {
 		summary = `Postflight blocked: protected TCB path(s) modified without explicit non-wildcard declaration: ${unauthorizedTcbFiles.join(", ")}${baselineNote}`;
+	} else if (blockingCouplingViolations.length > 0) {
+		summary = `Postflight blocked: declarative .idu/checks.json coupling violation(s): ${blockingCouplingViolations.map((v) => `${v.ruleId} (missing ${v.missingPatterns.join(" | ")})`).join("; ")}${baselineNote}`;
 	} else {
-		summary = `Postflight passed: ${observedChangedFiles.length} file(s) modified, zero blast-radius violations.${baselineNote}${tcbNote}`;
+		summary = `Postflight passed: ${observedChangedFiles.length} file(s) modified, zero blast-radius violations.${baselineNote}${tcbNote}${couplingNote}`;
 	}
 
 	const decision = !matchesIntent
 		? "postflight_blast_radius_violation"
 		: unauthorizedTcbFiles.length > 0
 			? "postflight_tcb_unauthorized"
-			: "postflight_passed";
+			: blockingCouplingViolations.length > 0
+				? "postflight_coupling_violation"
+				: "postflight_passed";
 
 	// Always write audit record to decision ledger
 	try {
@@ -546,6 +565,8 @@ export function runPostflight(input: PostflightInput): PostflightResult {
 		tcbTouched,
 		tcbTouchedFiles,
 		unauthorizedTcbFiles,
+		couplingViolations: checksEval.violations,
+		recommendedScripts: checksEval.recommendedScripts,
 		summary,
 	};
 }

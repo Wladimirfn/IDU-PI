@@ -417,6 +417,7 @@ export function mineFailureWarrants(opts: MineFailureOptions = {}): FailureMineR
 				if (
 					entry.decision !== "postflight_blast_radius_violation" &&
 					entry.decision !== "postflight_tcb_unauthorized" &&
+					entry.decision !== "postflight_coupling_violation" &&
 					entry.decision !== "postflight_git_unavailable"
 				) {
 					continue;
