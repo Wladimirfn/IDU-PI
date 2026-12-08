@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -12,6 +12,7 @@ import {
 	maybeQuarantineVersionByProtocolRate,
 	openAccountBreaker,
 	openVersionQuarantine,
+	recordRunOutcomeForRemediations,
 	releaseHarnessQuarantines,
 	resolveAccountKey,
 	upsertTimeoutOverride,
@@ -277,6 +278,172 @@ test("SHA version canary integrates with remediations.json: quarantines on malfo
 		assert.equal(canaryCount, 2);
 		assert.equal(passedCanary.passed, true);
 		assert.equal(loadRemediations({ iduHome }).doc.versionQuarantines["opencode@2.4.0"], undefined);
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});
+
+test("recordRunOutcomeForRemediations wires live post-run triggers (quota breaker, protocol quarantine + SHA auto-release, KM timeout, and --no-rules bypass)", () => {
+	const iduHome = mkdtempSync(join(tmpdir(), "idu-rem-live-hook-"));
+	try {
+		const sessionsDir = join(iduHome, "sessions");
+		mkdirSync(sessionsDir, { recursive: true });
+		const t0 = Date.parse("2026-12-08T02:00:00.000Z");
+
+		// 1. --no-rules skips all remediation writes
+		const skipped = recordRunOutcomeForRemediations(
+			{
+				runId: "r-skip",
+				sessionId: "s-skip",
+				request: { task: "t", profile: "consult-1" },
+				profile: { harness: "claude", provider: "anthropic", model: "opus" },
+				command: "claude",
+				args: [],
+				status: "failed",
+				exitCode: 0,
+				errorClass: "QUOTA_EXHAUSTED",
+				failureOrigin: "provider_or_account",
+				startedAt: new Date(t0).toISOString(),
+				completedAt: new Date(t0).toISOString(),
+				logPath: join(iduHome, "logs", "r-skip.log"),
+			},
+			{ iduHome, nowMs: t0, noRules: true },
+		);
+		assert.equal(skipped.updated, false);
+		assert.deepEqual(loadRemediations({ iduHome, nowMs: t0 }).doc.accountBreakers, {});
+
+		// 2. Live QUOTA_EXHAUSTED opens account-level breaker
+		const quotaRes = recordRunOutcomeForRemediations(
+			{
+				runId: "r-quota",
+				sessionId: "s-quota",
+				request: { task: "t", profile: "consult-1" },
+				profile: { harness: "claude", provider: "anthropic", model: "opus" },
+				command: "claude",
+				args: [],
+				status: "failed",
+				exitCode: 0,
+				errorClass: "QUOTA_EXHAUSTED",
+				failureOrigin: "provider_or_account",
+				startedAt: new Date(t0).toISOString(),
+				completedAt: new Date(t0).toISOString(),
+				logPath: join(iduHome, "logs", "r-quota.log"),
+			},
+			{ iduHome, nowMs: t0 },
+		);
+		assert.equal(quotaRes.updated, true);
+		assert.equal(quotaRes.actions[0].kind, "account_breaker_opened");
+		assert.ok(loadRemediations({ iduHome, nowMs: t0 }).doc.accountBreakers["anthropic:claude-subscription"]);
+
+		// 3. 3 protocol failures on opencode@2.4.0 trigger version quarantine, then healthy opencode@2.4.1 with new SHA auto-releases it
+		for (let i = 1; i <= 2; i++) {
+			writeFileSync(
+				join(sessionsDir, `proto-${i}.json`),
+				JSON.stringify({
+					runId: `proto-${i}`,
+					sessionId: `sp-${i}`,
+					request: { task: "t", profile: "work-1" },
+					profile: { harness: "opencode", provider: "nan", model: "deepseek-v4-flash" },
+					status: "failed",
+					exitCode: 0,
+					errorClass: "MALFORMED_TOOL_CALL_TEXT",
+					failureOrigin: "cli_protocol",
+					cliVersion: "2.4.0",
+					cliBinarySha256: "sha-240-bad",
+					startedAt: new Date(t0 - i * 1000).toISOString(),
+					completedAt: new Date(t0 - i * 1000).toISOString(),
+				}),
+				"utf8",
+			);
+		}
+		const qRes = recordRunOutcomeForRemediations(
+			{
+				runId: "proto-3",
+				sessionId: "sp-3",
+				request: { task: "t", profile: "work-1" },
+				profile: { harness: "opencode", provider: "nan", model: "deepseek-v4-flash" },
+				command: "opencode",
+				args: [],
+				status: "failed",
+				exitCode: 0,
+				errorClass: "MALFORMED_TOOL_CALL_TEXT",
+				failureOrigin: "cli_protocol",
+				cliVersion: "2.4.0",
+				cliBinarySha256: "sha-240-bad",
+				startedAt: new Date(t0).toISOString(),
+				completedAt: new Date(t0).toISOString(),
+				logPath: join(iduHome, "logs", "proto-3.log"),
+			},
+			{ iduHome, nowMs: t0 },
+		);
+		assert.equal(qRes.actions.some((a) => a.kind === "version_quarantined"), true);
+		assert.ok(loadRemediations({ iduHome, nowMs: t0 }).doc.versionQuarantines["opencode@2.4.0"]);
+
+		const relRes = recordRunOutcomeForRemediations(
+			{
+				runId: "proto-ok-241",
+				sessionId: "sp-ok",
+				request: { task: "t", profile: "work-1" },
+				profile: { harness: "opencode", provider: "nan", model: "deepseek-v4-flash" },
+				command: "opencode",
+				args: [],
+				status: "completed",
+				exitCode: 0,
+				cliVersion: "2.4.1",
+				cliBinarySha256: "sha-241-fixed",
+				startedAt: new Date(t0 + 5000).toISOString(),
+				completedAt: new Date(t0 + 5000).toISOString(),
+				logPath: join(iduHome, "logs", "proto-ok.log"),
+			},
+			{ iduHome, nowMs: t0 + 5000 },
+		);
+		assert.equal(relRes.actions.some((a) => a.kind === "version_quarantine_released"), true);
+		assert.equal(loadRemediations({ iduHome, nowMs: t0 + 5000 }).doc.versionQuarantines["opencode@2.4.0"], undefined);
+
+		// 4. Timeout run with 5+ samples (3 censored) writes conservative 1.5x KM timeout override
+		const seedRuns = [
+			{ id: "km-1", status: "completed", elapsedMs: 40_000 },
+			{ id: "km-2", status: "completed", elapsedMs: 60_000 },
+			{ id: "km-3", status: "timeout", elapsedMs: 300_000 },
+			{ id: "km-4", status: "timeout", elapsedMs: 300_000 },
+		];
+		for (const sr of seedRuns) {
+			writeFileSync(
+				join(sessionsDir, `${sr.id}.json`),
+				JSON.stringify({
+					runId: sr.id,
+					sessionId: sr.id,
+					request: { task: "t", profile: "work-2" },
+					profile: { harness: "commandcode", timeoutMs: 300_000, hardCapMs: 1_800_000 },
+					status: sr.status,
+					elapsedMs: sr.elapsedMs,
+					startedAt: new Date(t0 - 10_000).toISOString(),
+					completedAt: new Date(t0 - 5_000).toISOString(),
+				}),
+				"utf8",
+			);
+		}
+		const kmRes = recordRunOutcomeForRemediations(
+			{
+				runId: "km-5",
+				sessionId: "km-5",
+				request: { task: "t", profile: "work-2" },
+				profile: { harness: "commandcode", timeoutMs: 300_000, hardCapMs: 1_800_000 },
+				command: "cmdc",
+				args: [],
+				status: "timeout",
+				exitCode: null,
+				errorClass: "EXECUTION_TIMEOUT",
+				failureOrigin: "timeout",
+				elapsedMs: 300_000,
+				startedAt: new Date(t0).toISOString(),
+				completedAt: new Date(t0).toISOString(),
+				logPath: join(iduHome, "logs", "km-5.log"),
+			},
+			{ iduHome, nowMs: t0 },
+		);
+		assert.equal(kmRes.actions.some((a) => a.kind === "timeout_override_updated"), true);
+		assert.equal(loadRemediations({ iduHome, nowMs: t0 }).doc.timeoutOverrides["work-2"]?.timeoutMs, 450_000);
 	} finally {
 		rmSync(iduHome, { recursive: true, force: true });
 	}

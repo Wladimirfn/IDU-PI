@@ -16,7 +16,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { IDU_HOME } from "./config.js";
 import type { FailureOrigin, RunnerSpec, RunRecord, SessionTreeEntry, StructuredErrorClass } from "./types.js";
 import { captureCliFingerprint, computeBriefHash } from "./cli-fingerprint.js";
-import { isNoRulesActive } from "./remediations.js";
+import { isNoRulesActive, recordRunOutcomeForRemediations } from "./remediations.js";
 import {
 	writeSessionRecordAtomic,
 	loadSessionTree,
@@ -567,7 +567,17 @@ async function runDaemon(): Promise<void> {
 			}
 		}
 
+		record.elapsedMs = Math.max(0, Date.now() - startMs);
 		writeSessionRecordAtomic(spec.sessionPath, record);
+
+		try {
+			recordRunOutcomeForRemediations(record, {
+				noRules: spec.noRules,
+				env: { ...process.env, ...spec.env },
+			});
+		} catch {
+			/* fail-open: remediation bookkeeping must never disrupt runner exit */
+		}
 
 		releaseEcosystem();
 

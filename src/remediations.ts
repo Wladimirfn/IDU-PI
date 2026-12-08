@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getIduHome } from "./config.js";
-import type { IduProfile, StructuredErrorClass } from "./types.js";
+import type { IduProfile, RunRecord, StructuredErrorClass } from "./types.js";
 
 export const ACCOUNT_BREAKER_BACKOFF_MS = [
 	15 * 60 * 1000, // 15m
@@ -604,4 +604,197 @@ export function evaluateRemediationsForDispatch(opts: {
 		timeoutOverrideApplied,
 		corruptStoreRecovered: corruptRecovered,
 	};
+}
+
+export interface PostRunRemediationOutcome {
+	updated: boolean;
+	actions: Array<
+		| { kind: "account_breaker_opened"; accountKey: string; expiresAt: string }
+		| { kind: "version_quarantined"; harness: string; cliVersion: string; expiresAt: string }
+		| { kind: "version_quarantine_released"; harness: string; releasedKeys: string[] }
+		| { kind: "timeout_override_updated"; profile: string; timeoutMs: number; expiresAt: string }
+	>;
+}
+
+function readRecentSessionRecords(iduHome: string, cutoffMs: number): RunRecord[] {
+	const sessionsDir = join(iduHome, "sessions");
+	if (!existsSync(sessionsDir)) return [];
+	let files: string[] = [];
+	try {
+		files = readdirSync(sessionsDir).filter((f) => f.endsWith(".json"));
+	} catch {
+		return [];
+	}
+	const out: RunRecord[] = [];
+	for (const file of files) {
+		try {
+			const rec = JSON.parse(readFileSync(join(sessionsDir, file), "utf8")) as RunRecord;
+			if (!rec || typeof rec.runId !== "string" || typeof rec.status !== "string") continue;
+			if (rec.status === "running" || rec.status === "pending") continue;
+			const tsStr = rec.completedAt || rec.startedAt;
+			const tsMs = tsStr ? new Date(tsStr).getTime() : NaN;
+			if (!Number.isFinite(tsMs) || tsMs < cutoffMs) continue;
+			out.push(rec);
+		} catch {
+			// skip unreadable/corrupt session records
+		}
+	}
+	return out;
+}
+
+/**
+ * Live post-run feedback hook invoked by `runner.ts` after `RunRecord` is
+ * persisted. Fail-open and strictly bypassed under `--no-rules` / `IDU_NO_RULES=1`.
+ *
+ * Writes ONLY bounded TTL data to `${IDU_HOME}/remediations.json`:
+ * 1) Account-level circuit breaker on `QUOTA_EXHAUSTED` / `AUTH_EXPIRED`
+ * 2) `(harness, cliVersion)` quarantine when protocol error rate >= 50% over n >= 3 runs (24h)
+ *    and instant quarantine release when a new `cliBinarySha256` completes cleanly
+ * 3) Right-censored Kaplan-Meier timeout adjustment on timeout runs (n >= 5, 14d window)
+ */
+export function recordRunOutcomeForRemediations(
+	record: RunRecord,
+	opts?: { iduHome?: string; nowMs?: number; noRules?: boolean; env?: NodeJS.ProcessEnv },
+): PostRunRemediationOutcome {
+	if (isNoRulesActive({ noRules: opts?.noRules, env: opts?.env })) {
+		return { updated: false, actions: [] };
+	}
+
+	const iduHome = opts?.iduHome ?? getIduHome();
+	const nowMs = opts?.nowMs ?? Date.now();
+	const actions: PostRunRemediationOutcome["actions"] = [];
+
+	// 1. Account-wide breaker strictly on QUOTA_EXHAUSTED / AUTH_EXPIRED (never on model-specific 403)
+	if (
+		record.status !== "completed" &&
+		(record.errorClass === "QUOTA_EXHAUSTED" || record.errorClass === "AUTH_EXPIRED")
+	) {
+		const accountKey = resolveAccountKey(record.profile);
+		const entry = openAccountBreaker({
+			accountKey,
+			errorClass: record.errorClass,
+			reason: `${record.errorClass} observed on run ${record.runId} (${record.request?.profile || record.profile?.harness || "unknown"})`,
+			iduHome,
+			nowMs,
+		});
+		actions.push({
+			kind: "account_breaker_opened",
+			accountKey,
+			expiresAt: entry.expiresAt,
+		});
+	}
+
+	// 2a. Auto-release prior harness quarantine when an upgraded binary SHA completes cleanly
+	if (record.status === "completed" && record.profile?.harness && record.cliBinarySha256) {
+		const normHarness = record.profile.harness.trim().toLowerCase();
+		const { doc } = loadRemediations({ iduHome, nowMs });
+		const hasOlderQuarantine = Object.values(doc.versionQuarantines).some(
+			(q) =>
+				q.harness === normHarness &&
+				q.cliBinarySha256 &&
+				q.cliBinarySha256 !== record.cliBinarySha256,
+		);
+		if (hasOlderQuarantine) {
+			const releasedKeys = releaseHarnessQuarantines(normHarness, { iduHome, nowMs });
+			if (releasedKeys.length > 0) {
+				actions.push({
+					kind: "version_quarantine_released",
+					harness: normHarness,
+					releasedKeys,
+				});
+			}
+		}
+	}
+
+	// 2b. Protocol anomaly quarantine over n >= 3 runs of the same (harness, cliVersion) in last 24h
+	if (
+		record.status !== "completed" &&
+		record.failureOrigin === "cli_protocol" &&
+		record.profile?.harness &&
+		record.cliVersion
+	) {
+		const normHarness = record.profile.harness.trim().toLowerCase();
+		const cliVersion = record.cliVersion.trim();
+		const recent24h = readRecentSessionRecords(iduHome, nowMs - 24 * 60 * 60 * 1000);
+		// Ensure current record is included even if caller didn't persist it to disk first
+		const seenIds = new Set(recent24h.map((r) => r.runId));
+		if (!seenIds.has(record.runId)) recent24h.push(record);
+
+		const matching = recent24h.filter(
+			(r) =>
+				(r.profile?.harness || "").trim().toLowerCase() === normHarness &&
+				(r.cliVersion || "").trim() === cliVersion,
+		);
+		const protocolFailures = matching.filter(
+			(r) => r.status !== "completed" && r.failureOrigin === "cli_protocol",
+		).length;
+
+		const q = maybeQuarantineVersionByProtocolRate({
+			harness: normHarness,
+			cliVersion,
+			cliBinarySha256: record.cliBinarySha256,
+			protocolFailures,
+			totalRuns: matching.length,
+			errorClass: record.errorClass ?? "HARNESS_ERROR_ENVELOPE",
+			iduHome,
+			nowMs,
+		});
+		if (q) {
+			actions.push({
+				kind: "version_quarantined",
+				harness: normHarness,
+				cliVersion,
+				expiresAt: q.expiresAt,
+			});
+		}
+	}
+
+	// 3. Right-censored Kaplan-Meier timeout adjustment on timeout runs (n >= 5 in last 14d)
+	if (record.status === "timeout" && record.request?.profile) {
+		const profileName = record.request.profile;
+		const recent14d = readRecentSessionRecords(iduHome, nowMs - 14 * 24 * 60 * 60 * 1000);
+		const seenIds = new Set(recent14d.map((r) => r.runId));
+		if (!seenIds.has(record.runId)) recent14d.push(record);
+
+		const samples: TimeoutSample[] = [];
+		for (const r of recent14d) {
+			if (r.request?.profile !== profileName) continue;
+			if (r.activeRuleSetHash === null) continue;
+			if (r.status !== "completed" && r.status !== "timeout") continue;
+			const dur =
+				typeof r.elapsedMs === "number" && r.elapsedMs > 0
+					? r.elapsedMs
+					: r.startedAt && r.completedAt
+						? new Date(r.completedAt).getTime() - new Date(r.startedAt).getTime()
+						: NaN;
+			if (Number.isFinite(dur) && dur > 0) {
+				samples.push({ durationMs: dur, timedOut: r.status === "timeout" });
+			}
+		}
+
+		const floorMs = record.profile?.timeoutMs ?? 300_000;
+		const hardMaxMs = record.profile?.hardCapMs ?? Math.max(floorMs * 3, 1_800_000);
+		const { doc } = loadRemediations({ iduHome, nowMs });
+		const currentTimeoutMs = doc.timeoutOverrides[profileName]?.timeoutMs ?? floorMs;
+
+		const { entry } = upsertTimeoutOverride({
+			profile: profileName,
+			samples,
+			currentTimeoutMs,
+			floorMs,
+			hardMaxMs,
+			iduHome,
+			nowMs,
+		});
+		if (entry) {
+			actions.push({
+				kind: "timeout_override_updated",
+				profile: profileName,
+				timeoutMs: entry.timeoutMs,
+				expiresAt: entry.expiresAt,
+			});
+		}
+	}
+
+	return { updated: actions.length > 0, actions };
 }
