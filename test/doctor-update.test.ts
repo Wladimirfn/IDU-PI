@@ -194,7 +194,7 @@ function repoPair(dir: string, nextCommit: { file: string; content: string; mess
 function iduDeps(root: string, statePath: string, builds: string[][]): DoctorDeps & { runInRepo: (c: string, a: string[], cwd: string) => RunResult } {
 	return {
 		...defaultDoctorDeps(),
-		which: () => null,
+		which: (c) => (c === "corepack" ? "/usr/bin/corepack" : null),
 		iduRoot: root,
 		iduVersion: "2.3.0",
 		statePath,
@@ -243,6 +243,68 @@ test("update --idupi builds without reinstalling when only code changed, and ref
 		const [step] = await runUpdate(["idu-pi"], iduDeps(installed, join(dir, "s.json"), builds));
 		assert.equal(step.status, "updated", step.message);
 		assert.deepEqual((builds as string[][]).map((b) => b.slice(1, 3).join(" ")), ["pnpm build"]);
+	});
+});
+
+test("update --idupi without corepack (Node 25+) installs and builds with the pnpm on PATH, ignoring the pinned-version switch", async () => {
+	await withTmp(async (dir) => {
+		const { installed, remoteHead } = repoPair(dir, { file: "package.json", content: JSON.stringify({ name: "idu-pi", version: "2.4.0" }), message: "feat: bump to 2.4.0" });
+		const builds: Array<{ argv: string[]; env?: Record<string, string> }> = [];
+		const deps = {
+			...iduDeps(installed, join(dir, "s.json"), []),
+			which: (c: string) => (c === "pnpm" ? "/usr/local/bin/pnpm" : null),
+			runInRepo: (command: string, args: string[], cwd: string, env?: Record<string, string>) => {
+				builds.push({ argv: [command, ...args], env });
+				if (args.includes("build")) {
+					mkdirSync(join(cwd, "dist", "src"), { recursive: true });
+					writeFileSync(join(cwd, "dist", "src", "cli.js"), 'console.log("idu-pi 2.4.0");\n');
+				}
+				return ok("");
+			},
+		};
+		const [step] = await runUpdate(["idu-pi"], deps);
+		assert.equal(step.status, "updated", step.message);
+		assert.equal(git(installed, "rev-parse", "HEAD"), remoteHead);
+		assert.deepEqual(builds.map((b) => b.argv.slice(0, 2).join(" ")), ["pnpm install", "pnpm build"]);
+		for (const b of builds) assert.equal(b.env?.pnpm_config_pm_on_fail, "ignore");
+		assert.ok(step.commands.some((c) => c.startsWith("pnpm_config_pm_on_fail=ignore pnpm install")), step.commands.join(" | "));
+	});
+});
+
+test("update --idupi with neither corepack nor pnpm fails before pulling and says how to install pnpm", async () => {
+	await withTmp(async (dir) => {
+		const { installed } = repoPair(dir, { file: "notes.txt", content: "x", message: "docs: notes" });
+		const before = git(installed, "rev-parse", "HEAD");
+		const builds: string[][] = [];
+		const deps = { ...iduDeps(installed, join(dir, "s.json"), builds), which: () => null };
+		const [step] = await runUpdate(["idu-pi"], deps);
+		assert.equal(step.status, "failed");
+		assert.match(step.message, /npm install -g pnpm/);
+		assert.equal(git(installed, "rev-parse", "HEAD"), before, "must not pull when it cannot build");
+		assert.deepEqual(builds, []);
+	});
+});
+
+test("doctor finds gentle-pi by its gentle-shell command and reports the npm release", async () => {
+	await withTmp(async (dir) => {
+		const SHELL = "/home/u/.npm-global/bin/gentle-shell";
+		const { deps, versions, fetched } = fakeMachine(join(dir, "doctor-state.json"));
+		const which = deps.which;
+		deps.which = (c) => (c === "gentle-shell" ? SHELL : which(c));
+		versions[SHELL] = "5.1.0";
+		const fetch = deps.fetchLatestRelease;
+		deps.fetchLatestRelease = async (repo) => (repo === "Gentleman-Programming/gentle-shell" ? (fetched.push(repo), "5.2.1") : fetch(repo));
+		const pi = (await collectDoctorReport(deps)).find((t) => t.name === "gentle-pi")!;
+		assert.equal(pi.path, SHELL);
+		assert.equal(pi.version, "5.1.0");
+		assert.equal(pi.source, "npm");
+		assert.equal(pi.latest, "5.2.1");
+		assert.equal(pi.updateAvailable, true);
+		assert.equal(pi.update, "npm install -g gentle-pi@latest");
+		assert.ok(!pi.notes.some((n) => /own checkout/.test(n)), pi.notes.join(" | "));
+
+		const offline = (await collectDoctorReport(deps, { offline: true })).find((t) => t.name === "gentle-pi")!;
+		assert.equal(offline.latest, null);
 	});
 });
 

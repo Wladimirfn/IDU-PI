@@ -170,3 +170,32 @@ test("installer plan documents optional multimedia/web tools and bundled vs exte
 	assert.match(stdout, /22 incluidas en skills-bundle/u);
 	assert.match(stdout, /idu-pi video probe \| idu-pi web probe/u);
 });
+
+test("installer without corepack (Node 25+) plans pnpm from PATH, and stops with a fix when there is no pnpm", () => {
+	const withPnpm = runInstaller(["--dry-run"], {
+		IDU_PI_INSTALL_MOCK_TOOLS: JSON.stringify({ node: "v26.14.0", git: "2.50.0", corepack: false, pnpm: false, "pnpm-cli": "11.7.0" }),
+	});
+	assert.equal(withPnpm.status, 0);
+	assert.match(withPnpm.stdout, /- pnpm_config_pm_on_fail=ignore pnpm install --frozen-lockfile --ignore-scripts/u);
+	assert.match(withPnpm.stdout, /- pnpm_config_pm_on_fail=ignore pnpm build/u);
+	assert.doesNotMatch(withPnpm.stdout, /corepack/u);
+
+	const home = mkdtempSync(join(tmpdir(), "idu-nopnpm-"));
+	try {
+		const none = runInstaller(["--yes", "--no-mcp", "--no-profiles", "--no-skills", "--no-shim"], {
+			IDU_PI_INSTALL_MOCK_TOOLS: JSON.stringify({ node: "v26.14.0", git: "2.50.0", corepack: false, pnpm: false, "pnpm-cli": false }),
+			IDU_PI_INSTALL_TEST_SKIP_COMMANDS: "1",
+			IDU_PI_INSTALL_SKIP_COMPAT: "1",
+			IDU_PI_INSTALL_SHIM_DIR: join(home, "bin"),
+			IDU_HOME: join(home, ".idu"),
+			PI_CODING_AGENT_DIR: join(home, ".pi"),
+			HOME: home,
+			USERPROFILE: home,
+		});
+		assert.equal(none.status, 1, none.stdout);
+		assert.match(none.stderr, /npm install -g pnpm/u);
+		assert.doesNotMatch(none.stdout, /^> /mu, "no command may run without a package manager");
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});

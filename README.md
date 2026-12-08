@@ -51,7 +51,7 @@ guarda —y sus límites— está en [SECURITY.md](SECURITY.md).
 | Requisito | Versión | Nota |
 | :--- | :--- | :--- |
 | **Node.js** | ≥ 24 | Campo `engines` del `package.json` |
-| **pnpm** | 12.x | Se activa con `corepack` |
+| **pnpm** | 12.x (o el que tengas) | Con `corepack` si tu Node lo trae; Node 25+ ya no lo incluye: `npm install -g pnpm` |
 | **Al menos un CLI de IA** | — | El arnés detecta cuáles tienes; no exige ninguno |
 
 ### Pasos
@@ -62,9 +62,12 @@ git clone https://github.com/Wladimirfn/IDU-PI.git
 cd IDU-PI
 
 # 2. Activar pnpm y compilar
-corepack enable
+corepack enable            # Node 24; en Node 25+ no existe: npm install -g pnpm
 pnpm install
 pnpm build
+# Si tu pnpm global no es la versión fijada en package.json, evitá que intente
+# cambiarse (falla en Windows y reescribe pnpm-lock.yaml):
+#   pnpm_config_pm_on_fail=ignore pnpm install --frozen-lockfile
 
 # 3. Instalar: dependencias, build, MCP de Pi, flota (26 agentes), skills y shims
 node scripts/install.mjs

@@ -297,14 +297,27 @@ async function inspectGoTool(name: ToolName, deps: DoctorDeps, offline: boolean,
 	return status;
 }
 
-function inspectGentlePi(deps: DoctorDeps): ToolStatus {
+/**
+ * gentle-pi is published to npm as `gentle-pi`, but its command is `gentle-shell`
+ * since the project was renamed; `gentle-pi` is kept as a fallback for old links.
+ */
+async function inspectGentlePi(deps: DoctorDeps, offline: boolean): Promise<ToolStatus> {
 	const status = base("gentle-pi");
-	const path = deps.which("gentle-pi");
+	const path = deps.which("gentle-shell") ?? deps.which("gentle-pi");
 	if (!path) return status;
 	status.path = path;
 	status.version = parseVersion(deps.run(path, ["--version"]).stdout);
-	status.source = /npm/i.test(path) ? "npm" : "binary";
-	status.notes.push("linked from its own checkout: update that repository, idu-pi does not");
+	if (/npm/i.test(path)) {
+		status.source = "npm";
+		status.update = "npm install -g gentle-pi@latest";
+	} else {
+		status.source = "binary";
+		status.notes.push("linked from its own checkout: update that repository, idu-pi does not");
+	}
+	if (!offline) {
+		status.latest = await deps.fetchLatestRelease("Gentleman-Programming/gentle-shell");
+		if (status.latest && status.version) status.updateAvailable = compareVersions(status.version, status.latest) < 0;
+	}
 	return status;
 }
 
@@ -314,7 +327,7 @@ export async function collectDoctorReport(deps: DoctorDeps = defaultDoctorDeps()
 	const tools = [
 		await inspectIduPi(deps, offline),
 		...(await Promise.all(GO_TOOLS.map((name) => inspectGoTool(name, deps, offline, installDirs)))),
-		inspectGentlePi(deps),
+		await inspectGentlePi(deps, offline),
 	];
 	const pending = readPendingState(deps.statePath).pending;
 	for (const tool of tools) {

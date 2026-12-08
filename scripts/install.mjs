@@ -12,6 +12,14 @@ const packageJson = JSON.parse(
 );
 const args = parseArgs(process.argv.slice(2));
 
+// Without corepack (Node 25+) the global pnpm would try to switch to the pinned
+// `packageManager` version, which fails on Windows and rewrites pnpm-lock.yaml.
+// This lets it run as-is; --frozen-lockfile still refuses any lockfile change.
+// Mirrors PNPM_VERSION_SWITCH_OFF in src/update.ts.
+const PNPM_VERSION_SWITCH_OFF = { pnpm_config_pm_on_fail: "ignore" };
+const NO_PNPM_MESSAGE =
+	"No encontré pnpm: Node 25+ ya no incluye corepack. Instalá pnpm con `npm install -g pnpm` y volvé a ejecutar este instalador.";
+
 if (args.help) {
 	console.log(formatHelp());
 	process.exit(0);
@@ -32,6 +40,12 @@ if (!detection.node.found) {
 	console.error(
 		"Node no está disponible. Instalá Node.js LTS desde https://nodejs.org/ y volvé a ejecutar este instalador.",
 	);
+	process.exit(1);
+}
+
+if (!pnpmRunner(detection)) {
+	console.error("");
+	console.error(NO_PNPM_MESSAGE);
 	process.exit(1);
 }
 
@@ -102,6 +116,7 @@ function detectInstallState() {
 	const shimDir = resolve(
 		env.IDU_PI_INSTALL_SHIM_DIR?.trim() || defaultShimDir(userHome),
 	);
+	const corepack = detectTool("corepack", ["--version"], mockTools);
 	const pathEntries = (env.PATH ?? env.Path ?? "")
 		.split(delimiter)
 		.map((entry) => normalizePath(entry))
@@ -119,8 +134,14 @@ function detectInstallState() {
 		shimInPath: pathEntries.includes(normalizePath(shimDir)),
 		node: detectTool("node", ["--version"], mockTools),
 		git: detectTool("git", ["--version"], mockTools),
-		corepack: detectTool("corepack", ["--version"], mockTools),
+		corepack,
 		pnpm: detectTool("corepack", ["pnpm", "--version"], mockTools, "pnpm"),
+		// Only probed without corepack: run in this checkout, a bare `pnpm` would
+		// otherwise try to switch to the pinned version and touch the lockfile.
+		pnpmCli:
+			corepack.found && !Object.hasOwn(mockTools, "pnpm-cli")
+				? { found: false }
+				: detectTool("pnpm", ["--version"], mockTools, "pnpm-cli", PNPM_VERSION_SWITCH_OFF),
 		iduGlobal: detectIduGlobal(mockTools),
 		iduframe: detectIduframe(userHome, env, mockTools),
 		ffmpeg: detectFfmpegPresent(userHome, env, mockTools),
@@ -245,7 +266,7 @@ function parseMockTools(raw) {
 	}
 }
 
-function detectTool(command, commandArgs, mocks, key = command) {
+function detectTool(command, commandArgs, mocks, key = command, env = undefined) {
 	if (Object.hasOwn(mocks, key)) {
 		const value = mocks[key];
 		if (value === false) return { found: false };
@@ -255,7 +276,7 @@ function detectTool(command, commandArgs, mocks, key = command) {
 		};
 	}
 	try {
-		const output = runCapture(command, commandArgs).trim();
+		const output = runCapture(command, commandArgs, env).trim();
 		return { found: true, version: output.split(/\r?\n/u)[0] };
 	} catch {
 		return { found: false };
@@ -311,22 +332,34 @@ function shQuote(value) {
 	return `'${String(value).replace(/'/gu, `'\\''`)}'`;
 }
 
+/** corepack honours the pinned pnpm; without it (Node 25+), the pnpm on PATH. Mirrors resolvePnpm() in src/update.ts. */
+function pnpmRunner(detection) {
+	if (detection.corepack.found) {
+		return { command: "corepack", prefix: ["pnpm"], env: undefined, pre: detection.pnpm.found ? [] : [["corepack", ["enable"]]] };
+	}
+	if (detection.pnpmCli.found) return { command: "pnpm", prefix: [], env: PNPM_VERSION_SWITCH_OFF, pre: [] };
+	return null;
+}
+
 function buildPlan(detection) {
 	const cliPath = join("dist", "src", "cli.js");
+	// With no pnpm at all the plan still shows the bare-pnpm commands; the run stops before them.
+	const pnpm = pnpmRunner(detection) ?? { command: "pnpm", prefix: [], env: PNPM_VERSION_SWITCH_OFF, pre: [] };
 	const steps = [
 		{
 			name: "Instalar dependencias",
-			preCommands: detection.pnpm.found ? [] : [["corepack", ["enable"]]],
+			preCommands: pnpm.pre,
 			command: [
-				"corepack",
-				["pnpm", "install", "--frozen-lockfile", "--ignore-scripts"],
+				pnpm.command,
+				[...pnpm.prefix, "install", "--frozen-lockfile", "--ignore-scripts"],
+				pnpm.env,
 			],
 			touches: [join(packageRoot, "node_modules")],
 			enabled: true,
 		},
 		{
 			name: "Compilar",
-			command: ["corepack", ["pnpm", "build"]],
+			command: [pnpm.command, [...pnpm.prefix, "build"], pnpm.env],
 			touches: [join(packageRoot, "dist")],
 			enabled: true,
 		},
@@ -386,7 +419,8 @@ function formatInstaller(detection, plan) {
 		`- Node: ${formatTool(detection.node)}`,
 		`- Git: ${formatTool(detection.git)}`,
 		`- Corepack: ${formatTool(detection.corepack)}`,
-		`- pnpm: ${formatTool(detection.pnpm)}`,
+		`- pnpm: ${formatTool(detection.corepack.found ? detection.pnpm : detection.pnpmCli)}`,
+		...(pnpmRunner(detection) ? [] : [`  ${NO_PNPM_MESSAGE}`]),
 		`- Pi agent dir: ${detection.agentDir}`,
 		`- MCP config: ${detection.mcpPresent ? "present" : "missing"}`,
 		`- Profiles (~/.idu): ${detection.profilesPresent ? "present" : "missing"}`,
@@ -645,19 +679,22 @@ function appendPathEntry(current, entry) {
 }
 
 function runCommand(commandTuple) {
-	const [command, commandArgs] = commandTuple;
+	const [command, commandArgs, commandEnv] = commandTuple;
+	const env = commandEnv ? { ...process.env, ...commandEnv } : process.env;
 	console.log(`> ${renderCommand(commandTuple)}`);
 	if (process.env.IDU_PI_INSTALL_TEST_SKIP_COMMANDS === "1") return;
 	try {
 		if (process.platform === "win32") {
 			execSync(renderShellCommand(commandTuple), {
 				cwd: packageRoot,
+				env,
 				stdio: "inherit",
 			});
 			return;
 		}
 		execFileSync(command, commandArgs, {
 			cwd: packageRoot,
+			env,
 			stdio: "inherit",
 		});
 	} catch {
@@ -708,24 +745,28 @@ function writeIfChangedWithBackup(path, content, prefix, extension) {
 	writeFileSync(path, content, "utf8");
 }
 
-function runCapture(command, commandArgs) {
+function runCapture(command, commandArgs, extraEnv = undefined) {
+	const env = extraEnv ? { ...process.env, ...extraEnv } : process.env;
 	if (process.platform === "win32") {
 		return execSync(renderShellCommand([command, commandArgs]), {
 			cwd: packageRoot,
+			env,
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "ignore"],
 		});
 	}
 	return execFileSync(command, commandArgs, {
 		cwd: packageRoot,
+		env,
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "ignore"],
 	});
 }
 
 function renderCommand(commandTuple) {
-	const [command, commandArgs] = commandTuple;
-	return [command, ...commandArgs].join(" ");
+	const [command, commandArgs, commandEnv] = commandTuple;
+	const env = Object.entries(commandEnv ?? {}).map(([key, value]) => `${key}=${value}`);
+	return [...env, command, ...commandArgs].join(" ");
 }
 
 function renderShellCommand(commandTuple) {
