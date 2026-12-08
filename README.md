@@ -453,6 +453,8 @@ idu-pi video validate-audio --project /ruta/al/video [--require-stt]  # gate de 
 idu-pi video audit --project /ruta/al/video                           # auditoría artística independiente
 idu-pi video render --project /ruta/al/video                          # style/audit/audio gates + MP4 + motion gate
 pnpm run cli status                 # CLIs detectados y salud
+idu-pi --version                    # versión en una línea (también -V, --json; idupi --version)
+idu-pi changelog [--since <ref>]    # commits desde un tag/ref (por defecto el último tag v*) [--limit n] [--json]
 pnpm run cli capabilities           # perfiles en JSON
 pnpm run cli capabilities --quota   # añade la cuota de cada cuenta
 pnpm run cli preflight "tarea" --cwd "C:/ruta/proyecto"
