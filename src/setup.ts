@@ -133,6 +133,8 @@ export function installPiMcpConfig(options: McpInitOptions): McpInitResult {
 export interface ProfilesInitOptions {
 	profilesPath?: string;
 	force?: boolean;
+	/** Add only the default slots missing from an existing file; existing profiles stay as they are. */
+	merge?: boolean;
 	dryRun?: boolean;
 	now?: () => Date;
 }
@@ -142,13 +144,55 @@ export interface ProfilesInitResult {
 	profilesPath: string;
 	backupPath?: string;
 	config: ProfilesConfig;
+	/** Slots `--merge` added (or would add, on a dry run). */
+	added?: string[];
 	summary: string;
 }
 
 /** Seeds `profiles.json` with the calibrated 26-agent default fleet when absent (or `--force`). */
+/** `profiles-init --merge`: adds the missing default slots, keeps every existing profile and field. */
+function mergeProfilesConfig(profilesPath: string, options: ProfilesInitOptions): ProfilesInitResult {
+	const raw = readFileSync(profilesPath, "utf8");
+	let existing: ProfilesConfig;
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (!isRecord(parsed) || !isRecord(parsed.profiles)) throw new Error("falta el bloque profiles");
+		existing = parsed as unknown as ProfilesConfig;
+	} catch (err) {
+		throw new Error(`profiles-init --merge: no pude leer ${profilesPath} (${err instanceof Error ? err.message : String(err)}); no lo toqué.`);
+	}
+	const added = Object.keys(DEFAULT_PROFILES.profiles).filter((name) => !Object.prototype.hasOwnProperty.call(existing.profiles, name));
+	if (added.length === 0) {
+		return { status: "exists", profilesPath, config: existing, added, summary: `${profilesPath} ya tiene todos los perfiles por defecto; no lo toqué.` };
+	}
+	const now = options.now ?? (() => new Date());
+	const next: ProfilesConfig = { ...existing, profiles: { ...existing.profiles }, updatedAt: now().toISOString() };
+	for (const name of added) next.profiles[name] = structuredClone(DEFAULT_PROFILES.profiles[name]);
+	const list = added.join(", ");
+	if (options.dryRun) {
+		return { status: "dry_run", profilesPath, config: next, added, summary: `Dry-run: agregaría ${added.length} perfil(es) a ${profilesPath}: ${list}. No escribí nada.` };
+	}
+	const backupPath = join(dirname(profilesPath), `profiles.backup-${timestamp(now())}.json`);
+	writeFileSync(backupPath, raw, "utf8");
+	writeFileSync(profilesPath, `${JSON.stringify(next, null, 2)}
+`, "utf8");
+	return {
+		status: "updated",
+		profilesPath,
+		backupPath,
+		config: next,
+		added,
+		summary: `Agregué ${added.length} perfil(es) a ${profilesPath}: ${list}. Tus perfiles existentes quedaron igual (backup: ${backupPath}).`,
+	};
+}
+
 export function installProfilesConfig(options: ProfilesInitOptions = {}): ProfilesInitResult {
 	const profilesPath = resolve(options.profilesPath ?? getIduProfilesPath());
 	const hadFile = existsSync(profilesPath);
+	if (options.merge && options.force) {
+		throw new Error("profiles-init: --merge y --force no se pueden usar juntos (--merge conserva tus perfiles, --force los reemplaza).");
+	}
+	if (hadFile && options.merge) return mergeProfilesConfig(profilesPath, options);
 
 	if (hadFile && !options.force) {
 		let existing: ProfilesConfig = { profiles: {} };

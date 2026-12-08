@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildPiMcpEntry, installPiMcpConfig, installProfilesConfig, resolvePiAgentDir } from "../src/setup.js";
-import { DEFAULT_PROFILES } from "../src/config-defaults.js";
+import { DEFAULT_PROFILES, missingDefaultProfiles } from "../src/config-defaults.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const CLI = join(here, "..", "src", "cli.js");
@@ -147,6 +147,93 @@ test("profiles-init writes all 26 calibrated profiles when absent and respects e
 		assert.deepEqual(readJson(forced.backupPath!), custom);
 		assert.equal(Object.keys(readJson(profilesPath).profiles).length, 26);
 		assert.equal(readJson(profilesPath).profiles["eco-1"]?.permissions, "read-only");
+	});
+});
+
+/** A replaceDefaults profiles.json written before `eco-1` existed, with one slot customised. */
+function legacyProfiles() {
+	const profiles = structuredClone(DEFAULT_PROFILES.profiles);
+	delete profiles["eco-1"];
+	profiles["explore-1"] = { ...profiles["explore-1"], model: "custom-model", effort: "max" };
+	return { replaceDefaults: true, updatedAt: "2026-11-28T00:00:00.000Z", profiles };
+}
+
+test("profiles-init --merge adds only the missing default slots and keeps every existing profile", () => {
+	withAgentDir((dir) => {
+		const profilesPath = join(dir, "profiles.json");
+		const before = legacyProfiles();
+		const raw = JSON.stringify(before, null, "\t");
+		writeFileSync(profilesPath, raw);
+
+		const merged = installProfilesConfig({ profilesPath, merge: true, now: FIXED_NOW });
+		assert.equal(merged.status, "updated");
+		assert.deepEqual(merged.added, ["eco-1"]);
+		const after = readJson(profilesPath);
+		assert.equal(Object.keys(after.profiles).length, Object.keys(DEFAULT_PROFILES.profiles).length);
+		for (const [name, profile] of Object.entries(before.profiles)) assert.deepEqual(after.profiles[name], profile, name);
+		assert.deepEqual(after.profiles["eco-1"], DEFAULT_PROFILES.profiles["eco-1"]);
+		assert.equal(after.replaceDefaults, true);
+		assert.equal(after.updatedAt, FIXED_NOW().toISOString());
+		assert.equal(readFileSync(merged.backupPath!, "utf8"), raw);
+		assert.match(merged.summary, /eco-1/);
+
+		const again = installProfilesConfig({ profilesPath, merge: true, now: FIXED_NOW });
+		assert.equal(again.status, "exists");
+		assert.deepEqual(again.added, []);
+		assert.equal(readdirSync(dir).length, 2, "a no-op merge writes no new backup");
+	});
+});
+
+test("profiles-init --merge on a missing file installs the defaults; --merge --dry-run writes nothing", () => {
+	withAgentDir((dir) => {
+		const fresh = installProfilesConfig({ profilesPath: join(dir, "a", "profiles.json"), merge: true, now: FIXED_NOW });
+		assert.equal(fresh.status, "installed");
+		assert.equal(Object.keys(readJson(join(dir, "a", "profiles.json")).profiles).length, Object.keys(DEFAULT_PROFILES.profiles).length);
+
+		const profilesPath = join(dir, "profiles.json");
+		const raw = JSON.stringify(legacyProfiles());
+		writeFileSync(profilesPath, raw);
+		const dry = installProfilesConfig({ profilesPath, merge: true, dryRun: true, now: FIXED_NOW });
+		assert.equal(dry.status, "dry_run");
+		assert.deepEqual(dry.added, ["eco-1"]);
+		assert.equal(readFileSync(profilesPath, "utf8"), raw);
+	});
+});
+
+test("CLI profiles-init rejects --merge with --force and leaves the file untouched", () => {
+	withAgentDir((dir) => {
+		const profilesPath = join(dir, "profiles.json");
+		const raw = JSON.stringify(legacyProfiles());
+		writeFileSync(profilesPath, raw);
+		const res = runCli(["--", "setup", "profiles-init", "--merge", "--force"], { IDU_HOME: dir });
+		assert.equal(res.status, 1);
+		assert.match(res.stderr, /--merge.*--force|--force.*--merge/);
+		assert.equal(readFileSync(profilesPath, "utf8"), raw);
+
+		const merged = runCli(["--", "setup", "profiles-init", "--merge"], { IDU_HOME: dir });
+		assert.equal(merged.status, 0, merged.stderr);
+		assert.equal(readJson(profilesPath).profiles["eco-1"]?.permissions, "read-only");
+	});
+});
+
+test("missingDefaultProfiles names default slots hidden by replaceDefaults only", () => {
+	assert.deepEqual(missingDefaultProfiles(legacyProfiles()), ["eco-1"]);
+	assert.deepEqual(missingDefaultProfiles({ ...legacyProfiles(), replaceDefaults: false }), []);
+	assert.deepEqual(missingDefaultProfiles({ replaceDefaults: true, profiles: structuredClone(DEFAULT_PROFILES.profiles) }), []);
+});
+
+test("CLI status warns about missing default slots and suggests --merge", () => {
+	withAgentDir((dir) => {
+		writeFileSync(join(dir, "profiles.json"), JSON.stringify(legacyProfiles()));
+		const warned = runCli(["--", "status", "--cwd", dir], { IDU_HOME: dir });
+		assert.equal(warned.status, 0, warned.stderr);
+		assert.match(warned.stdout, /eco-1/);
+		assert.match(warned.stdout, /profiles-init --merge/);
+
+		writeFileSync(join(dir, "profiles.json"), JSON.stringify({ replaceDefaults: true, profiles: DEFAULT_PROFILES.profiles }));
+		const quiet = runCli(["--", "status", "--cwd", dir], { IDU_HOME: dir });
+		assert.equal(quiet.status, 0, quiet.stderr);
+		assert.doesNotMatch(quiet.stdout, /profiles-init --merge/);
 	});
 });
 

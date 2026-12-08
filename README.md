@@ -250,6 +250,17 @@ autoritativo y refleja exactamente los agentes configurados sin mezclar presets 
 añadir slots propios encima de `DEFAULT_PROFILES`, omití `replaceDefaults` o editá directamente la
 flota desde `idupi`.
 
+Como ese archivo es autoritativo, una actualización que agrega perfiles nuevos a `DEFAULT_PROFILES`
+no los muestra hasta que estén en tu archivo. `idu-pi status` e `idupi` avisan qué perfiles faltan.
+Para traerlos sin tocar los tuyos:
+
+```bash
+idu-pi setup profiles-init --merge            # agrega solo los perfiles faltantes (deja backup)
+idu-pi setup profiles-init --merge --dry-run  # muestra cuáles agregaría, sin escribir
+```
+
+`--force` reemplaza el archivo completo por los defaults (también deja backup); no se combina con `--merge`.
+
 ### Flota calibrada por rol (26)
 
 | Perfil | Rol | CLI | Modelo | Esfuerzo | Permisos | Trabajo | Inactividad | Techo máximo |
