@@ -465,6 +465,7 @@ idu-pi --version                    # versión en una línea (también -V, --jso
 idu-pi changelog [--since <ref>]    # commits desde un tag/ref (por defecto el último tag v*) [--limit n] [--json]
 idu-pi doctor [--json] [--offline]  # herramientas instaladas: ruta, versión, origen, última versión, reinicios pendientes
 idu-pi update --all                 # actualiza cada herramienta con su mecanismo y verifica (--idupi, --gentle-ai, --engram, --dry-run)
+idu-pi updates [--all] [--json]     # versiones nuevas de todo lo que usan los CLIs y los MCP (familia, CLIs npm, servidores MCP, apps ancladas)
 idu-pi setup compatibility --check  # video/música/voz: ready | degraded | missing con la razón (--full arranca voicebox y Lofi Live AI)
 idu-pi deliver <ruta> --to idupi    # envía un artefacto terminado al teléfono (IDUPI Entregas); --pending / --retry
 pnpm run cli capabilities           # perfiles en JSON
@@ -486,6 +487,17 @@ commit) y reinstala gentle-ai/engram con `go install` en la carpeta del binario 
 (`GOBIN`), así un engram fuera de `GOPATH` se reemplaza en su lugar en vez de duplicarse. Lo que
 queda pendiente para una persona (reiniciar OpenCode o los clientes MCP) aparece en `doctor` como
 `needsRestart` hasta que lo confirmas con `idu-pi doctor --ack <herramienta>`.
+
+`idu-pi updates` es de solo lectura y arma el inventario solo, sin una lista escrita a mano: la
+familia (vía `doctor`), todos los paquetes npm globales, los servidores MCP que declara cada
+harness (`~/.claude.json`, `~/.pi/agent/mcp.json`, `~/.gemini/…`, `~/.config/opencode/opencode.jsonc`,
+`~/.codex/config.toml`, `~/.commandcode/mcp.json`, `~/.qwen/settings.json`) y las apps de winget
+de las que depende idu-pi (git, node, python, go, uv, blender, ffmpeg, Antigravity, MiniMax Code,
+Claude; agregá ids con `updates.wingetWatch` en `~/.idu/config.json`). Solo muestra lo que tiene
+una versión nueva o está roto (un MCP cuyo comando ya no existe); `--all` lista todo. Cada item
+trae en `update` el comando que lo actualiza según su origen (npm con `--allow-scripts` cuando el
+paquete lo necesita, `winget upgrade`, `idu-pi update`), o `null` si hay que hacerlo a mano, como
+un MCP fijado a una versión en la config del harness.
 
 `idu-pi setup compatibility --check [--json]` es de solo lectura y apto para un agente:
 devuelve `video`, `music` y `voice` con `ready | degraded | missing` y la razón. `--full`
