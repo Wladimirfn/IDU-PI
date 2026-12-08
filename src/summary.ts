@@ -1,10 +1,114 @@
-import type { ProtocolAnomalyCode } from "./types.js";
+import type { FailureOrigin, ProtocolAnomalyCode, StructuredErrorClass } from "./types.js";
 
 export interface SummaryOutcome {
 	summary: string;
 	protocolError?: string;
 	anomalyCode?: ProtocolAnomalyCode;
+	errorClass?: StructuredErrorClass;
+	failureOrigin?: FailureOrigin;
+	reportedModel?: string;
 	emptyOutput: boolean;
+}
+
+interface EnvelopeErrorSignal {
+	status?: number;
+	code?: string;
+	type?: string;
+	message?: string;
+}
+
+export function classifyStructuredEnvelopeError(signal: EnvelopeErrorSignal): {
+	errorClass: StructuredErrorClass;
+	failureOrigin: FailureOrigin;
+} {
+	const status = typeof signal.status === "number" ? signal.status : undefined;
+	const code = (signal.code || "").toLowerCase();
+	const errType = (signal.type || "").toLowerCase();
+	const msg = (signal.message || "").toLowerCase();
+
+	if (
+		status === 429 ||
+		/rate_?limit|quota|insufficient_quota|usage_limit|credit/.test(code) ||
+		/rate_?limit|quota/.test(errType)
+	) {
+		return { errorClass: "QUOTA_EXHAUSTED", failureOrigin: "provider_or_account" };
+	}
+	if (
+		status === 401 ||
+		/unauth|invalid_api_key|auth|token_expired|oauth/.test(code) ||
+		/authentication|auth_error/.test(errType)
+	) {
+		return { errorClass: "AUTH_EXPIRED", failureOrigin: "provider_or_account" };
+	}
+	if (
+		status === 403 ||
+		/model_not_in_plan|permission_denied|forbidden|unsupported_model|model_not_found/.test(code)
+	) {
+		return { errorClass: "MODEL_NOT_IN_PLAN", failureOrigin: "provider_or_account" };
+	}
+	if (
+		status === 502 ||
+		status === 503 ||
+		status === 504 ||
+		status === 529 ||
+		/overloaded|service_unavailable|bad_gateway|gateway_timeout/.test(code) ||
+		/overloaded/.test(errType)
+	) {
+		return { errorClass: "PROVIDER_UNAVAILABLE", failureOrigin: "provider_or_account" };
+	}
+
+	if (/\b(?:weekly limit|rate limit|quota exceeded|too many requests|usage limit|credit balance|429)\b/i.test(msg)) {
+		return { errorClass: "QUOTA_EXHAUSTED", failureOrigin: "provider_or_account" };
+	}
+	if (/\b(?:unauthorized|authentication failed|invalid api key|token expired|re-?authenticate|oauth.*expired|401)\b/i.test(msg)) {
+		return { errorClass: "AUTH_EXPIRED", failureOrigin: "provider_or_account" };
+	}
+	if (/\b(?:model_not_in_plan|not in your plan|model not found|unsupported model|403)\b/i.test(msg)) {
+		return { errorClass: "MODEL_NOT_IN_PLAN", failureOrigin: "provider_or_account" };
+	}
+	if (/\b(?:service unavailable|overloaded|bad gateway|gateway timeout|provider not available|502|503|504|529)\b/i.test(msg)) {
+		return { errorClass: "PROVIDER_UNAVAILABLE", failureOrigin: "provider_or_account" };
+	}
+
+	return { errorClass: "HARNESS_ERROR_ENVELOPE", failureOrigin: "cli_protocol" };
+}
+
+function extractEnvelopeSignalFromObject(obj: unknown, fallbackMessage?: string): EnvelopeErrorSignal {
+	if (!obj || typeof obj !== "object") {
+		return { message: fallbackMessage };
+	}
+	const rec = obj as Record<string, unknown>;
+	const data = rec.data && typeof rec.data === "object" ? (rec.data as Record<string, unknown>) : undefined;
+	const rawStatus = rec.status ?? rec.statusCode ?? data?.status ?? data?.statusCode;
+	const rawCode = rec.code ?? data?.code ?? rec.name;
+	const rawType = rec.type ?? data?.type;
+	const rawMsg = data?.message ?? rec.message ?? fallbackMessage;
+	return {
+		status: typeof rawStatus === "number" ? rawStatus : undefined,
+		code: typeof rawCode === "string" ? rawCode : undefined,
+		type: typeof rawType === "string" ? rawType : undefined,
+		message: typeof rawMsg === "string" ? rawMsg : fallbackMessage,
+	};
+}
+
+function extractReportedModelFromEvent(parsed: Record<string, unknown>): string | undefined {
+	const directCandidates = [
+		parsed.model,
+		(parsed.message as Record<string, unknown> | undefined)?.model,
+		(parsed.session as Record<string, unknown> | undefined)?.model,
+		(parsed.meta as Record<string, unknown> | undefined)?.model,
+		(parsed.result as Record<string, unknown> | undefined)?.model,
+	];
+	for (const candidate of directCandidates) {
+		if (typeof candidate === "string" && candidate.trim() && candidate.trim().length <= 120) {
+			return candidate.trim();
+		}
+	}
+	if (parsed.modelUsage && typeof parsed.modelUsage === "object" && !Array.isArray(parsed.modelUsage)) {
+		const keys = Object.keys(parsed.modelUsage as Record<string, unknown>).filter(Boolean);
+		if (keys.length > 0 && keys[0].length <= 120) return keys[0];
+	}
+	return undefined;
 }
 
 const RAW_TOOL_CALL_LEAK_RE =
@@ -88,6 +192,8 @@ export function extractSummaryOutcome(
 		return {
 			summary: "",
 			anomalyCode: "EMPTY_TERMINAL_RESULT",
+			errorClass: "EMPTY_TERMINAL_RESULT",
+			failureOrigin: "cli_protocol",
 			emptyOutput: true,
 		};
 	}
@@ -101,6 +207,8 @@ export function extractSummaryOutcome(
 	const piMessageEndTexts: string[] = [];
 	let definitiveResult = "";
 	let protocolError: string | undefined;
+	let envelopeErrorSignal: EnvelopeErrorSignal | undefined;
+	let reportedModel: string | undefined;
 	let sawExitPlanDenial = false;
 	let cmdcStreamedText = "";
 	const normalizedHarness = harness.toLowerCase();
@@ -137,6 +245,10 @@ export function extractSummaryOutcome(
 		try {
 			const parsed = JSON.parse(l);
 
+			if (parsed && typeof parsed === "object" && !reportedModel) {
+				reportedModel = extractReportedModelFromEvent(parsed as Record<string, unknown>);
+			}
+
 			// minimax Code (mcode exec): supports both `--output-format json` (`exec.result`)
 			// and `--output-format stream-json` (`exec.completed.result`).
 			const execResult =
@@ -152,6 +264,7 @@ export function extractSummaryOutcome(
 					const errText = `minimax Code error: ${execResult.error.trim()}`;
 					definitiveResult = errText;
 					protocolError = errText;
+					envelopeErrorSignal = { message: execResult.error.trim() };
 				}
 			}
 
@@ -161,6 +274,7 @@ export function extractSummaryOutcome(
 					const errText = `${errorLabelForHarness()}: ${parsed.result.trim()}`;
 					definitiveResult = errText;
 					protocolError = errText;
+					envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed.error ?? parsed, parsed.result.trim());
 				} else {
 					definitiveResult = parsed.result.trim();
 				}
@@ -183,10 +297,12 @@ export function extractSummaryOutcome(
 					const errText = `${errorLabelForHarness()}: ${parsed.error.message.trim()}`;
 					definitiveResult = errText;
 					protocolError = errText;
+					envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed.error, parsed.error.message.trim());
 				} else if (typeof parsed.error === "string" && parsed.error.trim()) {
 					const errText = `${errorLabelForHarness()}: ${parsed.error.trim()}`;
 					definitiveResult = errText;
 					protocolError = errText;
+					envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed, parsed.error.trim());
 				} else if (parsed.is_error && Array.isArray(parsed.errors) && parsed.errors.length > 0) {
 					const joined = parsed.errors
 						.map((item: unknown) => (typeof item === "string" ? item : JSON.stringify(item)))
@@ -196,9 +312,11 @@ export function extractSummaryOutcome(
 						const errText = `${errorLabelForHarness()}: ${joined}`;
 						definitiveResult = errText;
 						protocolError = errText;
+						envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed.errors[0], joined);
 					}
 				} else if (parsed.is_error === true && !protocolError) {
 					protocolError = `${errorLabelForHarness()}: reported is_error=true without message`;
+					envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed);
 				}
 			}
 
@@ -209,6 +327,7 @@ export function extractSummaryOutcome(
 					const errText = `${errorLabelForHarness()}: ${errMsg.trim()}`;
 					if (!definitiveResult) definitiveResult = errText;
 					protocolError = errText;
+					envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed.error, errMsg.trim());
 				}
 			}
 
@@ -222,6 +341,7 @@ export function extractSummaryOutcome(
 						const errText = `${errorLabelForHarness()}: ${errMsg.trim()}`;
 						if (!definitiveResult) definitiveResult = errText;
 						protocolError = errText;
+						envelopeErrorSignal = extractEnvelopeSignalFromObject(parsed.event.error ?? parsed.event, errMsg.trim());
 					}
 				} else if (parsed.event.type === "text_delta" && typeof parsed.event.delta === "string") {
 					cmdcStreamedText += parsed.event.delta;
@@ -312,10 +432,14 @@ export function extractSummaryOutcome(
 
 	const emptyOutput = !summary.trim();
 	if (protocolError) {
+		const classified = classifyStructuredEnvelopeError(envelopeErrorSignal ?? { message: protocolError });
 		return {
 			summary,
 			protocolError,
 			anomalyCode: "HARNESS_ERROR_ENVELOPE",
+			errorClass: classified.errorClass,
+			failureOrigin: classified.failureOrigin,
+			...(reportedModel ? { reportedModel } : {}),
 			emptyOutput,
 		};
 	}
@@ -324,6 +448,9 @@ export function extractSummaryOutcome(
 			summary,
 			protocolError: "Malformed tool-call markup leaked as plain text instead of executing tools",
 			anomalyCode: "MALFORMED_TOOL_CALL_TEXT",
+			errorClass: "MALFORMED_TOOL_CALL_TEXT",
+			failureOrigin: "cli_protocol",
+			...(reportedModel ? { reportedModel } : {}),
 			emptyOutput: false,
 		};
 	}
@@ -331,11 +458,15 @@ export function extractSummaryOutcome(
 		return {
 			summary: "",
 			anomalyCode: "EMPTY_TERMINAL_RESULT",
+			errorClass: "EMPTY_TERMINAL_RESULT",
+			failureOrigin: "cli_protocol",
+			...(reportedModel ? { reportedModel } : {}),
 			emptyOutput: true,
 		};
 	}
 	return {
 		summary,
+		...(reportedModel ? { reportedModel } : {}),
 		emptyOutput: false,
 	};
 }

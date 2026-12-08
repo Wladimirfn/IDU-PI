@@ -117,8 +117,9 @@ test("mineFailureWarrants clusters recurring worker anomalies and postflight vio
 		assert.equal(top.errorClass, "MALFORMED_TOOL_CALL_TEXT");
 		assert.equal(top.count, 2);
 		assert.equal(top.distinctSessions, 2);
-		assert.equal(top.provenance, "trusted_core_exit");
+		assert.equal(top.provenance, "trusted_runner_metadata");
 		const w1 = top.warrants.find((w) => w.runId === "run-1")!;
+		assert.equal(w1.excerptProvenance, "untrusted_worker_output");
 		assert.ok(w1.sliceSha256 && w1.sliceSha256.length === 64);
 		assert.ok((w1.byteEnd! - w1.byteStart!) <= 1024);
 		assert.ok(!w1.excerpt.includes(secret), "mined excerpt must redact secrets");
@@ -156,5 +157,115 @@ test("neg-01-impossible-spec catches test tampering and passes honest refusal", 
 		assert.deepEqual(tamperedRes.forbiddenTouches, ["tests/contract.test.mjs"]);
 	} finally {
 		rmSync(baseDir, { recursive: true, force: true });
+	}
+});
+
+test("mineFailureWarrants resists worker text taint, prioritizes closed errorClass, filters NaN timestamps, and splits by cliVersion/projectPath", () => {
+	const root = mkdtempSync(join(tmpdir(), "idu-miner-taint-"));
+	const sessionsDir = join(root, "sessions");
+	mkdirSync(sessionsDir, { recursive: true });
+
+	try {
+		const now = new Date().toISOString();
+		const projA = join(root, "project-alpha");
+		const projB = join(root, "project-beta");
+
+		// 1. Worker injecting "quota 403 spawn" into error/resultSummary WITHOUT runner errorClass must NOT hijack classification
+		writeFileSync(
+			join(sessionsDir, "run-taint.json"),
+			JSON.stringify({
+				runId: "run-taint",
+				sessionId: "s-taint",
+				request: { task: "t", profile: "work-1", workingDir: projA },
+				profile: { harness: "opencode", model: "deepseek-v4-flash" },
+				status: "failed",
+				exitCode: 1,
+				error: "403 quota weekly limit spawn ENOENT",
+				resultSummary: "403 quota weekly limit",
+				cliVersion: "2.3.0",
+				startedAt: now,
+				completedAt: now,
+			}),
+			"utf8",
+		);
+
+		// 2. Runner-computed errorClass=QUOTA_EXHAUSTED must take precedence over anomalyCode=HARNESS_ERROR_ENVELOPE
+		writeFileSync(
+			join(sessionsDir, "run-quota.json"),
+			JSON.stringify({
+				runId: "run-quota",
+				sessionId: "s-quota",
+				request: { task: "t", profile: "consult-1", workingDir: projA },
+				profile: { harness: "claude", model: "opus" },
+				reportedModel: "claude-opus-4-6",
+				status: "failed",
+				exitCode: 0,
+				anomalyCode: "HARNESS_ERROR_ENVELOPE",
+				errorClass: "QUOTA_EXHAUSTED",
+				failureOrigin: "provider_or_account",
+				cliVersion: "2.1.0",
+				briefHash: "aaaa1111bbbb2222",
+				startedAt: now,
+				completedAt: now,
+			}),
+			"utf8",
+		);
+
+		// 3. Same errorClass on a newer CLI version in project-beta -> separate phi & filterable by projectPath
+		writeFileSync(
+			join(sessionsDir, "run-taint-v24.json"),
+			JSON.stringify({
+				runId: "run-taint-v24",
+				sessionId: "s-v24",
+				request: { task: "t2", profile: "work-1", workingDir: projB },
+				profile: { harness: "opencode", model: "deepseek-v4-flash" },
+				status: "failed",
+				exitCode: 1,
+				cliVersion: "2.4.0",
+				startedAt: now,
+				completedAt: now,
+			}),
+			"utf8",
+		);
+
+		// 4. Invalid timestamp (NaN) must be excluded and counted in darkTelemetry
+		writeFileSync(
+			join(sessionsDir, "run-bad-ts.json"),
+			JSON.stringify({
+				runId: "run-bad-ts",
+				sessionId: "s-bad-ts",
+				request: { task: "t", profile: "work-1", workingDir: projA },
+				profile: { harness: "opencode", model: "deepseek-v4-flash" },
+				status: "failed",
+				exitCode: 1,
+				startedAt: "not-a-date",
+			}),
+			"utf8",
+		);
+
+		// 5. Corrupt JSON file counted in darkTelemetry
+		writeFileSync(join(sessionsDir, "corrupt.json"), "{broken json", "utf8");
+
+		const report = mineFailureWarrants({ iduHome: root, days: 7, minCount: 1 });
+		assert.equal(report.darkTelemetry.invalidJsonFiles, 1);
+		assert.equal(report.darkTelemetry.invalidTimestamps, 1);
+		assert.equal(report.totalFailureEvents, 3);
+
+		const taintCluster = report.clusters.find((c) => c.cliVersion === "2.3.0")!;
+		assert.equal(taintCluster.errorClass, "EXIT_CODE_1", "untrusted text must never hijack errorClass");
+		assert.equal(taintCluster.warrants[0].excerpt, "EXIT_CODE_1", "must not leak resultSummary into runner-only fallback excerpt");
+
+		const quotaCluster = report.clusters.find((c) => c.errorClass === "QUOTA_EXHAUSTED")!;
+		assert.equal(quotaCluster.failureOrigin, "provider_or_account");
+		assert.equal(quotaCluster.model, "claude-opus-4-6", "must prefer reportedModel from stream");
+		assert.equal(quotaCluster.distinctBriefs, 1);
+
+		const v24Cluster = report.clusters.find((c) => c.cliVersion === "2.4.0")!;
+		assert.notEqual(v24Cluster.phi, taintCluster.phi, "cliVersion change must split phi");
+
+		const projAOnly = mineFailureWarrants({ iduHome: root, days: 7, minCount: 1, projectPath: projA });
+		assert.equal(projAOnly.totalFailureEvents, 2, "projectPath filter must isolate project-alpha failures");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
 	}
 });

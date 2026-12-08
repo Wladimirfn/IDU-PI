@@ -4,7 +4,8 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
-import { extractSummaryOutcome } from "../src/summary.js";
+import { extractSummaryOutcome, classifyStructuredEnvelopeError } from "../src/summary.js";
+import { classifySpawnError } from "../src/runner.js";
 import { shouldCountTurn } from "../src/session-policy.js";
 import { isTcbProtectedPath, matchesExpectedFile, runPostflight, runPreflight } from "../src/quality.js";
 
@@ -113,13 +114,14 @@ test("shouldCountTurn rejects exitCode 0 when status is failed (protocol error o
 
 test("quality.ts fails closed on non-git directories and escalates protected TCB paths", () => {
 	const nonGitDir = mkdtempSync(join(tmpdir(), "idu-non-git-"));
+	const isolatedIduHome = mkdtempSync(join(tmpdir(), "idu-gate-home-"));
 	try {
-		const pre = runPreflight({ request: "Edit foo", expectedFiles: ["foo.ts"], cwd: nonGitDir });
+		const pre = runPreflight({ request: "Edit foo", expectedFiles: ["foo.ts"], cwd: nonGitDir, iduHome: isolatedIduHome });
 		assert.equal(pre.gitAvailable, false);
 		assert.equal(pre.okToProceed, false);
 		assert.equal(pre.risk, "high");
 
-		const post = runPostflight({ taskId: "non-git-test", expectedFiles: ["foo.ts"], cwd: nonGitDir });
+		const post = runPostflight({ taskId: "non-git-test", expectedFiles: ["foo.ts"], cwd: nonGitDir, iduHome: isolatedIduHome });
 		assert.equal(post.gitAvailable, false);
 		assert.equal(post.matchesIntent, false);
 		assert.equal(post.blastRadiusSafe, false);
@@ -134,6 +136,7 @@ test("quality.ts fails closed on non-git directories and escalates protected TCB
 			request: "Edit MCP server",
 			expectedFiles: ["src/mcp-server.ts"],
 			cwd: gitDir,
+			iduHome: isolatedIduHome,
 		});
 		assert.equal(preTcb.gitAvailable, true);
 		assert.equal(preTcb.tcbTouched, true);
@@ -147,6 +150,7 @@ test("quality.ts fails closed on non-git directories and escalates protected TCB
 			taskId: "tcb-test",
 			expectedFiles: ["src/mcp-server.ts"],
 			cwd: gitDir,
+			iduHome: isolatedIduHome,
 		});
 		assert.equal(postTcb.gitAvailable, true);
 		assert.equal(postTcb.matchesIntent, true);
@@ -154,6 +158,7 @@ test("quality.ts fails closed on non-git directories and escalates protected TCB
 		assert.deepEqual(postTcb.tcbTouchedFiles, ["src/mcp-server.ts"]);
 	} finally {
 		rmSync(gitDir, { recursive: true, force: true });
+		rmSync(isolatedIduHome, { recursive: true, force: true });
 	}
 
 	assert.equal(isTcbProtectedPath("src/mcp-server.ts"), true);
@@ -165,4 +170,40 @@ test("quality.ts fails closed on non-git directories and escalates protected TCB
 
 	assert.equal(matchesExpectedFile("src/optimizer/runner.ts", "runner.ts"), false);
 	assert.equal(matchesExpectedFile("src/optimizer/runner.ts", "src/optimizer/*.ts"), true);
+});
+
+test("extractSummaryOutcome derives closed errorClass subtypes and reportedModel from structured envelopes", () => {
+	const quotaStream = [
+		JSON.stringify({ type: "assistant", message: { model: "claude-opus-4-6", content: [] } }),
+		JSON.stringify({
+			type: "error",
+			error: { status: 429, code: "rate_limit_error", message: "Weekly limit reached" },
+		}),
+	].join("\n");
+	const qOut = extractSummaryOutcome(quotaStream, "claude");
+	assert.equal(qOut.anomalyCode, "HARNESS_ERROR_ENVELOPE");
+	assert.equal(qOut.errorClass, "QUOTA_EXHAUSTED");
+	assert.equal(qOut.failureOrigin, "provider_or_account");
+	assert.equal(qOut.reportedModel, "claude-opus-4-6");
+
+	const authStream = JSON.stringify({
+		type: "error",
+		error: { status: 401, code: "token_expired", message: "OAuth session expired" },
+	});
+	const aOut = extractSummaryOutcome(authStream, "opencode");
+	assert.equal(aOut.errorClass, "AUTH_EXPIRED");
+	assert.equal(aOut.failureOrigin, "provider_or_account");
+
+	const planStream = JSON.stringify({
+		type: "error",
+		error: { status: 403, code: "model_not_in_plan", message: "Model not in plan" },
+	});
+	const pOut = extractSummaryOutcome(planStream, "opencode");
+	assert.equal(pOut.errorClass, "MODEL_NOT_IN_PLAN");
+	assert.equal(pOut.failureOrigin, "provider_or_account");
+
+	assert.equal(classifyStructuredEnvelopeError({ status: 503 }).errorClass, "PROVIDER_UNAVAILABLE");
+	assert.equal(classifySpawnError({ code: "ENOENT" }).errorClass, "SPAWN_BINARY_NOT_FOUND");
+	assert.equal(classifySpawnError({ code: "EPERM" }).errorClass, "HOST_WINDOWS_FS_OR_DEFENDER");
+	assert.equal(classifySpawnError({ code: "EPERM" }).failureOrigin, "host_os");
 });

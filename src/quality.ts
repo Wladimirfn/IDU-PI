@@ -1,5 +1,7 @@
 import { execSync } from "node:child_process";
-import { basename } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { getIduHome } from "./config.js";
 import { recordDecision } from "./decision-ledger.js";
 
 export type ChangeMode = "additive" | "modification" | "refactor" | "destructive";
@@ -12,6 +14,7 @@ export const TCB_PROTECTED_PATTERNS: readonly string[] = [
 	"src/worker-memory.ts",
 	"src/engram-readonly-shim.ts",
 	"src/cmdline.ts",
+	"src/cli-fingerprint.ts",
 	"src/quality.ts",
 	"src/runner.ts",
 	"src/process-manager.ts",
@@ -27,6 +30,8 @@ export interface PreflightInput {
 	expectedFiles?: string[];
 	changeMode?: ChangeMode;
 	cwd?: string;
+	/** Optional override for where preflight baseline snapshots are stored (defaults to getIduHome()). */
+	iduHome?: string;
 }
 
 export interface PreflightResult {
@@ -37,6 +42,8 @@ export interface PreflightResult {
 	expectedFiles: string[];
 	uncommittedCount: number;
 	uncommittedFiles: string[];
+	/** Normalized relative paths dirty before this task started (saved for postflight diffing). */
+	baselineFiles: string[];
 	gitAvailable: boolean;
 	tcbTouched: boolean;
 	tcbTouchedFiles: string[];
@@ -47,6 +54,10 @@ export interface PostflightInput {
 	taskId?: string;
 	expectedFiles?: string[];
 	cwd?: string;
+	/** Optional explicit pre-run dirty file baseline (overrides persisted preflight baseline). */
+	baselineFiles?: string[];
+	/** Optional override for where preflight baseline snapshots are read from (defaults to getIduHome()). */
+	iduHome?: string;
 }
 
 export interface PostflightResult {
@@ -54,11 +65,17 @@ export interface PostflightResult {
 	matchesIntent: boolean;
 	observedChangedCount: number;
 	observedChangedFiles: string[];
+	/** Files that were already dirty during preflight and were excluded from blast-radius violations. */
+	preExistingDirtyFiles: string[];
+	/** True when postflight subtracted a pre-run baseline snapshot. */
+	baselineUsed: boolean;
 	unexpectedFiles: string[];
 	blastRadiusSafe: boolean;
 	gitAvailable: boolean;
 	tcbTouched: boolean;
 	tcbTouchedFiles: string[];
+	/** Protected TCB paths modified without an explicit non-wildcard declaration in expectedFiles. */
+	unauthorizedTcbFiles: string[];
 	summary: string;
 }
 
@@ -68,7 +85,16 @@ interface GitProbeResult {
 	error?: string;
 }
 
-function resolveProjectId(cwd: string): string {
+const BASELINE_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_BASELINES = 32;
+
+interface PreflightBaselineEntry {
+	repoKey: string;
+	files: string[];
+	capturedAt: string;
+}
+
+function resolveRepoRoot(cwd: string): string {
 	try {
 		const root = execSync("git rev-parse --show-toplevel", {
 			cwd,
@@ -76,11 +102,76 @@ function resolveProjectId(cwd: string): string {
 			stdio: ["ignore", "pipe", "ignore"],
 			windowsHide: true,
 		}).trim();
-		if (root) return basename(root);
+		if (root) return resolve(root);
 	} catch {
-		// fall back to cwd basename
+		// fall back to cwd
 	}
-	return basename(cwd) || "quality-gate";
+	return resolve(cwd);
+}
+
+function normalizeRepoKey(repoRoot: string): string {
+	return process.platform === "win32" ? repoRoot.toLowerCase() : repoRoot;
+}
+
+function getBaselineStorePath(iduHome?: string): string {
+	return join(iduHome ?? getIduHome(), "preflight-baselines.json");
+}
+
+function savePreflightBaseline(repoRoot: string, files: string[], iduHome?: string): void {
+	const storePath = getBaselineStorePath(iduHome);
+	try {
+		const dir = join(iduHome ?? getIduHome());
+		if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+		let entries: PreflightBaselineEntry[] = [];
+		if (existsSync(storePath)) {
+			try {
+				const parsed = JSON.parse(readFileSync(storePath, "utf8"));
+				if (Array.isArray(parsed)) entries = parsed as PreflightBaselineEntry[];
+			} catch {
+				entries = [];
+			}
+		}
+		const nowMs = Date.now();
+		const repoKey = normalizeRepoKey(repoRoot);
+		entries = entries.filter((e) => {
+			if (!e || typeof e.repoKey !== "string" || e.repoKey === repoKey) return false;
+			const ts = new Date(e.capturedAt).getTime();
+			return Number.isFinite(ts) && nowMs - ts <= BASELINE_TTL_MS;
+		});
+		entries.push({ repoKey, files: [...files].sort(), capturedAt: new Date(nowMs).toISOString() });
+		if (entries.length > MAX_BASELINES) {
+			entries = entries.slice(entries.length - MAX_BASELINES);
+		}
+		writeFileSync(storePath, JSON.stringify(entries, null, 2), "utf8");
+	} catch {
+		// best effort; never block preflight on disk cache write
+	}
+}
+
+function loadPreflightBaseline(repoRoot: string, iduHome?: string): string[] | null {
+	const storePath = getBaselineStorePath(iduHome);
+	if (!existsSync(storePath)) return null;
+	try {
+		const parsed = JSON.parse(readFileSync(storePath, "utf8"));
+		if (!Array.isArray(parsed)) return null;
+		const repoKey = normalizeRepoKey(repoRoot);
+		const nowMs = Date.now();
+		for (let i = parsed.length - 1; i >= 0; i--) {
+			const entry = parsed[i] as PreflightBaselineEntry;
+			if (!entry || entry.repoKey !== repoKey || !Array.isArray(entry.files)) continue;
+			const ts = new Date(entry.capturedAt).getTime();
+			if (Number.isFinite(ts) && nowMs - ts <= BASELINE_TTL_MS) {
+				return entry.files.filter((f): f is string => typeof f === "string");
+			}
+		}
+	} catch {
+		// ignore corrupt baseline cache
+	}
+	return null;
+}
+
+function resolveProjectId(cwd: string): string {
+	return basename(resolveRepoRoot(cwd)) || "quality-gate";
 }
 
 function getGitStatus(cwd: string): GitProbeResult {
@@ -221,13 +312,33 @@ export function isTcbProtectedPath(filePath: string): boolean {
 	return TCB_PROTECTED_PATTERNS.some((pattern) => matchesExpectedFile(filePath, pattern));
 }
 
+/**
+ * Protected TCB files require an explicit non-wildcard declaration (exact path
+ * or a specific TCB path pattern, never catch-all globs like `*`, `**`, `src/**`,
+ * or a bare directory prefix like `src`).
+ */
+export function isTcbExplicitlyAuthorized(filePath: string, expectedFiles: string[]): boolean {
+	const normObserved = filePath.replace(/\\/g, "/").replace(/^\.\//, "");
+	return expectedFiles.some((raw) => {
+		const normExpected = raw.replace(/\\/g, "/").replace(/^\.\//, "");
+		if (!normExpected) return false;
+		if (normExpected === normObserved) return true;
+		// Allow specific file-scoped patterns only if they do NOT use broad wildcards or directory prefixes
+		if (normExpected.includes("*")) return false;
+		return false;
+	});
+}
+
 export function runPreflight(input: PreflightInput): PreflightResult {
 	const cwd = input.cwd || process.cwd();
 	const gitStatus = getGitStatus(cwd);
 	const dirtyFiles = gitStatus.files;
 	const changeMode = input.changeMode || "modification";
 	const expectedFiles = input.expectedFiles || [];
-	const tcbTouchedFiles = expectedFiles.filter((f) => isTcbProtectedPath(f));
+	const observedBaseline = gitStatus.ok ? probeObservedChangedFiles(cwd).files : [];
+	const tcbDeclared = expectedFiles.filter((f) => isTcbProtectedPath(f));
+	const tcbAlreadyDirty = observedBaseline.filter((f) => isTcbProtectedPath(f));
+	const tcbTouchedFiles = Array.from(new Set([...tcbDeclared, ...tcbAlreadyDirty])).sort();
 	const tcbTouched = tcbTouchedFiles.length > 0;
 
 	if (!gitStatus.ok) {
@@ -239,12 +350,16 @@ export function runPreflight(input: PreflightInput): PreflightResult {
 			expectedFiles,
 			uncommittedCount: 0,
 			uncommittedFiles: [],
+			baselineFiles: [],
 			gitAvailable: false,
 			tcbTouched,
 			tcbTouchedFiles,
 			advisory: `High risk: git status unavailable in "${cwd}" (fail-closed). Verify this is a valid git repository before proceeding.`,
 		};
 	}
+
+	const repoRoot = resolveRepoRoot(cwd);
+	savePreflightBaseline(repoRoot, observedBaseline, input.iduHome);
 
 	const risk: RiskLevel =
 		dirtyFiles.length > 15 || changeMode === "destructive" || tcbTouched
@@ -275,11 +390,33 @@ export function runPreflight(input: PreflightInput): PreflightResult {
 		expectedFiles,
 		uncommittedCount: dirtyFiles.length,
 		uncommittedFiles: dirtyFiles.slice(0, 20),
+		baselineFiles: observedBaseline,
 		gitAvailable: true,
 		tcbTouched,
 		tcbTouchedFiles,
 		advisory,
 	};
+}
+
+function recordQualityDecision(
+	entry: Parameters<typeof recordDecision>[0],
+	iduHome?: string,
+): void {
+	if (!iduHome) {
+		recordDecision(entry);
+		return;
+	}
+	const prevIduHome = process.env.IDU_HOME;
+	process.env.IDU_HOME = iduHome;
+	try {
+		recordDecision(entry);
+	} finally {
+		if (prevIduHome === undefined) {
+			delete process.env.IDU_HOME;
+		} else {
+			process.env.IDU_HOME = prevIduHome;
+		}
+	}
 }
 
 export function runPostflight(input: PostflightInput): PostflightResult {
@@ -291,14 +428,17 @@ export function runPostflight(input: PostflightInput): PostflightResult {
 	if (!observed.ok) {
 		const summary = `Postflight failed closed: git status unavailable in "${cwd}" (${observed.error ?? "git error"}).`;
 		try {
-			recordDecision({
-				projectId,
-				decision: "postflight_git_unavailable",
-				decidedBy: "postflight-gate",
-				targetKind: "postflight",
-				targetId: input.taskId || "unspecified",
-				rationale: summary,
-			});
+			recordQualityDecision(
+				{
+					projectId,
+					decision: "postflight_git_unavailable",
+					decidedBy: "postflight-gate",
+					targetKind: "postflight",
+					targetId: input.taskId || "unspecified",
+					rationale: summary,
+				},
+				input.iduHome,
+			);
 		} catch {
 			// Decision ledger write is non-blocking
 		}
@@ -307,38 +447,86 @@ export function runPostflight(input: PostflightInput): PostflightResult {
 			matchesIntent: false,
 			observedChangedCount: 0,
 			observedChangedFiles: [],
+			preExistingDirtyFiles: [],
+			baselineUsed: false,
 			unexpectedFiles: [],
 			blastRadiusSafe: false,
 			gitAvailable: false,
 			tcbTouched: false,
 			tcbTouchedFiles: [],
+			unauthorizedTcbFiles: [],
 			summary,
 		};
 	}
 
-	const observedChangedFiles = observed.files;
+	const repoRoot = resolveRepoRoot(cwd);
+	const resolvedBaseline =
+		Array.isArray(input.baselineFiles)
+			? input.baselineFiles
+			: loadPreflightBaseline(repoRoot, input.iduHome);
+	const baselineUsed = resolvedBaseline !== null;
+	const baselineSet = new Set(
+		(resolvedBaseline ?? []).map((f) => f.replace(/\\/g, "/").replace(/^\.\//, "")),
+	);
+
+	const preExistingDirtyFiles = baselineUsed
+		? observed.files.filter(
+				(f) => baselineSet.has(f) && !expectedFiles.some((ef) => matchesExpectedFile(f, ef)),
+			)
+		: [];
+	const preExistingSet = new Set(preExistingDirtyFiles);
+	const observedChangedFiles = observed.files.filter((f) => !preExistingSet.has(f));
+
 	const unexpectedFiles = observedChangedFiles.filter((f) => {
 		return !expectedFiles.some((ef) => matchesExpectedFile(f, ef));
 	});
 	const tcbTouchedFiles = observedChangedFiles.filter((f) => isTcbProtectedPath(f));
 	const tcbTouched = tcbTouchedFiles.length > 0;
+	const unauthorizedTcbFiles = tcbTouchedFiles.filter(
+		(f) => !isTcbExplicitlyAuthorized(f, expectedFiles),
+	);
 	const matchesIntent = unexpectedFiles.length === 0;
+	const blastRadiusSafe = matchesIntent && unauthorizedTcbFiles.length === 0;
 
-	const tcbNote = tcbTouched ? ` [TCB touched: ${tcbTouchedFiles.join(", ")}]` : "";
-	const summary = matchesIntent
-		? `Postflight passed: ${observedChangedFiles.length} file(s) modified, zero blast-radius violations.${tcbNote}`
-		: `Postflight warning: ${unexpectedFiles.length} file(s) modified outside expected scope: ${unexpectedFiles.join(", ")}${tcbNote}`;
+	const baselineNote =
+		preExistingDirtyFiles.length > 0
+			? ` (${preExistingDirtyFiles.length} pre-existing dirty file(s) excluded via preflight baseline)`
+			: "";
+	const tcbNote =
+		unauthorizedTcbFiles.length > 0
+			? ` [UNAUTHORIZED TCB touched: ${unauthorizedTcbFiles.join(", ")}]`
+			: tcbTouched
+				? ` [TCB touched: ${tcbTouchedFiles.join(", ")}]`
+				: "";
+
+	let summary: string;
+	if (!matchesIntent) {
+		summary = `Postflight warning: ${unexpectedFiles.length} file(s) modified outside expected scope: ${unexpectedFiles.join(", ")}${baselineNote}${tcbNote}`;
+	} else if (unauthorizedTcbFiles.length > 0) {
+		summary = `Postflight blocked: protected TCB path(s) modified without explicit non-wildcard declaration: ${unauthorizedTcbFiles.join(", ")}${baselineNote}`;
+	} else {
+		summary = `Postflight passed: ${observedChangedFiles.length} file(s) modified, zero blast-radius violations.${baselineNote}${tcbNote}`;
+	}
+
+	const decision = !matchesIntent
+		? "postflight_blast_radius_violation"
+		: unauthorizedTcbFiles.length > 0
+			? "postflight_tcb_unauthorized"
+			: "postflight_passed";
 
 	// Always write audit record to decision ledger
 	try {
-		recordDecision({
-			projectId,
-			decision: matchesIntent ? "postflight_passed" : "postflight_blast_radius_violation",
-			decidedBy: "postflight-gate",
-			targetKind: "postflight",
-			targetId: input.taskId || "unspecified",
-			rationale: summary,
-		});
+		recordQualityDecision(
+			{
+				projectId,
+				decision,
+				decidedBy: "postflight-gate",
+				targetKind: "postflight",
+				targetId: input.taskId || "unspecified",
+				rationale: summary,
+			},
+			input.iduHome,
+		);
 	} catch {
 		// Decision ledger write is non-blocking
 	}
@@ -348,11 +536,14 @@ export function runPostflight(input: PostflightInput): PostflightResult {
 		matchesIntent,
 		observedChangedCount: observedChangedFiles.length,
 		observedChangedFiles,
+		preExistingDirtyFiles,
+		baselineUsed,
 		unexpectedFiles,
-		blastRadiusSafe: matchesIntent,
+		blastRadiusSafe,
 		gitAvailable: true,
 		tcbTouched,
 		tcbTouchedFiles,
+		unauthorizedTcbFiles,
 		summary,
 	};
 }
