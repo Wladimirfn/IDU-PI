@@ -119,3 +119,41 @@ test("malformed .idu/checks.json fails open with parseError instead of crashing"
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test(".idu/checks.json prefixed with Windows PowerShell UTF-8 BOM (0xEF 0xBB 0xBF) parses and enforces coupling rules cleanly", () => {
+	const dir = mkdtempSync(join(tmpdir(), "idu-checks-bom-"));
+	try {
+		mkdirSync(join(dir, ".idu"), { recursive: true });
+		writeFileSync(
+			join(dir, "package.json"),
+			`\uFEFF${JSON.stringify({ name: "win-app", scripts: { test: "node --test" } })}`,
+			"utf8",
+		);
+		writeFileSync(
+			join(dir, ".idu", "checks.json"),
+			`\uFEFF${JSON.stringify({
+				schemaVersion: 1,
+				couplingRules: [
+					{
+						id: "bom-rule",
+						description: "BOM test rule",
+						whenChanged: ["src/a.ts"],
+						requireAlsoChanged: ["tests/a.test.ts"],
+						recommendedPackageScript: "test",
+						severity: "error",
+					},
+				],
+			})}`,
+			"utf8",
+		);
+
+		const loaded = loadProjectChecks(dir);
+		assert.equal(loaded.valid, true, `BOM-prefixed checks.json must parse cleanly, got: ${loaded.parseError}`);
+		const evaluated = evaluateProjectChecks(["src/a.ts"], dir);
+		assert.equal(evaluated.violations.length, 1);
+		assert.equal(evaluated.violations[0].ruleId, "bom-rule");
+		assert.deepEqual(evaluated.recommendedScripts, ["test"]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

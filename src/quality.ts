@@ -514,7 +514,9 @@ export function runPostflight(input: PostflightInput): PostflightResult {
 	const couplingNote =
 		checksEval.violations.length > 0
 			? ` [Coupling rules violated: ${checksEval.violations.map((v) => v.ruleId).join(", ")}]`
-			: "";
+			: checksEval.checksFilePresent && !checksEval.checksFileValid
+				? ` [Warning: .idu/checks.json invalid: ${checksEval.parseError ?? "parse error"}]`
+				: "";
 
 	let summary: string;
 	if (!matchesIntent) {

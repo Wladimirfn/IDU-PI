@@ -79,11 +79,15 @@ function matchesPattern(filePath: string, pattern: string): boolean {
 	return normFile.startsWith(dirPrefix);
 }
 
+function stripUtf8Bom(text: string): string {
+	return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
 function readPackageScriptKeys(repoRoot: string): Set<string> {
 	const pkgPath = join(repoRoot, "package.json");
 	if (!existsSync(pkgPath)) return new Set();
 	try {
-		const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { scripts?: unknown };
+		const pkg = JSON.parse(stripUtf8Bom(readFileSync(pkgPath, "utf8"))) as { scripts?: unknown };
 		if (pkg && pkg.scripts && typeof pkg.scripts === "object" && !Array.isArray(pkg.scripts)) {
 			return new Set(Object.keys(pkg.scripts as Record<string, unknown>));
 		}
@@ -118,7 +122,7 @@ export function loadProjectChecks(repoRoot: string): {
 	}
 
 	try {
-		const parsed = JSON.parse(readFileSync(checksPath, "utf8")) as Partial<ProjectChecksDocument>;
+		const parsed = JSON.parse(stripUtf8Bom(readFileSync(checksPath, "utf8"))) as Partial<ProjectChecksDocument>;
 		if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.couplingRules)) {
 			return {
 				present: true,
