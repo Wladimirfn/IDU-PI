@@ -25,3 +25,4 @@ Assumptions: voicebox checkout located like `voz_validator.discover_stt_python` 
 
 - L1 (2026-12-08): issue #733 body (GitHub) is the verbatim request.
 - L2 (2026-12-08, user): "si vamos y cerramos cada pr" / "si" to labeling and merging each PR.
+- L3: independent audit (audit-5) verdict FAIL: music ready on any provider key (skill needs nan.key), --check probe could write __pycache__, async spawn error escaped, no start lock / orphan after timeout, artifact not self-contained (voice profile creation, music provider/model, video smoke). All fixed; regression tests 10/10; real launch ENOENT caught; lock exclusive; video smoke render verified with --no-validate.

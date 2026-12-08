@@ -7,8 +7,8 @@
  * engines it can find, detached, waits for them to answer, and names the
  * concrete blocker for anything still down. Nothing is installed.
  */
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { getIduHome } from "./config-defaults.js";
@@ -64,8 +64,13 @@ export interface CompatDeps {
 	exists(path: string): boolean;
 	readText(path: string): string | null;
 	listDirs(path: string): string[];
-	/** Starts a long-running process detached from idu-pi, logging to `logPath`. */
-	launch(spec: LaunchSpec, logPath: string): void;
+	/** Starts a long-running process detached from idu-pi, logging to `logPath`; resolves its pid, rejects when it cannot spawn. */
+	launch(spec: LaunchSpec, logPath: string): Promise<number | undefined>;
+	/** Stops a process tree this module started. */
+	kill(pid: number): void;
+	/** Exclusive start lock per subsystem, so two `--full` runs never launch the same engine twice. False when held. */
+	acquireLock(name: Subsystem, ttlMs: number): boolean;
+	releaseLock(name: Subsystem): void;
 	sleep(ms: number): Promise<void>;
 	logDir: string;
 }
@@ -89,7 +94,16 @@ export function defaultCompatDeps(projectRoot: string = process.cwd()): CompatDe
 			}
 		},
 		probeVideo: () => {
-			const p = probeVideoToolchain(projectRoot);
+			// The probe imports Python modules to read versions; keep it from writing __pycache__.
+			const previous = process.env.PYTHONDONTWRITEBYTECODE;
+			process.env.PYTHONDONTWRITEBYTECODE = "1";
+			let p: ReturnType<typeof probeVideoToolchain>;
+			try {
+				p = probeVideoToolchain(projectRoot);
+			} finally {
+				if (previous === undefined) delete process.env.PYTHONDONTWRITEBYTECODE;
+				else process.env.PYTHONDONTWRITEBYTECODE = previous;
+			}
 			return {
 				ffmpeg: p.ffmpeg.path,
 				ffprobe: p.ffprobe.path,
@@ -120,18 +134,54 @@ export function defaultCompatDeps(projectRoot: string = process.cwd()): CompatDe
 				return [];
 			}
 		},
-		launch: (spec, logPath) => {
-			mkdirSync(join(logPath, ".."), { recursive: true });
-			const fd = openSync(logPath, "a");
-			const child = spawn(spec.command, spec.args, {
-				cwd: spec.cwd,
-				env: spec.env ?? process.env,
-				detached: true,
-				stdio: ["ignore", fd, fd],
-				windowsHide: true,
-			});
-			child.unref();
+		launch: (spec, logPath) =>
+			new Promise((resolveLaunch, rejectLaunch) => {
+				mkdirSync(join(logPath, ".."), { recursive: true });
+				const fd = openSync(logPath, "a");
+				const child = spawn(spec.command, spec.args, {
+					cwd: spec.cwd,
+					env: spec.env ?? process.env,
+					detached: true,
+					stdio: ["ignore", fd, fd],
+					windowsHide: true,
+				});
+				child.once("error", (err) => {
+					closeSync(fd);
+					rejectLaunch(err);
+				});
+				child.once("spawn", () => {
+					closeSync(fd);
+					child.unref();
+					resolveLaunch(child.pid);
+				});
+			}),
+		kill: (pid) => {
+			if (process.platform === "win32") {
+				spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+				return;
+			}
+			try {
+				process.kill(-pid, "SIGTERM");
+			} catch {
+				// already gone
+			}
 		},
+		acquireLock: (name, ttlMs) => {
+			const path = join(getIduHome(), "locks", `compat-${name}.lock`);
+			mkdirSync(join(path, ".."), { recursive: true });
+			try {
+				if (Date.now() - statSync(path).mtimeMs > ttlMs) rmSync(path, { force: true });
+			} catch {
+				// no lock yet
+			}
+			try {
+				writeFileSync(path, `${process.pid}\n`, { flag: "wx" });
+				return true;
+			} catch {
+				return false;
+			}
+		},
+		releaseLock: (name) => rmSync(join(getIduHome(), "locks", `compat-${name}.lock`), { force: true }),
 		sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
 		logDir: join(getIduHome(), "logs"),
 	};
@@ -195,12 +245,13 @@ export function musicLaunch(deps: CompatDeps): { spec: LaunchSpec | null; blocke
 	};
 }
 
+/** The music-composition skill configures the composer with `~/.commandcode/auth.json` -> `nan.key`; another provider's key does not help it. */
 function composerKeyPresent(deps: CompatDeps): boolean {
 	const text = deps.readText(join(deps.home, ".commandcode", "auth.json"));
 	if (!text) return false;
 	try {
-		const auth = JSON.parse(text) as Record<string, { key?: unknown } | undefined>;
-		return Object.values(auth).some((entry) => typeof entry?.key === "string" && entry.key.length > 0);
+		const auth = JSON.parse(text) as { nan?: { key?: unknown } };
+		return typeof auth.nan?.key === "string" && auth.nan.key.length > 0;
 	} catch {
 		return false;
 	}
@@ -233,7 +284,7 @@ async function checkMusic(deps: CompatDeps): Promise<SubsystemReport> {
 	const checks: CompatCheck[] = [
 		{ name: `port ${LOFI_PORT}`, ok: up, detail: up ? "Lofi Live AI answers" : "no answer" },
 		{ name: "engine checkout", ok: Boolean(launch.spec), detail: launch.spec ? (deps.env.LOFI_ENGINE as string) : launch.blocker },
-		{ name: "composer credential", ok: key, detail: key ? "present in ~/.commandcode/auth.json" : "no provider key in ~/.commandcode/auth.json" },
+		{ name: "composer credential", ok: key, detail: key ? "nan.key present in ~/.commandcode/auth.json" : "no nan.key in ~/.commandcode/auth.json (the composer the skill configures)" },
 	];
 	const start = launch.spec?.display ?? null;
 	if (!up) {
@@ -279,18 +330,32 @@ async function bringUp(
 	const launch = name === "music" ? musicLaunch(deps) : voiceLaunch(deps);
 	if (!launch.spec) return { ...report, action: "not_startable", reason: `cannot start ${name}: ${launch.blocker}` };
 	if (options.dryRun) return { ...report, action: "dry_run", reason: `would start: ${launch.spec.display}` };
-	const logPath = join(deps.logDir, `compat-${name}.log`);
-	try {
-		deps.launch(launch.spec, logPath);
-	} catch (err) {
-		return { ...report, action: "start_failed", reason: `could not launch ${launch.spec.display}: ${err instanceof Error ? err.message : String(err)}` };
-	}
 	const url = name === "music" ? `http://127.0.0.1:${LOFI_PORT}` : `http://127.0.0.1:${VOICEBOX_PORT}/health`;
 	const seconds = options.waitSeconds?.[name] ?? (name === "music" ? 60 : 120);
-	if (!(await waitFor(deps, url, seconds))) {
-		return { ...report, action: "start_failed", reason: `started \`${launch.spec.display}\` but ${url} did not answer within ${seconds}s; see ${logPath}` };
+	if (!deps.acquireLock(name, (seconds + 30) * 1000)) {
+		return { ...report, action: "start_in_progress", reason: `another \`setup compatibility --full\` is already starting ${name}; check again in a moment` };
 	}
-	return { ...(await recheck()), action: "started" };
+	try {
+		const logPath = join(deps.logDir, `compat-${name}.log`);
+		let pid: number | undefined;
+		try {
+			pid = await deps.launch(launch.spec, logPath);
+		} catch (err) {
+			return { ...report, action: "start_failed", reason: `could not launch ${launch.spec.display}: ${err instanceof Error ? err.message : String(err)}` };
+		}
+		if (!(await waitFor(deps, url, seconds))) {
+			// Do not leave a process behind that might come up later unnoticed.
+			if (pid !== undefined) deps.kill(pid);
+			return {
+				...report,
+				action: "start_failed",
+				reason: `started \`${launch.spec.display}\` but ${url} did not answer within ${seconds}s; stopped it again. See ${logPath}`,
+			};
+		}
+		return { ...(await recheck()), action: "started" };
+	} finally {
+		deps.releaseLock(name);
+	}
 }
 
 export async function runCompatibility(deps: CompatDeps = defaultCompatDeps(), options: CompatOptions = {}): Promise<Partial<CompatReport>> {

@@ -2,7 +2,8 @@
 
 Self-contained instructions for an orchestrator that must produce video, music or
 voice with idu-pi. Follow them in order; you do not need any other file to get a
-first artifact. Load the named skill afterwards for production craft.
+first artifact (sections 1-3). Load the named skill afterwards for production
+craft; a delivery needs it.
 
 ## 1. Check before you promise
 
@@ -66,27 +67,75 @@ idu-pi delegate "<task>" --profile voice-1
 idu-pi delegate "<task>" --profile music-1
 ```
 
-Minimal direct invocation, to prove the subsystem works:
+Minimal direct invocation, to prove each subsystem works (a smoke test, not a
+deliverable):
 
-- **Voice:** this returns a generation `id`.
+**Voice** (voicebox on `127.0.0.1:17493`):
 
-  ```bash
-  curl -s -X POST http://127.0.0.1:17493/generate -H "Content-Type: application/json" -d '{"profile_id":"<id from GET /profiles>","text":"Hola.","language":"es","engine":"kokoro"}'
-  ```
+```bash
+# 1. A Spanish profile. Reuse one from GET /profiles if it exists; otherwise create it:
+curl -s -X POST http://127.0.0.1:17493/profiles -H "Content-Type: application/json" \
+  -d '{"name":"Narrador ES","language":"es","voice_type":"preset","preset_engine":"kokoro","preset_voice_id":"em_alex","default_engine":"kokoro"}'
+# -> {"id":"<profile_id>", ...}
+# 2. Generate (kokoro goes with preset profiles; chatterbox only with cloned ones):
+curl -s -X POST http://127.0.0.1:17493/generate -H "Content-Type: application/json" \
+  -d '{"profile_id":"<profile_id>","text":"Hola, esto es una prueba.","language":"es","engine":"kokoro"}'
+# -> {"id":"<generation_id>","status":"generating"}
+# 3. Poll; the body is SSE-shaped: parse the line that starts with "data: ".
+curl -s http://127.0.0.1:17493/generate/<generation_id>/status
+```
 
-  Poll `GET /generate/<id>/status` until `completed`. The WAV is at
-  `<data dir>/generations/<id>.wav`.
-- **Music:** open `http://127.0.0.1:5180` in Playwright.
-  1. Call `window.__configurarIA({providerId, model, apiKey})` with the key read at
-     runtime, never written into a script.
-  2. Check that `window.__estadoIA().configurado === true`.
-  3. Call `partitura = window.__componerCancionIA(prompt)`, then
-     `window.__renderHeadless({ partitura })` to get the WAV bytes.
-  4. Save `partitura.json` beside the WAV.
+When `status` is `completed`, the WAV is `<data dir>/generations/<generation_id>.wav`.
+The data dir is the `--data-dir` voicebox was started with.
 
-  Without step 2, the render is a procedural loop, not a song.
-- **Video:** run `idu-pi video probe --project <dir>`, then build the project with the
-  `video-production` skill.
+**Music** (Lofi Live AI on `127.0.0.1:5180`). Run with Node and Playwright:
+
+```js
+const { chromium } = require("playwright");
+const fs = require("fs");
+const os = require("os");
+const browser = await chromium.launch({ headless: true });
+const page = await (await browser.newContext()).newPage();
+await page.goto("http://127.0.0.1:5180", { waitUntil: "load" });
+await page.waitForTimeout(4000);
+// Read the key at runtime; never write it into a file.
+const apiKey = JSON.parse(fs.readFileSync(os.homedir() + "/.commandcode/auth.json", "utf8")).nan.key;
+await page.evaluate((o) => window.__configurarIA(o), { providerId: "nan", model: "glm5.3-flash", apiKey });
+if ((await page.evaluate(() => window.__estadoIA()))?.configurado !== true) throw new Error("AI not configured");
+const partitura = await page.evaluate((p) => window.__componerCancionIA(p), "Warm ambient, 80 BPM, no drums, room for a voiceover");
+const b64 = await page.evaluate(async (p) => {
+  const bytes = new Uint8Array(await window.__renderHeadless({ partitura: p }));
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}, partitura);
+fs.writeFileSync("soundtrack.wav", Buffer.from(b64, "base64"));
+fs.writeFileSync("partitura.json", JSON.stringify(partitura, null, 2));
+await browser.close();
+```
+
+Without the `__estadoIA()` check, the engine silently renders a procedural loop,
+which is not a song.
+
+**Video** (ffmpeg + Playwright). Create a folder with this `index.html`, then render
+two seconds:
+
+```html
+<!doctype html><html><body style="margin:0;background:#111">
+<div id="root" data-width="640" data-height="360" data-duration="2"
+     style="width:640px;height:360px;display:grid;place-items:center;color:#fff;font:48px sans-serif">
+  <span id="t">0.0</span></div>
+<script>window.seek = (t) => { document.getElementById("t").textContent = t.toFixed(1); };</script>
+</body></html>
+```
+
+```bash
+idu-pi video render --project <folder> --out smoke.mp4 --no-validate
+```
+
+It prints `render listo: <folder>/smoke.mp4`. `--no-validate` makes this a smoke
+test only. A delivery runs every gate in section 4 and needs the `video-production`
+project files: `style-brief.md`, `art-direction.md`, `keyframes/`, `timeline.json`.
 
 ## 4. Verify the artifact
 
