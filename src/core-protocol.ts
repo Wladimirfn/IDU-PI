@@ -10,17 +10,21 @@ export const IDU_FLEET_MAX_BYTES = 1024;
  * Renders the lightweight (< 1 KB) idu-pi orchestrator core block designed to
  * live inside `~/.claude/CLAUDE.md` or `~/.config/opencode/AGENTS.md` without
  * conflicting with minimal ODD/Engram/CodeGraph discipline.
+ *
+ * The block is installed at the top of the file: appended after hundreds of
+ * lines of generic orchestrator rules, a cold-start orchestrator gave those
+ * rules priority and delegated through native subagents instead.
  */
 export function renderFleetCoreBlock(): string {
 	return [
 		IDU_FLEET_BLOCK_START,
-		"## IDU-PI Fleet & Core Discipline",
-		"- **Worker guard:** if `IDU_WORKER=true`, you are a worker — never delegate; only the Memory boundary applies.",
-		"- **Orchestrator routing:** delegate via `idu_delegate` (overrides harness-native subagents). Slots: `explore-1..3`, `work-1..3`, `audit-1..5`, `arch-1..4`, `eco-1`.",
-		"- **Parallel wait:** poll in short slices with `idu_worker(action: \"wait\", run_ids: [...])` (default 30s, wakes on first finish). Build worker briefs with `idu-pi brief`.",
-		"- **Memory boundary:** only the orchestrator writes to Engram (`mem_save`/`mem_judge`). Workers run read-only on Engram and return `memory_candidates` for review.",
-		"- **Minimum workflow:** CodeGraph first; track work in `odd/tasks/`; run `idu_project(preflight|postflight)` and verify tests; conventional commits without AI attribution.",
-		"- Load skill `idu-pi-parent-protocol` on demand for the full 7-tool contract.",
+		"## IDU-PI Fleet & Core Discipline (MANDATORY)",
+		"- **Worker guard:** if `IDU_WORKER=true` you are a worker: use your own harness (native subagents, skills) as designed, but never reach idu-pi: no `idu_delegate`, no `idu-pi` CLI, never change `IDU_WORKER`.",
+		"- **Orchestrator precedence:** when `idu_delegate` is available it overrides harness-native subagents and the generic Agent Teams Lite, Implementation Routing and ODD worker assignments rules: they decide when to delegate, `idu_delegate` runs it. `gentle-ai review` stays.",
+		"- **ODD mapping:** `odd-explorer` -> `explore-1..3`, `odd-worker` -> `work-1..3`, `odd-verify` -> `audit-1..5`; also `arch-1..4`, `eco-1`.",
+		"- **Wait:** `idu_worker` action `wait` in 30s slices; briefs via `idu-pi brief`.",
+		"- **Memory boundary:** only the orchestrator writes Engram; workers are read-only and return `memory_candidates`.",
+		"- **Workflow:** CodeGraph first; `odd/tasks/`; `idu_project(preflight|postflight)`; skill `idu-pi-parent-protocol`.",
 		IDU_FLEET_BLOCK_END,
 	].join("\n");
 }
@@ -36,12 +40,29 @@ export function resolveCoreTargetPath(
 	return resolve(cleaned);
 }
 
-const BLOCK_RE = /<!-- idu-pi:fleet -->[\s\S]*?<!-- \/idu-pi:fleet -->/;
+// A block never spans another start marker: an orphan start marker (no end)
+// followed by a real block must not swallow the user text between them.
+const BLOCK_SOURCE = "<!-- idu-pi:fleet -->(?:(?!<!-- idu-pi:fleet -->)[\\s\\S])*?<!-- \\/idu-pi:fleet -->";
+const BLOCK_RE = new RegExp(BLOCK_SOURCE);
+const BLOCK_RE_ALL = new RegExp(`[\\r\\n]*${BLOCK_SOURCE}[\\r\\n]*`, "g");
+
+function countBlocks(raw: string): number {
+	return raw.match(new RegExp(BLOCK_SOURCE, "g"))?.length ?? 0;
+}
+
+/** True when the first block opens the file (leading blank lines and a BOM are ignored). */
+function blockIsAtTop(raw: string): boolean {
+	const match = BLOCK_RE.exec(raw);
+	return Boolean(match) && raw.slice(0, match!.index).replace(/^﻿/, "").trim() === "";
+}
 
 export interface CoreBlockInspectResult {
 	targetPath: string;
 	exists: boolean;
 	installed: boolean;
+	/** The block opens the file, so it is read before the generic orchestrator rules. */
+	atTop: boolean;
+	/** Canonical text AND at the top: a block pushed down by another installer is stale. */
 	upToDate: boolean;
 	fileBytes: number;
 	blockBytes: number;
@@ -55,6 +76,7 @@ export function inspectFleetCoreBlock(targetPath: string): CoreBlockInspectResul
 			targetPath,
 			exists: false,
 			installed: false,
+			atTop: false,
 			upToDate: false,
 			fileBytes: 0,
 			blockBytes: canonicalBytes,
@@ -62,11 +84,14 @@ export function inspectFleetCoreBlock(targetPath: string): CoreBlockInspectResul
 	}
 	const raw = readFileSync(targetPath, "utf8");
 	const match = raw.match(BLOCK_RE);
+	const atTop = blockIsAtTop(raw);
 	return {
 		targetPath,
 		exists: true,
 		installed: Boolean(match),
-		upToDate: Boolean(match && match[0] === canonical),
+		atTop,
+		// Same conditions under which install answers "unchanged".
+		upToDate: Boolean(match && match[0] === canonical && atTop && countBlocks(raw) === 1),
 		fileBytes: Buffer.byteLength(raw, "utf8"),
 		blockBytes: match ? Buffer.byteLength(match[0], "utf8") : canonicalBytes,
 	};
@@ -74,7 +99,8 @@ export function inspectFleetCoreBlock(targetPath: string): CoreBlockInspectResul
 
 export interface CoreInstallResult {
 	targetPath: string;
-	action: "created" | "appended" | "updated" | "unchanged";
+	/** prepended: added at the top; moved: an existing block was relocated to the top. */
+	action: "created" | "prepended" | "moved" | "updated" | "unchanged";
 	dryRun: boolean;
 	backupPath: string | null;
 	blockBytes: number;
@@ -82,8 +108,9 @@ export interface CoreInstallResult {
 
 /**
  * Idempotently installs or updates ONLY the `<!-- idu-pi:fleet -->` section in
- * `targetPath`, leaving all surrounding content untouched and creating a
- * timestamped backup before modifying an existing file.
+ * `targetPath`, keeping it at the top of the file, leaving all surrounding
+ * content untouched and creating a timestamped backup before modifying an
+ * existing file. A block found anywhere else (or duplicated) is moved to the top.
  */
 export function installFleetCoreBlock(
 	targetPath: string,
@@ -105,17 +132,26 @@ export function installFleetCoreBlock(
 	if (!fileExists) {
 		next = `${block}\n`;
 		action = "created";
-	} else if (BLOCK_RE.test(existing)) {
-		const replaced = existing.replace(BLOCK_RE, block);
-		if (replaced === existing) {
-			return { targetPath, action: "unchanged", dryRun, backupPath: null, blockBytes };
-		}
-		next = replaced;
-		action = "updated";
 	} else {
-		const sep = existing.endsWith("\n\n") ? "" : existing.endsWith("\n") ? "\n" : "\n\n";
-		next = `${existing}${sep}${block}\n`;
-		action = "appended";
+		const bom = existing.startsWith("﻿") ? "﻿" : "";
+		const body = existing.slice(bom.length);
+		const blockCount = countBlocks(body);
+		const withBlockOnTop = (rest: string): string => (rest ? `${bom}${block}\n\n${rest}` : `${bom}${block}\n`);
+		if (blockCount === 1 && blockIsAtTop(body)) {
+			const replaced = existing.replace(BLOCK_RE, block);
+			if (replaced === existing) {
+				return { targetPath, action: "unchanged", dryRun, backupPath: null, blockBytes };
+			}
+			next = replaced;
+			action = "updated";
+		} else if (blockCount > 0) {
+			const rest = body.replace(BLOCK_RE_ALL, "\n\n").replace(/^[\r\n]+/, "").replace(/[\r\n]+$/, "");
+			next = withBlockOnTop(rest ? `${rest}\n` : "");
+			action = "moved";
+		} else {
+			next = withBlockOnTop(body.replace(/^[\r\n]+/, ""));
+			action = "prepended";
+		}
 	}
 
 	let backupPath: string | null = null;
@@ -152,7 +188,7 @@ export function removeFleetCoreBlock(
 	if (!BLOCK_RE.test(existing)) {
 		return { targetPath, removed: false, dryRun, backupPath: null };
 	}
-	const cleaned = existing.replace(/\n*<!-- idu-pi:fleet -->[\s\S]*?<!-- \/idu-pi:fleet -->\n*/g, "\n").replace(/^\n+/, "");
+	const cleaned = existing.replace(new RegExp(`\\n*${BLOCK_SOURCE}\\n*`, "g"), "\n").replace(/^\n+/, "");
 	let backupPath: string | null = null;
 	if (!dryRun) {
 		if (backup) {

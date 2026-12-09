@@ -1558,7 +1558,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi preflight <request> [--cwd <dir>]   Run preflight safety check");
 	out("  idu-pi preflight <r> --expected-files <a,b>  Declare expected blast radius");
 	out("  idu-pi arbitrate --option <id:desc> ...    Autonomous task decision via Kev/Jev");
-	out("  idu-pi core <print|status|install|remove> [--target claude|opencode|<path>] [--dry-run] Lightweight <=1 KB fleet core block");
+	out("  idu-pi core <print|status|install|remove> [--target claude|opencode|<path>] [--dry-run] Lightweight <=1 KB fleet core block, kept at the top of the file");
 	out('  idu-pi brief --task "<goal>" [--role work|explore|audit|arch|eco] [--odd <file>|--auto-odd] [--files <a,b>] [--tests "<cmd>"]');
 	out("  idu-pi setup mcp-init [--force] [--dry-run]  Write idu-pi into Pi's ~/.pi/agent/mcp.json");
 	out("  idu-pi setup profiles-init [--force | --merge] [--dry-run] Seed ~/.idu/profiles.json with the default fleet");
