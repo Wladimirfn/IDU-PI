@@ -22,9 +22,9 @@ Objective: `idu-pi fleet test-model` grades a candidate against the model alread
 
 ## Tasks
 - [x] T1 (S7): fix OpenCode credentials in the benchmark sandbox. Route: explore-1 mapped it, then inline. Risk: item 2 (credentials), independent verifier pending.
-- [ ] T2 (S4): plan economics module (prices, dated limits table, plan share). Route: TBD.
-- [ ] T3 (S3, S5): result history store and worker-guard log check. Route: TBD.
-- [ ] T4 (S1, S2, S6): comparison against the incumbent, text table, verdict, JSON, TUI. Route: TBD.
+- [x] T2 (S4): plan economics module. Route: delegated to work-1 (parallel with T3). Commit 808cc30.
+- [x] T3 (S3, S5): history store and guard scan. Route: delegated to work-3 (parallel with T2); parent fixed a missed prefix assignment, OpenCode part.state.input events and quote-aware splitting. Commit 8281035.
+- [ ] T4 (S1, S2, S6): comparison against the incumbent, text table, verdict, JSON, TUI. Route: delegated to work-1 (context backstop).
 - [ ] T5: README and help text.
 
 ## Log
@@ -32,3 +32,5 @@ Objective: `idu-pi fleet test-model` grades a candidate against the model alread
 - L2: Evidence. The work-1..3 trial and the glm-5.3-flash trial (Engram fleet/work-slot-writer-trial, fleet/opencode-go-plan-economics). OpenCode Go bills a dollar allowance at list price with per-model monthly limits (20% per 5 hours, 50% per week). On the same task GLM matched DeepSeek's quality at about 7x the plan cost.
 - L3: Before starting, PR #749 was merged (Command Code key mismatch) and work-3 was set back to opencode-go/deepseek-v4.1-flash.
 - L4: T1 evidence. explore-1 found that OpenCode 2.4.6 keeps credentials in the opencode.db `credential` table and imports auth.json only once. The fix pipes `opencode auth export <provider>` into `opencode auth import` in the sandbox through stdin, sets OPENCODE_DB inside the sandbox and adds `--standalone`. Real check: `fleet test-model --model opencode-go/deepseek-v4.1-flash --role Trabajo --harnesses opencode` resolved 2/2 with regressions clean and score 88.33 in 138s (before the fix: score 10, "This API key has expired"). Suite: 590 pass, 1 skipped, 0 fail.
+- L5: The T1 verifier (audit-5) raised two blockers: unseeded providerless cells, and a credential DB that could survive cleanup. Both fixed in 51245d5; recheck pending.
+- L6: Assumption for S6: `--apply-to` applies only when the verdict favors the candidate (or when there is no incumbent to compare); `--force-apply` overrides. Today --apply-to applies any clean pass, which would have swapped DeepSeek for GLM at 7x the plan cost.
