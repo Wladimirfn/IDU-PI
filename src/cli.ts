@@ -1149,6 +1149,7 @@ async function main(): Promise<void> {
 				installFleetCoreBlock,
 				installFleetCoreBlockEverywhere,
 				removeFleetCoreBlock,
+				removeFleetCoreBlockEverywhere,
 				renderFleetCoreBlock,
 				resolveCoreTargetPath,
 			} = await import("./core-protocol.js");
@@ -1200,8 +1201,23 @@ async function main(): Promise<void> {
 				}
 				break;
 			}
+			if (targetLower === "all" && sub === "remove") {
+				const results = removeFleetCoreBlockEverywhere(undefined, { dryRun, backup });
+				if (asJson) {
+					console.log(JSON.stringify(results, null, 2));
+				} else {
+					for (const r of results) {
+						console.log(
+							`${dryRun ? "[dry-run] " : ""}${r.target.padEnd(12)} ${r.action.padEnd(9)} ${r.targetPath}${r.backupPath ? ` (backup: ${r.backupPath})` : ""}`,
+						);
+					}
+				}
+				break;
+			}
 			if (targetLower === "all" || targetLower === "installed") {
-				console.error("--target all works with `core install` and `core status`; --target installed with `core install` only.");
+				console.error(
+					"--target all works with `core install`, `core status` and `core remove`; --target installed with `core install` only.",
+				);
 				process.exit(1);
 			}
 			const targetPath = resolveCoreTargetPath(targetArg);
@@ -1240,6 +1256,9 @@ async function main(): Promise<void> {
 			}
 			console.error(
 				"Usage: idu-pi core <print|status|install|remove> [--target claude|opencode|antigravity|gemini|pi|gentle-shell|codex|qwen|kimi|commandcode|mcode|all|installed|<path>] [--dry-run] [--no-backup] [--json]",
+			);
+			console.error(
+				"--target all works with `core install`, `core status` and `core remove`; --target installed with `core install` only.",
 			);
 			process.exit(1);
 		}
@@ -1595,7 +1614,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi preflight <request> [--cwd <dir>]   Run preflight safety check");
 	out("  idu-pi preflight <r> --expected-files <a,b>  Declare expected blast radius");
 	out("  idu-pi arbitrate --option <id:desc> ...    Autonomous task decision via Kev/Jev");
-	out("  idu-pi core <print|status|install|remove> [--target <harness>|all|installed|<path>] [--dry-run] Lightweight <=1 KB fleet core block, kept at the top of the file (all: every CLI found; installed: refresh existing blocks)");
+	out("  idu-pi core <print|status|install|remove> [--target <harness>|all|installed|<path>] [--dry-run] Lightweight <=1 KB fleet core block, kept at the top of the file (all: install/status/remove across every CLI found; installed: install-only refresh of existing blocks)");
 	out('  idu-pi brief --task "<goal>" [--role work|explore|audit|arch|eco] [--odd <file>|--auto-odd] [--files <a,b>] [--tests "<cmd>"]');
 	out("  idu-pi setup mcp-init [--force] [--dry-run]  Write idu-pi into Pi's ~/.pi/agent/mcp.json");
 	out("  idu-pi setup profiles-init [--force | --merge] [--dry-run] Seed ~/.idu/profiles.json with the default fleet");

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -35,6 +35,7 @@ import {
 	installFleetCoreBlock,
 	installFleetCoreBlockEverywhere,
 	removeFleetCoreBlock,
+	removeFleetCoreBlockEverywhere,
 	renderFleetCoreBlock,
 	resolveCoreTargetPath,
 } from "../src/core-protocol.js";
@@ -363,6 +364,110 @@ test("installFleetCoreBlockEverywhere installs only for harnesses present on the
 		assert.equal(refreshed.claude.action, "moved");
 		assert.equal(refreshed.codex.action, "skipped", "a file without the block is not touched");
 		assert.equal(readFileSync(join(home, ".codex", "AGENTS.md"), "utf8"), "# Codex rules\n");
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("removeFleetCoreBlockEverywhere removes the block with backup, skips files without it, and never creates files", () => {
+	const block = renderFleetCoreBlock();
+	const home = mkdtempSync(join(tmpdir(), "idu-core-remove-all-"));
+	try {
+		mkdirSync(join(home, ".claude"), { recursive: true });
+		const claudePath = join(home, ".claude", "CLAUDE.md");
+		const claudeOriginal = `${block}\n\n# Mine\nKeep me.\n`;
+		writeFileSync(claudePath, claudeOriginal, "utf8");
+		mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+		writeFileSync(join(home, ".pi", "agent", "AGENTS.md"), `${block}\n`, "utf8");
+		// A file that exists without the block must stay byte-identical, with no backup.
+		mkdirSync(join(home, ".codex"), { recursive: true });
+		const codexPath = join(home, ".codex", "AGENTS.md");
+		writeFileSync(codexPath, "# Codex rules\nNo block here.\n", "utf8");
+
+		const results = removeFleetCoreBlockEverywhere(home, { now: () => 1_700_000_000_000 });
+		const byTarget = Object.fromEntries(results.map((r) => [r.target, r]));
+
+		assert.equal(
+			new Set(results.map((r) => r.targetPath)).size,
+			results.length,
+			"aliases that share a file are visited once",
+		);
+		assert.equal(byTarget.claude.action, "removed");
+		assert.ok(byTarget.claude.backupPath && existsSync(byTarget.claude.backupPath));
+		assert.equal(readFileSync(byTarget.claude.backupPath!, "utf8"), claudeOriginal, "backup keeps the pre-removal bytes");
+		assert.equal(readFileSync(claudePath, "utf8"), "# Mine\nKeep me.\n");
+		assert.equal(byTarget.pi.action, "removed");
+		assert.equal(byTarget["gentle-shell"], undefined, "later aliases of the same path are not listed");
+		assert.equal(byTarget.gemini, undefined, "later aliases of the same path are not listed");
+		assert.equal(readFileSync(join(home, ".pi", "agent", "AGENTS.md"), "utf8"), "");
+		assert.equal(byTarget.codex.action, "skipped");
+		assert.equal(byTarget.codex.backupPath, null);
+		assert.equal(readFileSync(codexPath, "utf8"), "# Codex rules\nNo block here.\n");
+		assert.ok(!existsSync(join(home, ".gemini")), "skipping must not create a missing harness directory");
+		assert.ok(!existsSync(join(home, ".qwen")), "skipping must not create a missing harness directory");
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("removeFleetCoreBlockEverywhere --dry-run reports removals without writing or backing up", () => {
+	const block = renderFleetCoreBlock();
+	const home = mkdtempSync(join(tmpdir(), "idu-core-remove-dry-"));
+	try {
+		mkdirSync(join(home, ".claude"), { recursive: true });
+		const target = join(home, ".claude", "CLAUDE.md");
+		const original = `${block}\n\n# Mine\nKeep me.\n`;
+		writeFileSync(target, original, "utf8");
+
+		const results = removeFleetCoreBlockEverywhere(home, { dryRun: true });
+		const claude = results.find((r) => r.target === "claude");
+		assert.ok(claude);
+		assert.equal(claude!.action, "removed", "dry-run reports what would change");
+		assert.equal(claude!.backupPath, null);
+		assert.equal(readFileSync(target, "utf8"), original, "dry-run must not write");
+		assert.deepEqual(
+			readdirSync(join(home, ".claude")).filter((name) => name.includes(".bak-idu-core-")),
+			[],
+			"dry-run must not create a backup",
+		);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("core remove --target all wires the CLI to the everywhere helper and keeps --target installed install-only", () => {
+	const block = renderFleetCoreBlock();
+	const home = mkdtempSync(join(tmpdir(), "idu-core-remove-cli-"));
+	try {
+		mkdirSync(join(home, ".claude"), { recursive: true });
+		const target = join(home, ".claude", "CLAUDE.md");
+		writeFileSync(target, `${block}\n\n# Mine\nKeep me.\n`, "utf8");
+		const cliPath = resolve(process.cwd(), "dist", "src", "cli.js");
+		const runCli = (args: string[]) =>
+			spawnSync(process.execPath, [cliPath, ...args], {
+				env: { ...process.env, HOME: home, USERPROFILE: home },
+				encoding: "utf8",
+				timeout: 30_000,
+				windowsHide: true,
+			});
+
+		const dry = runCli(["core", "remove", "--target", "all", "--dry-run"]);
+		assert.equal(dry.status, 0, dry.stderr);
+		assert.match(dry.stdout, /^\[dry-run\] claude\s+removed\s+/m, `unexpected dry-run output: ${dry.stdout}`);
+		assert.ok(readFileSync(target, "utf8").includes(IDU_FLEET_BLOCK_START), "dry-run must not remove the block");
+
+		const removed = runCli(["core", "remove", "--target", "all", "--json"]);
+		assert.equal(removed.status, 0, removed.stderr);
+		const parsed = JSON.parse(removed.stdout) as Array<{ target: string; action: string }>;
+		assert.equal(parsed.find((r) => r.target === "claude")?.action, "removed");
+		assert.equal(readFileSync(target, "utf8"), "# Mine\nKeep me.\n");
+
+		const bad = runCli(["core", "status", "--target", "installed"]);
+		assert.equal(bad.status, 1);
+		assert.ok(
+			bad.stderr.includes("`core install`, `core status` and `core remove`"),
+			`unexpected error: ${bad.stderr}`,
+		);
 	} finally {
 		rmSync(home, { recursive: true, force: true });
 	}
