@@ -383,17 +383,25 @@ function seedOpenCodeCredentials(
  */
 export function removeSeededCredentialStore(
 	dbPath: string | undefined,
-	opts: { remove?: (path: string) => void; warn?: (message: string) => void } = {},
+	opts: { remove?: (path: string) => void; warn?: (message: string) => void; attempts?: number; sleep?: (ms: number) => void } = {},
 ): boolean {
 	if (!dbPath) return true;
-	const remove = opts.remove ?? ((p: string) => rmSync(p, { force: true, maxRetries: 6, retryDelay: 250 }));
+	// rmSync ignores maxRetries/retryDelay for plain files (they need recursive:true),
+	// so a transient Windows lock (EBUSY/EPERM) is retried here explicitly.
+	const remove = opts.remove ?? ((p: string) => rmSync(p, { force: true }));
+	const attempts = opts.attempts ?? 6;
+	const sleep = opts.sleep ?? ((ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms));
 	const warn = opts.warn ?? ((m: string) => console.error(m));
 	const leftovers: string[] = [];
 	for (const p of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
-		try {
-			remove(p);
-		} catch {
-			// Checked below.
+		for (let attempt = 1; attempt <= attempts; attempt += 1) {
+			try {
+				remove(p);
+			} catch {
+				// Checked below.
+			}
+			if (!existsSync(p)) break;
+			if (attempt < attempts) sleep(250);
 		}
 		if (existsSync(p)) leftovers.push(p);
 	}

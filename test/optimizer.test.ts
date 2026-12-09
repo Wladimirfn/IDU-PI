@@ -1130,6 +1130,27 @@ test("removeSeededCredentialStore deletes the sandbox credential database and wa
 		});
 		assert.equal(locked, false);
 		assert.equal(warnings.length, 1);
+
+		// A transient lock (EBUSY twice, then free) is retried and leaves nothing behind.
+		const transientDb = join(root, "transient.db");
+		writeFileSync(transientDb, "secret", "utf8");
+		let busy = 2;
+		const sleeps: number[] = [];
+		const transient = removeSeededCredentialStore(transientDb, {
+			warn: (m) => warnings.push(m),
+			sleep: (ms) => sleeps.push(ms),
+			remove: (p) => {
+				if (p === transientDb && busy > 0) {
+					busy -= 1;
+					throw new Error("EBUSY: resource busy or locked");
+				}
+				rmSync(p, { force: true });
+			},
+		});
+		assert.equal(transient, true);
+		assert.equal(existsSync(transientDb), false);
+		assert.equal(sleeps.length, 2);
+		assert.equal(warnings.length, 1);
 		assert.ok(warnings[0].includes(db));
 		assert.match(warnings[0], /credentials/i);
 	} finally {
