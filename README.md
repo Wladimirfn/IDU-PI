@@ -124,6 +124,7 @@ da prioridad y delega con sus subagentes nativos en vez de `idu_delegate`. El bl
 ```bash
 idu-pi core status --target all      # por archivo: installed, atTop, upToDate
 idu-pi core install --target all     # instala o sube el bloque en cada CLI instalado (con respaldo .bak-idu-core-*)
+idu-pi core remove --target all      # lo quita de cada archivo que lo tenga; los que no lo tienen quedan intactos
 idu-pi core install --target codex   # un solo CLI; también acepta una ruta
 idu-pi core remove --target claude   # lo quita, dejando el resto del archivo intacto
 ```
@@ -132,6 +133,11 @@ idu-pi core remove --target claude   # lo quita, dejando el resto del archivo in
 y nunca crea la carpeta de un CLI que no está. `idu-pi update --idupi` refresca el bloque solo donde ya estaba
 (`core install --target installed`), así que tras actualizar idu-pi el texto nuevo llega solo. Si otro
 instalador lo empuja hacia abajo, `core status` lo marca `upToDate=false` y `core install` lo vuelve a subir.
+
+`remove --target all` recorre todos los archivos de la tabla y quita el bloque solo donde está: un archivo
+sin bloque ni se escribe ni recibe respaldo, y nunca se crea la carpeta de un CLI ausente. Cada archivo
+modificado deja un respaldo `.bak-idu-core-*` (salvo `--no-backup`). `--dry-run` informa `removed` en los
+archivos que cambiarían sin escribir nada, y `--json` imprime el arreglo de resultados.
 
 ### Conectar el servidor MCP
 
