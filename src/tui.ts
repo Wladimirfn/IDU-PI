@@ -19,6 +19,9 @@ import { CrossCliProcessManager } from "./process-manager.js";
 import { buildMachineStatusSnapshot, type MachineStatusSnapshot } from "./ecosystem/status.js";
 import { startDiskMapServer, type RunningDiskMapServer } from "./ecosystem/disk/map.js";
 import { canonicalHarnessName } from "./session-policy.js";
+import { formatModelPerformanceLines, summarizeModelPerformance, type ModelPerformanceSummary } from "./optimizer/model-performance.js";
+import { loadModelsDevJson } from "./optimizer/plan-economics.js";
+import { readModelTestRecords } from "./optimizer/test-history.js";
 import {
 	runCreateAgentAction,
 	runDeleteAgentAction,
@@ -85,6 +88,8 @@ export interface AgentEntry {
 	commandPreview: string;
 	description: string;
 	rawProfile?: IduProfile;
+	/** Stored `fleet test-model` results for this slot's model: score per CLI, list price, plan share. */
+	performance?: ModelPerformanceSummary;
 }
 
 export interface AgentTuiSnapshot {
@@ -232,6 +237,9 @@ export function buildAgentTuiSnapshot(params: {
 	} = params;
 
 	const cliByName = new Map(capabilities.installedClis.map((c) => [c.name.toLowerCase(), c]));
+	const testRecords = readModelTestRecords({ iduHome });
+	// Parse the price catalog once per snapshot, and only when there are results to price.
+	const modelsDevJson = testRecords.length > 0 ? loadModelsDevJson({ iduHome, homeDir: cliHomeDir }) : null;
 	const agents: AgentEntry[] = Object.entries(capabilities.profiles).map(([name, profile]) => {
 		const canonical = canonicalHarnessName(profile.harness.trim().toLowerCase());
 		const cliInfo = cliByName.get(canonical) ?? cliByName.get(profile.harness.trim().toLowerCase());
@@ -266,6 +274,7 @@ export function buildAgentTuiSnapshot(params: {
 			commandPreview: formatCommandPreview(profile, config),
 			description: profile.description?.trim() || "(sin descripción)",
 			rawProfile: profile,
+			performance: summarizeModelPerformance(modelDisplay, { iduHome, homeDir: cliHomeDir, records: testRecords, modelsDevJson }),
 		};
 	});
 
@@ -769,6 +778,13 @@ function buildInspectorLines(agent: AgentEntry | undefined, width: number, useCo
 		`${c(ANSI_DIM, "Permisos:")}   ${permState}  ·  streams: ${agent.streams ? "sí" : "no"}`,
 		`${c(ANSI_DIM, "Timeouts:")}   ${agent.timeoutLabel}`,
 		"",
+		...(agent.performance
+			? [
+					c(ANSI_DIM, "Rendimiento por terminal (último test):"),
+					...formatModelPerformanceLines(agent.performance, agent.canonicalHarness).flatMap((l) => wrapText(l, width - 2).map((w) => `  ${w}`)),
+					"",
+				]
+			: []),
 		c(ANSI_DIM, "Comando real:"),
 		...wrapText(agent.commandPreview, width - 2).map((l) => `  ${c(ANSI_CYAN, l)}`),
 		"",

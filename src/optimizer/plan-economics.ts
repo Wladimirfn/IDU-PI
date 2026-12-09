@@ -264,6 +264,15 @@ function findCommandCodePrice(modelId: string, homeDir: string): ModelPrice | nu
  *   fresh `<iduHome>/cache/models-dev.json`, else OpenCode's own cache.
  * - Unknown models resolve to null.
  */
+/**
+ * The models.dev catalog lookupModelPrice would read (fresh IDU cache, else the
+ * OpenCode cache), parsed once so callers pricing many models can pass it back
+ * as `modelsDevJson`. Null when neither cache exists.
+ */
+export function loadModelsDevJson(opts: { homeDir?: string; iduHome?: string; now?: () => number } = {}): unknown {
+	return selectModelsDevJson(undefined, opts.iduHome ?? getIduHome(), opts.homeDir ?? homedir(), opts.now ?? Date.now);
+}
+
 export function lookupModelPrice(
 	profileModel: string,
 	opts: { homeDir?: string; iduHome?: string; modelsDevJson?: unknown; now?: () => number } = {},
