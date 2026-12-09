@@ -21,11 +21,11 @@ Objective: `idu-pi fleet test-model` grades a candidate against the model alread
 - S7: `fleet test-model` must work for OpenCode Go: the benchmark sandbox must not use the stale `~/.local/share/opencode/auth.json` (live credentials are in `opencode.db`); today every opencode-go cell fails with "This API key has expired".
 
 ## Tasks
-- [x] T1 (S7): fix OpenCode credentials in the benchmark sandbox. Route: explore-1 mapped it, then inline. Risk: item 2 (credentials), independent verifier pending.
+- [x] T1 (S7): fix OpenCode credentials in the benchmark sandbox. Route: explore-1 mapped it, then inline. Risk: item 2 (credentials). Commits 023064d, 51245d5, 4f8e07b; audit-5 verified FIXED after two correction batches.
 - [x] T2 (S4): plan economics module. Route: delegated to work-1 (parallel with T3). Commit 808cc30.
 - [x] T3 (S3, S5): history store and guard scan. Route: delegated to work-3 (parallel with T2); parent fixed a missed prefix assignment, OpenCode part.state.input events and quote-aware splitting. Commit 8281035.
-- [ ] T4 (S1, S2, S6): comparison against the incumbent, text table, verdict, JSON, TUI. Route: delegated to work-1 (context backstop).
-- [ ] T5: README and help text.
+- [x] T4 (S1, S2, S6): comparison, verdict, JSON, TUI. Route: delegated to work-1 (context backstop); parent made guard breaks disqualify a clean pass. Commit c41617f.
+- [x] T5: README and help text. Route: inline. Commit 028f8fd (help text in c41617f).
 
 ## Log
 - L1 (user, 2026-12-09, verbatim): "esta es la comparacion en los test que necesitamos agrgar por que ya nos da una nota nos faltava justo esto [table] , si mergea . es portante esto y compare con el modelo que estaba anterior al momento de generer ek test mas el retsultado anterior pero ejemplo cuando te digo necesito que asigenes los mejores modelos mas vartaos y mejor caldia dcomo ejemplo peudas tener o otros agente spuedan tener un mejor criterio al igual que el usurio que va a cambiarlo manual"
@@ -34,3 +34,4 @@ Objective: `idu-pi fleet test-model` grades a candidate against the model alread
 - L4: T1 evidence. explore-1 found that OpenCode 2.4.6 keeps credentials in the opencode.db `credential` table and imports auth.json only once. The fix pipes `opencode auth export <provider>` into `opencode auth import` in the sandbox through stdin, sets OPENCODE_DB inside the sandbox and adds `--standalone`. Real check: `fleet test-model --model opencode-go/deepseek-v4.1-flash --role Trabajo --harnesses opencode` resolved 2/2 with regressions clean and score 88.33 in 138s (before the fix: score 10, "This API key has expired"). Suite: 590 pass, 1 skipped, 0 fail.
 - L5: The T1 verifier (audit-5) raised two blockers: unseeded providerless cells, and a credential DB that could survive cleanup. Both fixed in 51245d5; recheck pending.
 - L6: Assumption for S6: `--apply-to` applies only when the verdict favors the candidate (or when there is no incumbent to compare); `--force-apply` overrides. Today --apply-to applies any clean pass, which would have swapped DeepSeek for GLM at 7x the plan cost.
+- L7: audit-5 recheck: providerless fixed; rmSync ignores retry options for files, so an explicit retry loop was added (4f8e07b); final recheck FIXED. T4 suite 633 pass / 0 fail. Real end-to-end run (GLM vs work-3 DeepSeek) pending.
