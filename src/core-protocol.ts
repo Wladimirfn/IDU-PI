@@ -29,15 +29,31 @@ export function renderFleetCoreBlock(): string {
 	].join("\n");
 }
 
+/**
+ * Global instruction file each maintained harness reads, relative to the home
+ * directory. Aliases that share a file (gemini/antigravity, pi/gentle-shell)
+ * point at the same path. Command Code and mcode document no global
+ * instruction file, so they have no entry.
+ */
+export const CORE_TARGETS: Record<string, string[]> = {
+	claude: [".claude", "CLAUDE.md"],
+	opencode: [".config", "opencode", "AGENTS.md"],
+	antigravity: [".gemini", "GEMINI.md"],
+	gemini: [".gemini", "GEMINI.md"],
+	pi: [".pi", "agent", "AGENTS.md"],
+	"gentle-shell": [".pi", "agent", "AGENTS.md"],
+	codex: [".codex", "AGENTS.md"],
+	qwen: [".qwen", "QWEN.md"],
+	kimi: [".kimi", "KIMI.md"],
+};
+
 export function resolveCoreTargetPath(
 	target: string = "claude",
 	homeDir: string = homedir(),
 ): string {
 	const cleaned = target.trim();
-	const lower = cleaned.toLowerCase();
-	if (lower === "claude") return join(homeDir, ".claude", "CLAUDE.md");
-	if (lower === "opencode") return join(homeDir, ".config", "opencode", "AGENTS.md");
-	return resolve(cleaned);
+	const known = CORE_TARGETS[cleaned.toLowerCase()];
+	return known ? join(homeDir, ...known) : resolve(cleaned);
 }
 
 // A block never spans another start marker: an orphan start marker (no end)
@@ -166,6 +182,39 @@ export function installFleetCoreBlock(
 	}
 
 	return { targetPath, action, dryRun, backupPath, blockBytes };
+}
+
+export interface CoreTargetInstallResult {
+	target: string;
+	targetPath: string;
+	/** skipped: the harness is not installed (its home directory does not exist). */
+	action: CoreInstallResult["action"] | "skipped";
+	backupPath: string | null;
+}
+
+/**
+ * Installs the block for every harness in CORE_TARGETS that is present on the
+ * machine: the file exists, or the harness's own directory exists. A harness
+ * that is not installed is skipped, and its directory is never created.
+ */
+export function installFleetCoreBlockEverywhere(
+	homeDir: string = homedir(),
+	options: { dryRun?: boolean; backup?: boolean; now?: () => number } = {},
+): CoreTargetInstallResult[] {
+	const results: CoreTargetInstallResult[] = [];
+	const seen = new Set<string>();
+	for (const target of Object.keys(CORE_TARGETS)) {
+		const targetPath = resolveCoreTargetPath(target, homeDir);
+		if (seen.has(targetPath)) continue;
+		seen.add(targetPath);
+		if (!existsSync(targetPath) && !existsSync(dirname(targetPath))) {
+			results.push({ target, targetPath, action: "skipped", backupPath: null });
+			continue;
+		}
+		const res = installFleetCoreBlock(targetPath, options);
+		results.push({ target, targetPath, action: res.action, backupPath: res.backupPath });
+	}
+	return results;
 }
 
 export interface CoreRemoveResult {

@@ -33,8 +33,10 @@ import {
 	IDU_FLEET_MAX_BYTES,
 	inspectFleetCoreBlock,
 	installFleetCoreBlock,
+	installFleetCoreBlockEverywhere,
 	removeFleetCoreBlock,
 	renderFleetCoreBlock,
+	resolveCoreTargetPath,
 } from "../src/core-protocol.js";
 import { buildWorkerBrief, findLatestOddTask } from "../src/brief.js";
 import type { IduConfig, IduProfile } from "../src/types.js";
@@ -305,6 +307,48 @@ test("inspectFleetCoreBlock reports duplicated blocks as stale, matching what in
 		assert.equal(inspectFleetCoreBlock(target).upToDate, true);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("resolveCoreTargetPath knows the global instruction file of every maintained harness", () => {
+	const home = join(tmpdir(), "idu-core-home");
+	assert.equal(resolveCoreTargetPath("claude", home), join(home, ".claude", "CLAUDE.md"));
+	assert.equal(resolveCoreTargetPath("opencode", home), join(home, ".config", "opencode", "AGENTS.md"));
+	assert.equal(resolveCoreTargetPath("antigravity", home), join(home, ".gemini", "GEMINI.md"));
+	assert.equal(resolveCoreTargetPath("gemini", home), join(home, ".gemini", "GEMINI.md"));
+	assert.equal(resolveCoreTargetPath("pi", home), join(home, ".pi", "agent", "AGENTS.md"));
+	assert.equal(resolveCoreTargetPath("gentle-shell", home), join(home, ".pi", "agent", "AGENTS.md"));
+	assert.equal(resolveCoreTargetPath("codex", home), join(home, ".codex", "AGENTS.md"));
+	assert.equal(resolveCoreTargetPath("qwen", home), join(home, ".qwen", "QWEN.md"));
+	assert.equal(resolveCoreTargetPath("kimi", home), join(home, ".kimi", "KIMI.md"));
+	// A path that is not a harness name stays a path.
+	assert.equal(resolveCoreTargetPath("./custom.md", home), resolve("./custom.md"));
+});
+
+test("installFleetCoreBlockEverywhere installs only for harnesses present on the machine", () => {
+	const block = renderFleetCoreBlock();
+	const home = mkdtempSync(join(tmpdir(), "idu-core-all-"));
+	try {
+		mkdirSync(join(home, ".claude"), { recursive: true });
+		writeFileSync(join(home, ".claude", "CLAUDE.md"), "# Mine\n", "utf8");
+		mkdirSync(join(home, ".pi", "agent"), { recursive: true }); // installed, no AGENTS.md yet
+
+		const results = installFleetCoreBlockEverywhere(home, { backup: false });
+		const byTarget = Object.fromEntries(results.map((r) => [r.target, r]));
+
+		assert.equal(byTarget.claude.action, "prepended");
+		assert.equal(byTarget.pi.action, "created", "an installed harness without the file gets one");
+		assert.equal(byTarget.codex.action, "skipped", "a harness that is not installed is left alone");
+		assert.ok(!existsSync(join(home, ".codex")), "skipping must not create the harness directory");
+		assert.ok(readFileSync(join(home, ".claude", "CLAUDE.md"), "utf8").startsWith(`${block}\n`));
+		assert.equal(readFileSync(join(home, ".pi", "agent", "AGENTS.md"), "utf8"), `${block}\n`);
+		// Aliases that share a file (gemini/antigravity, pi/gentle-shell) are visited once.
+		assert.equal(new Set(results.map((r) => r.targetPath)).size, results.length);
+
+		const again = installFleetCoreBlockEverywhere(home, { backup: false });
+		assert.ok(again.every((r) => r.action === "unchanged" || r.action === "skipped"));
+	} finally {
+		rmSync(home, { recursive: true, force: true });
 	}
 });
 

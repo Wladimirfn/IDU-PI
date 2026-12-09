@@ -1144,8 +1144,10 @@ async function main(): Promise<void> {
 
 		case "core": {
 			const {
+				CORE_TARGETS,
 				inspectFleetCoreBlock,
 				installFleetCoreBlock,
+				installFleetCoreBlockEverywhere,
 				removeFleetCoreBlock,
 				renderFleetCoreBlock,
 				resolveCoreTargetPath,
@@ -1167,6 +1169,35 @@ async function main(): Promise<void> {
 				break;
 			}
 
+			if (targetArg.toLowerCase() === "all" && sub === "install") {
+				const results = installFleetCoreBlockEverywhere(undefined, { dryRun, backup });
+				if (asJson) {
+					console.log(JSON.stringify(results, null, 2));
+				} else {
+					for (const r of results) {
+						console.log(
+							`${dryRun ? "[dry-run] " : ""}${r.target.padEnd(12)} ${r.action.padEnd(9)} ${r.targetPath}${r.backupPath ? ` (backup: ${r.backupPath})` : ""}`,
+						);
+					}
+				}
+				break;
+			}
+			if (targetArg.toLowerCase() === "all" && sub === "status") {
+				const paths = [...new Set(Object.keys(CORE_TARGETS).map((t) => resolveCoreTargetPath(t)))];
+				const infos = paths.map((p) => inspectFleetCoreBlock(p));
+				if (asJson) {
+					console.log(JSON.stringify(infos, null, 2));
+				} else {
+					for (const info of infos) {
+						console.log(`${info.targetPath} · exists=${info.exists} · installed=${info.installed} · atTop=${info.atTop} · upToDate=${info.upToDate}`);
+					}
+				}
+				break;
+			}
+			if (targetArg.toLowerCase() === "all") {
+				console.error("--target all is supported by `core install` and `core status` only.");
+				process.exit(1);
+			}
 			const targetPath = resolveCoreTargetPath(targetArg);
 			if (sub === "status") {
 				const info = inspectFleetCoreBlock(targetPath);
@@ -1202,7 +1233,7 @@ async function main(): Promise<void> {
 				break;
 			}
 			console.error(
-				"Usage: idu-pi core <print|status|install|remove> [--target claude|opencode|<path>] [--dry-run] [--no-backup] [--json]",
+				"Usage: idu-pi core <print|status|install|remove> [--target claude|opencode|antigravity|gemini|pi|gentle-shell|codex|qwen|kimi|all|<path>] [--dry-run] [--no-backup] [--json]",
 			);
 			process.exit(1);
 		}
@@ -1558,7 +1589,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi preflight <request> [--cwd <dir>]   Run preflight safety check");
 	out("  idu-pi preflight <r> --expected-files <a,b>  Declare expected blast radius");
 	out("  idu-pi arbitrate --option <id:desc> ...    Autonomous task decision via Kev/Jev");
-	out("  idu-pi core <print|status|install|remove> [--target claude|opencode|<path>] [--dry-run] Lightweight <=1 KB fleet core block, kept at the top of the file");
+	out("  idu-pi core <print|status|install|remove> [--target <harness>|all|<path>] [--dry-run] Lightweight <=1 KB fleet core block, kept at the top of the file");
 	out('  idu-pi brief --task "<goal>" [--role work|explore|audit|arch|eco] [--odd <file>|--auto-odd] [--files <a,b>] [--tests "<cmd>"]');
 	out("  idu-pi setup mcp-init [--force] [--dry-run]  Write idu-pi into Pi's ~/.pi/agent/mcp.json");
 	out("  idu-pi setup profiles-init [--force | --merge] [--dry-run] Seed ~/.idu/profiles.json with the default fleet");
