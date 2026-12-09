@@ -10,6 +10,7 @@ import {
 import { writeJsonAtomic } from "./json-file.js";
 import { stripEffortVariantSuffix } from "./effort.js";
 import { canonicalHarnessName } from "./session-policy.js";
+import { readPingEvidence } from "./harness-ping-cache.js";
 import type {
 	FleetRegistry,
 	FleetSummary,
@@ -768,6 +769,12 @@ export function parseModelSpec(rawInput: string, fallbackProvider?: string | nul
 export interface HarnessCompatibilityOptions {
 	homeDir?: string;
 	env?: NodeJS.ProcessEnv;
+	/** Where the ping cache lives; defaults to IDU_HOME. */
+	iduHome?: string;
+	/** Clock for the ping cache TTL; tests inject it. */
+	now?: number;
+	/** Set false to ignore ping evidence and apply only the static rules. */
+	useEvidence?: boolean;
 }
 
 export interface FormattedHarnessProfileFields {
@@ -1081,12 +1088,51 @@ export interface HarnessCompatibilityInfo {
 	compatible: boolean;
 	available: boolean;
 	reason?: string;
+	/** ping: a real call decided it (see harness-ping-cache); rules: the static rules did. */
+	evidence?: "ping" | "rules";
+	/** When the deciding ping ran. */
+	checkedAt?: string;
+	/** The static rules rejected the pair and no ping has confirmed it either way. */
+	unverified?: boolean;
 }
 
+/**
+ * Fresh ping evidence wins over the static rules in both directions: a real
+ * call that worked proves the route, and one that failed disproves it. Without
+ * evidence the static rules decide, and a rejection is marked unverified so
+ * readers can offer `idu-pi fleet ping` instead of a flat INCOMPATIBLE.
+ */
 export function checkHarnessModelCompatibility(
 	rawHarness: string,
 	spec: ParsedModelSpec,
 	available = true,
+	options?: HarnessCompatibilityOptions,
+): HarnessCompatibilityInfo {
+	const byRules = checkHarnessModelCompatibilityByRules(rawHarness, spec, available, options);
+	if (options?.useEvidence !== false) {
+		const hit = readPingEvidence(byRules.harness, spec, { iduHome: options?.iduHome, now: options?.now });
+		if (hit) {
+			return hit.ok
+				? { harness: byRules.harness, compatible: true, available, evidence: "ping", checkedAt: hit.checkedAt }
+				: {
+						harness: byRules.harness,
+						compatible: false,
+						available,
+						reason: `el ping real falló: ${hit.reason ?? "sin detalle"}`,
+						evidence: "ping",
+						checkedAt: hit.checkedAt,
+					};
+		}
+	}
+	return byRules.compatible
+		? { ...byRules, evidence: "rules" }
+		: { ...byRules, evidence: "rules", unverified: true };
+}
+
+function checkHarnessModelCompatibilityByRules(
+	rawHarness: string,
+	spec: ParsedModelSpec,
+	available: boolean,
 	options?: HarnessCompatibilityOptions,
 ): HarnessCompatibilityInfo {
 	const harness = canonicalHarnessName(rawHarness.trim().toLowerCase());

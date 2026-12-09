@@ -680,7 +680,13 @@ async function pickTerminalManualFlow(
 	const items: Array<SelectItem<string>> = compatList.map((info) => {
 		const curMark = info.harness === params.currentHarness ? " (actual)" : "";
 		const availMark = info.available ? "CLI OK" : "no encontrado en PATH";
-		const statusText = !info.compatible ? `INCOMPATIBLE: ${info.reason}` : availMark;
+		const statusText = !info.compatible
+			? info.unverified
+				? `SIN VERIFICAR (regla): ${info.reason} · probalo con idu-pi fleet ping --model ${parsed.display}`
+				: `INCOMPATIBLE: ${info.reason}`
+			: info.evidence === "ping"
+				? `${availMark} · verificado por ping`
+				: availMark;
 		return {
 			label: `${info.harness}${curMark}`.padEnd(20),
 			detail: statusText,
@@ -772,7 +778,9 @@ export async function runEditModelAction(
 				label: `3. Mantener terminal actual (${agent.harness})`,
 				detail: currentCompat?.compatible
 					? "Actualiza modelo/esfuerzo y regenera la descripción"
-					: `Incompatible: ${currentCompat?.reason ?? "no soporta este proveedor"}`,
+					: currentCompat?.unverified
+						? `Sin verificar (regla): ${currentCompat.reason ?? "no soporta este proveedor"} · probalo con idu-pi fleet ping`
+						: `Incompatible: ${currentCompat?.reason ?? "no soporta este proveedor"}`,
 				disabled: !currentCompat?.compatible,
 				value: "keep",
 			},

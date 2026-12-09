@@ -24,6 +24,7 @@ import {
 	useFleet,
 	writeLocalFleetMarker,
 } from "./fleets.js";
+import { formatPingResults, pingHarnessModels } from "./harness-ping.js";
 import { formatTerminalTestMarkdown } from "./optimizer/index.js";
 import { formatModelTestComparison, testModelAcrossTerminals } from "./optimizer/runner.js";
 import type { ModelTerminalTestReport } from "./optimizer/types.js";
@@ -72,6 +73,7 @@ export function printFleetHelp(): void {
 			"  idu-pi fleet migrate [--fleet <name>] [--refresh-descriptions] [--json]",
 			"  idu-pi fleet set-agent <slot> [--model <m>] [--effort <level|default>] [--harness <h>] [--test-terminals] [--fleet <f>] [--role <r>] [--permissions <p>] [--json]",
 			"  idu-pi fleet test-model --model <m> [--effort <level>] [--role <r>] [--harnesses a,b] [--slot <slot>|--apply-to <slot>] [--no-incumbent-run] [--force-apply] [--fleet <f>] [--include-heavy] [--json]",
+			"  idu-pi fleet ping --model <m> [--harnesses a,b] [--refresh] [--json]   One real turn per installed terminal; the result decides compatibility (24 h if it works, 15 min if it fails)",
 		].join("\n"),
 	);
 }
@@ -199,6 +201,36 @@ export async function runFleetCli(args: string[]): Promise<void> {
 					console.log(`  ${r.from} -> ${r.to}`);
 				}
 			}
+			return;
+		}
+
+		case "ping": {
+			const modelInput = flagValue(args, "--model");
+			if (!modelInput) {
+				console.error("Uso: idu-pi fleet ping --model <provider/model> [--harnesses a,b] [--refresh] [--json]");
+				process.exit(1);
+			}
+			parseModelSpec(modelInput);
+			const cfg = loadIduConfig();
+			const requested = csvFlagValues(args, "--harnesses");
+			const harnesses = requested?.length
+				? requested
+				: Object.entries(cfg.clis)
+						.filter(([, def]) => checkCliAvailable(def.command))
+						.map(([name]) => name);
+			if (harnesses.length === 0) {
+				console.error("No hay terminales instaladas para probar.");
+				process.exit(1);
+			}
+			const results = await pingHarnessModels(modelInput, harnesses, {
+				config: cfg,
+				refresh: args.includes("--refresh"),
+			});
+			if (asJson) {
+				console.log(JSON.stringify(results, null, 2));
+				return;
+			}
+			console.log(formatPingResults(results, Date.now()));
 			return;
 		}
 
@@ -396,7 +428,11 @@ export async function runFleetCli(args: string[]): Promise<void> {
 			const avail = cliDef ? checkCliAvailable(cliDef.command) : true;
 			const compat = checkHarnessModelCompatibility(targetHarness, parsed, avail, { homeDir: hostHome });
 			if (!compat.compatible) {
-				console.error(`Terminal "${targetHarness}" incompatible con "${parsed.display}": ${compat.reason}`);
+				console.error(
+					compat.unverified
+						? `Terminal "${targetHarness}" sin verificar para "${parsed.display}": ${(compat.reason ?? "").replace(/\.$/, "")}. Probalo con: idu-pi fleet ping --model ${parsed.display} --harnesses ${targetHarness}`
+						: `Terminal "${targetHarness}" incompatible con "${parsed.display}": ${compat.reason}`,
+				);
 				process.exit(1);
 			}
 
@@ -446,6 +482,9 @@ export async function runFleetCli(args: string[]): Promise<void> {
 			} else {
 				console.log(`Actualizado "${saved.slotName}" en perfil "${saved.fleetName}" -> ${formatted.harness} · ${parsed.display}${saveEffort ? ` · effort=${saveEffort}` : ""}`);
 				console.log(`Descripción: ${description}`);
+				if (compat.evidence === "ping") {
+					console.log(`Compatibilidad verificada por ping real (${compat.checkedAt}).`);
+				}
 			}
 			return;
 		}
