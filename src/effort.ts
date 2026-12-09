@@ -479,6 +479,57 @@ function safeParseEffort(value: unknown): ReasoningEffort | undefined {
 }
 
 /**
+ * Finds `models.<model>.thinking` under the given provider key in a MiniMax Code
+ * `config.yaml`, by indentation (no YAML dependency). Returns its `defaultEffort`
+ * and the `effortOptions` that are real levels ("default" is not one).
+ */
+function readMcodeModelThinking(
+	raw: string,
+	provider: string,
+	model: string,
+): { defaultEffort?: string; options: ReasoningEffort[] } | undefined {
+	if (!model) return undefined;
+	const unquote = (s: string) => s.trim().replace(/^["']|["']$/g, "");
+	const stack: Array<{ indent: number; key: string }> = [];
+	let found: { defaultEffort?: string; options: ReasoningEffort[] } | undefined;
+	const inTarget = (keys: string[]) => {
+		// keys = [..., provider, "models", model, "thinking", <field>]
+		const n = keys.length;
+		return (
+			n >= 4 &&
+			keys[n - 2] === "thinking" &&
+			keys[n - 3].toLowerCase() === model.toLowerCase() &&
+			keys[n - 4] === "models" &&
+			(!provider || keys[n - 5]?.toLowerCase() === provider)
+		);
+	};
+	for (const line of raw.split(/\r?\n/)) {
+		if (!line.trim() || line.trimStart().startsWith("#")) continue;
+		const indent = line.length - line.trimStart().length;
+		const item = line.match(/^\s*-\s*(.+?)\s*$/);
+		if (item) {
+			const keys = stack.map((s) => s.key);
+			if (keys[keys.length - 1] === "effortOptions" && inTarget(keys)) {
+				found ??= { options: [] };
+				const level = safeParseEffort(unquote(item[1]));
+				if (level && !found.options.includes(level)) found.options.push(level);
+			}
+			continue;
+		}
+		const kv = line.match(/^\s*([^:#]+?):\s*(.*?)\s*$/);
+		if (!kv) continue;
+		while (stack.length > 0 && stack[stack.length - 1].indent >= indent) stack.pop();
+		stack.push({ indent, key: unquote(kv[1]) });
+		const keys = stack.map((s) => s.key);
+		if (keys[keys.length - 1] === "defaultEffort" && inTarget(keys)) {
+			found ??= { options: [] };
+			found.defaultEffort = unquote(kv[2]);
+		}
+	}
+	return found;
+}
+
+/**
  * Inspects local CLI config files under `homeDir` to surface the actual fallback
  * effort that runs when an `IduProfile` does not specify an explicit `effort`.
  */
@@ -584,14 +635,28 @@ export function readCliDefaultEffort(
 			return { source: "~/.config/opencode", advertisedLevels };
 		}
 		case "mcode": {
-			const yamlPath = join(homeDir, ".mcode", "config.yaml");
-			if (!existsSync(yamlPath)) return { source: "~/.mcode/config.yaml" };
+			// MiniMax Code keeps its data dir in ~/.minimax (not ~/.mcode), and effort
+			// is per model: <provider|custom_provider>.<id>.models.<model>.thinking.defaultEffort.
+			const source = "~/.minimax/config.yaml";
+			const yamlPath = join(homeDir, ".minimax", "config.yaml");
+			if (!existsSync(yamlPath)) return { source };
 			try {
 				const raw = readFileSync(yamlPath, "utf8");
-				const m = raw.match(/^\s*(?:reasoningEffort|effort)\s*:\s*["']?([a-zA-Z0-9_-]+)["']?/m);
-				return { effort: safeParseEffort(m?.[1]), source: "~/.mcode/config.yaml" };
+				let [prov, model] = [provider, modelId];
+				if (!model || model === "default") {
+					const dm = raw.match(/^defaultModel:\s*["']?([^"'\s#]+)/m)?.[1]?.replace(/^custom_provider:/i, "") ?? "";
+					const cut = dm.indexOf("/");
+					[prov, model] = cut !== -1 ? [dm.slice(0, cut).toLowerCase(), dm.slice(cut + 1)] : ["", dm];
+				}
+				const thinking = readMcodeModelThinking(raw, prov, stripEffortVariantSuffix(model).model);
+				if (!thinking) return { source };
+				return {
+					effort: safeParseEffort(thinking.defaultEffort),
+					source,
+					...(thinking.options.length > 0 ? { advertisedLevels: thinking.options } : {}),
+				};
 			} catch {
-				return { source: "~/.mcode/config.yaml" };
+				return { source };
 			}
 		}
 		default:

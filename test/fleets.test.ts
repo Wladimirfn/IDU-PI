@@ -644,6 +644,68 @@ test("inspectProfileEffort reads local CLI default configs, #variant suffixes, a
 	}
 });
 
+test("inspectProfileEffort reads MiniMax Code per-model defaultEffort from ~/.minimax/config.yaml", () => {
+	const fakeHome = mkdtempSync(join(tmpdir(), "idu-effort-mcode-"));
+	try {
+		mkdirSync(join(fakeHome, ".minimax"), { recursive: true });
+		// Shape of a real mcode config: effort lives per model, under provider or custom_provider.
+		writeFileSync(
+			join(fakeHome, ".minimax", "config.yaml"),
+			[
+				"logLevel: info",
+				"provider:",
+				"  minimax:",
+				"    models:",
+				"      MiniMax-M3:",
+				"        thinking:",
+				"          effortOptions:",
+				"            - default",
+				"            - low",
+				"            - high",
+				"          defaultEffort: default",
+				"defaultModel: custom_provider:nan/mimo-v2.6-flash",
+				"custom_provider:",
+				"  nan:",
+				"    name: nan",
+				"    models:",
+				"      glm5.3-flash:",
+				"        thinking:",
+				"          effortOptions:",
+				"            - low",
+				"            - max",
+				"          defaultEffort: max",
+				"      mimo-v2.6-flash:",
+				"        thinking:",
+				"          effortOptions:",
+				"            - low",
+				"            - medium",
+				"            - high",
+				"          defaultEffort: high",
+				"",
+			].join("\n"),
+			"utf8",
+		);
+
+		// Explicit model: that model's own defaultEffort and advertised levels.
+		const glm = inspectProfileEffort({ harness: "mcode", model: "custom_provider:nan/glm5.3-flash" }, fakeHome);
+		assert.equal(glm.source, "cli-default");
+		assert.equal(glm.effective, "max");
+		assert.deepEqual(glm.advertisedModelLevels, ["low", "max"]);
+
+		// No model on the profile: mcode runs its defaultModel.
+		const def = inspectProfileEffort({ harness: "mcode" }, fakeHome);
+		assert.equal(def.effective, "high");
+		assert.deepEqual(def.advertisedModelLevels, ["low", "medium", "high"]);
+
+		// defaultEffort "default" is not a level: no CLI default, but the options still count.
+		const builtin = inspectProfileEffort({ harness: "mcode", model: "minimax/MiniMax-M3" }, fakeHome);
+		assert.notEqual(builtin.source, "cli-default");
+		assert.deepEqual(builtin.advertisedModelLevels, ["low", "high"]);
+	} finally {
+		rmSync(fakeHome, { recursive: true, force: true });
+	}
+});
+
 test("CLI `idu-pi fleet set-agent <slot> --effort` updates and clears effort without needing --model", () => {
 	withIsolatedIduHome(({ iduHome }) => {
 		writeFileSync(
