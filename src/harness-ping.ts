@@ -1,0 +1,215 @@
+/**
+ * One real turn to a harness with a model, to learn whether the pair works.
+ *
+ * The ping uses the exact argv a read-only worker would get for that harness
+ * and model, and the worker environment, so a pass means delegation would
+ * reach the model. It is the version canary's probe (process-manager.ts)
+ * pointed at a model instead of a binary. Results go to harness-ping-cache.
+ *
+ * Pings only run when asked: `idu-pi fleet ping` and `fleet test-model`.
+ */
+import { spawn } from "node:child_process";
+import { homedir, tmpdir } from "node:os";
+import { redactErrorDetail } from "./arbitration.js";
+import { CANARY_MINIMAL_PROMPT } from "./cli-canary.js";
+import { buildWorkerArgs, unwrapCmdExecutable } from "./cmdline.js";
+import { loadIduConfig } from "./config.js";
+import { formatProfileFieldsForHarness, parseModelSpec } from "./fleets.js";
+import { readPingEvidence, recordPingResult } from "./harness-ping-cache.js";
+import { killProcessTree } from "./process-utils.js";
+import { redactSecretsInText } from "./security-scan.js";
+import { canonicalHarnessName } from "./session-policy.js";
+import { extractSummaryOutcome } from "./summary.js";
+import type { IduConfig, IduProfile, StructuredErrorClass } from "./types.js";
+
+export const PING_TIMEOUT_MS = 45_000;
+const MAX_CAPTURE_BYTES = 256 * 1024;
+const MAX_REASON_CHARS = 200;
+
+export interface PingProbeCall {
+	command: string;
+	args: string[];
+	env: NodeJS.ProcessEnv;
+	cwd: string;
+	timeoutMs: number;
+}
+
+export interface PingProbeOutput {
+	exitCode: number | null;
+	stdout: string;
+	stderr?: string;
+	error?: string;
+}
+
+export type PingProbeFn = (call: PingProbeCall) => Promise<PingProbeOutput>;
+
+export interface PingDeps {
+	probe?: PingProbeFn;
+	config?: IduConfig;
+	iduHome?: string;
+	homeDir?: string;
+	now?: () => number;
+}
+
+export interface PingRequest {
+	harness: string;
+	modelInput: string;
+	/** Ignore a fresh cache entry and spend a real call. */
+	refresh?: boolean;
+}
+
+export interface PingResult {
+	harness: string;
+	model: string;
+	ok: boolean;
+	reason?: string;
+	errorClass?: StructuredErrorClass;
+	checkedAt: string;
+	durationMs: number;
+	/** True when the answer came from the cache and nothing was spawned. */
+	cached: boolean;
+}
+
+/** The worker env of the version canary: a worker that cannot delegate or write memory. */
+function pingEnv(): NodeJS.ProcessEnv {
+	return {
+		...process.env,
+		IDU_WORKER: "true",
+		IDU_ALLOW_DELEGATION: "false",
+		IDU_NO_RULES: "1",
+		IDU_WORKER_ENGRAM_WRITE: "false",
+		ENGRAM_READ_ONLY: "1",
+	};
+}
+
+const spawnProbe: PingProbeFn = (call) =>
+	new Promise((resolve) => {
+		let stdout = "";
+		let stderr = "";
+		let done = false;
+		const finish = (out: PingProbeOutput) => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			resolve(out);
+		};
+		let child: ReturnType<typeof spawn>;
+		try {
+			child = spawn(call.command, call.args, {
+				cwd: call.cwd,
+				env: call.env,
+				stdio: ["ignore", "pipe", "pipe"],
+				shell: false,
+				windowsHide: true,
+			});
+		} catch (err) {
+			resolve({ exitCode: null, stdout: "", error: err instanceof Error ? err.message : String(err) });
+			return;
+		}
+		const timer = setTimeout(() => {
+			if (child.pid) killProcessTree(child.pid, "harness ping timeout");
+			finish({ exitCode: null, stdout, stderr, error: `ping timed out after ${Math.round(call.timeoutMs / 1000)}s` });
+		}, call.timeoutMs);
+		child.stdout?.on("data", (chunk: Buffer) => {
+			if (stdout.length < MAX_CAPTURE_BYTES) stdout += chunk.toString("utf8");
+		});
+		child.stderr?.on("data", (chunk: Buffer) => {
+			if (stderr.length < MAX_CAPTURE_BYTES) stderr += chunk.toString("utf8");
+		});
+		child.on("error", (err) => finish({ exitCode: null, stdout, stderr, error: err.message }));
+		child.on("close", (code) => finish({ exitCode: code, stdout, stderr }));
+	});
+
+function lastLine(text: string | undefined): string | undefined {
+	const lines = (text ?? "")
+		.split(/\r?\n/)
+		.map((l) => l.trim())
+		.filter(Boolean);
+	return lines.at(-1);
+}
+
+/**
+ * Short, single-line and with anything credential-shaped removed. Both
+ * redactors run: the security scanner only matches full-length keys, while
+ * an auth error may echo a shorter or truncated one.
+ */
+function cleanReason(text: string): string {
+	return redactErrorDetail(redactSecretsInText(text), MAX_REASON_CHARS);
+}
+
+export async function pingHarnessModel(request: PingRequest, deps: PingDeps = {}): Promise<PingResult> {
+	const spec = parseModelSpec(request.modelInput);
+	const harness = canonicalHarnessName(request.harness.trim().toLowerCase());
+	const model = spec.provider ? `${spec.provider}/${spec.modelId}` : spec.modelId;
+	const now = deps.now ?? Date.now;
+	const cacheOpts = { iduHome: deps.iduHome };
+
+	if (!request.refresh) {
+		const hit = readPingEvidence(harness, spec, { ...cacheOpts, now: now() });
+		if (hit) return { harness, model, ...hit, cached: true };
+	}
+
+	const config = deps.config ?? loadIduConfig();
+	const formatted = formatProfileFieldsForHarness(harness, spec, { homeDir: deps.homeDir ?? homedir() });
+	const profile: IduProfile = {
+		harness: formatted.harness,
+		...(formatted.provider ? { provider: formatted.provider } : {}),
+		model: formatted.model,
+		...(spec.effortSuffix ? { effort: spec.effortSuffix } : {}),
+		permissions: "read-only",
+		streams: formatted.streams,
+	};
+	const built = buildWorkerArgs(profile, CANARY_MINIMAL_PROMPT, [], config, { allowEngramWrite: false });
+	const exec = unwrapCmdExecutable(built.command, built.args);
+
+	const startedAt = now();
+	const out = await (deps.probe ?? spawnProbe)({
+		command: exec.command,
+		args: exec.args,
+		env: pingEnv(),
+		cwd: tmpdir(),
+		timeoutMs: PING_TIMEOUT_MS,
+	});
+	const durationMs = Math.max(0, now() - startedAt);
+
+	const outcome = extractSummaryOutcome(out.stdout || "", harness, { task: CANARY_MINIMAL_PROMPT });
+	const ok = out.exitCode === 0 && !out.error && !outcome.protocolError && !outcome.anomalyCode && !outcome.emptyOutput;
+	const rawReason = ok
+		? undefined
+		: (out.error ??
+			outcome.protocolError ??
+			lastLine(out.stderr) ??
+			(outcome.anomalyCode ? `anomaly ${outcome.anomalyCode}` : undefined) ??
+			(outcome.emptyOutput ? "empty output" : `exit code ${String(out.exitCode)}`));
+	const entry = recordPingResult(
+		harness,
+		spec,
+		{
+			ok,
+			...(rawReason ? { reason: cleanReason(rawReason) } : {}),
+			...(!ok && outcome.errorClass ? { errorClass: outcome.errorClass } : {}),
+			durationMs,
+		},
+		{ ...cacheOpts, now: now() },
+	);
+	return { harness, model, ...entry, cached: false };
+}
+
+/** Pings several harnesses with one model, at most `concurrency` at a time, in input order. */
+export async function pingHarnessModels(
+	modelInput: string,
+	harnesses: string[],
+	deps: PingDeps & { refresh?: boolean; concurrency?: number } = {},
+): Promise<PingResult[]> {
+	const results: PingResult[] = new Array(harnesses.length);
+	const limit = Math.max(1, Math.min(deps.concurrency ?? 3, harnesses.length || 1));
+	let next = 0;
+	const worker = async () => {
+		while (next < harnesses.length) {
+			const i = next++;
+			results[i] = await pingHarnessModel({ harness: harnesses[i], modelInput, refresh: deps.refresh }, deps);
+		}
+	};
+	await Promise.all(Array.from({ length: limit }, worker));
+	return results;
+}
