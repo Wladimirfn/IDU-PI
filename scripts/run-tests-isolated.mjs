@@ -45,10 +45,20 @@ if (files.length === 0) {
 
 const isolatedHome = mkdtempSync(join(tmpdir(), "idu-test-home-"));
 
+// A fleet worker runs this suite with IDU_WORKER=true. Passing it through made
+// the tests that exercise the orchestrator-side MCP tools fail under the worker
+// guard, which pushed workers to clear IDU_WORKER themselves, and they must
+// never change it. Only the test child loses it; the worker's shell keeps it.
+// Windows env names are case-insensitive, so match the key that way.
+const testEnv = { ...process.env, IDU_HOME: isolatedHome };
+for (const key of Object.keys(testEnv)) {
+	if (key.toUpperCase() === "IDU_WORKER") delete testEnv[key];
+}
+
 try {
 	const res = spawnSync(process.execPath, ["--test", ...files], {
 		stdio: "inherit",
-		env: { ...process.env, IDU_HOME: isolatedHome },
+		env: testEnv,
 	});
 	process.exit(res.status === null ? 1 : res.status);
 } finally {
