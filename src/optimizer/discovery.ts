@@ -578,7 +578,6 @@ export async function discoverFleetCapabilities(options: DiscoveryOptions = {}):
 			}
 		}
 	}
-	const cmdcStoredApiKey = extractSecretString(cmdcAuth?.apiKey, env);
 	if (ocCfg && typeof ocCfg.provider === "object" && ocCfg.provider) {
 		const cfgProviders = ocCfg.provider as Record<string, unknown>;
 		for (const [prov, rawDef] of Object.entries(cfgProviders)) {
@@ -607,22 +606,6 @@ export async function discoverFleetCapabilities(options: DiscoveryOptions = {}):
 					discoveryNote: "@ai-sdk/anthropic omits required Bearer header for Command Code gateway",
 				});
 				warnings.push(`opencode/${prov}: @ai-sdk/anthropic incompatible con gateway Bearer de commandcode (usa CLI cmdc).`);
-				continue;
-			}
-
-			// Custom `commandcode` entry in opencode.json using an outdated static key vs `~/.commandcode/auth.json`.
-			if (/commandcode/i.test(prov) && staticKey && cmdcStoredApiKey && staticKey !== cmdcStoredApiKey) {
-				blockedOcProviders.add(prov);
-				registerProvider({
-					provider: prov,
-					harnessHints: ["opencode"],
-					authType: "plan",
-					authStatus: "invalid",
-					source: "~/.config/opencode/opencode.json",
-					baseUrl: baseUrl || undefined,
-					discoveryNote: "Static token differs from active ~/.commandcode/auth.json",
-				});
-				warnings.push(`opencode/${prov}: token desactualizado respecto a ~/.commandcode/auth.json (usa CLI cmdc).`);
 				continue;
 			}
 
@@ -898,13 +881,8 @@ export async function discoverFleetCapabilities(options: DiscoveryOptions = {}):
 			const billing = classifyBillingModel(prov);
 			const provSummary = providersMap.get(prov);
 			const piKey = piAuth && prov in piAuth ? extractSecretString(piAuth[prov], env) : null;
-			const stalePiCmdc = Boolean(/commandcode/i.test(prov) && piKey && cmdcStoredApiKey && piKey !== cmdcStoredApiKey);
-			if (stalePiCmdc) {
-				warnings.push(`pi/${prov}: token desactualizado respecto a ~/.commandcode/auth.json (usa CLI cmdc).`);
-			}
 			const isHealthyPiAuth =
 				Boolean(piAuth && prov in piAuth) &&
-				!stalePiCmdc &&
 				provSummary?.authStatus !== "invalid" &&
 				provSummary?.authStatus !== "expired";
 			for (const m of def.models) {

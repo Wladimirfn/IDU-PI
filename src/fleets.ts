@@ -860,8 +860,6 @@ function resolveOpenCodeGatewayRoute(
 		readJsoncObject(join(homeDir, ".config", "opencode", "opencode.jsonc")) ??
 		readJsoncObject(join(homeDir, ".config", "opencode", "opencode.json"));
 	const ocAuth = readJsoncObject(join(homeDir, ".local", "share", "opencode", "auth.json"));
-	const cmdcAuth = readJsoncObject(join(homeDir, ".commandcode", "auth.json"));
-	const cmdcKey = extractAuthSecret(cmdcAuth?.apiKey, env);
 	const cfgProviders = (ocCfg?.provider as Record<string, unknown> | undefined) ?? {};
 	const isWrapperProv = prov === "command-code" || prov === "commandcode";
 	const gatewayId = isWrapperProv ? modelId : `${prov}/${modelId}`;
@@ -903,13 +901,9 @@ function resolveOpenCodeGatewayRoute(
 		};
 	}
 
+	// A key that differs from ~/.commandcode/auth.json is not stale: each Command Code
+	// login creates its own named key and older keys stay valid. Only a missing key blocks.
 	const ocCcKey = extractAuthSecret(opts, env) ?? extractAuthSecret(ocAuth?.commandcode, env);
-	if (ocCcKey && cmdcKey && ocCcKey !== cmdcKey) {
-		return {
-			compatible: false,
-			reason: "opencode/commandcode: token desactualizado respecto a ~/.commandcode/auth.json (usa CLI cmdc).",
-		};
-	}
 	if (!ocCcKey && !ocAuth?.commandcode) {
 		return {
 			compatible: false,
@@ -938,8 +932,6 @@ function resolvePiGatewayRoute(
 ): { compatible: boolean; reason?: string; provider?: string; formattedModel?: string } {
 	const piModels = readJsoncObject(join(homeDir, ".pi", "agent", "models.json"));
 	const piAuth = readJsoncObject(join(homeDir, ".pi", "agent", "auth.json"));
-	const cmdcAuth = readJsoncObject(join(homeDir, ".commandcode", "auth.json"));
-	const cmdcKey = extractAuthSecret(cmdcAuth?.apiKey, env);
 	const providersRoot = (piModels?.providers as Record<string, unknown> | undefined) ?? {};
 	const isWrapperProv = prov === "command-code" || prov === "commandcode";
 	const gatewayId = isWrapperProv ? modelId : `${prov}/${modelId}`;
@@ -965,13 +957,8 @@ function resolvePiGatewayRoute(
 		};
 	}
 
+	// A different key is not a stale key (see resolveOpenCodeGatewayRoute); only a missing key blocks.
 	const piCcKey = extractAuthSecret(piAuth?.commandcode, env) ?? extractAuthSecret(ccDef.apiKey, env);
-	if (piCcKey && cmdcKey && piCcKey !== cmdcKey) {
-		return {
-			compatible: false,
-			reason: "pi/commandcode: token desactualizado respecto a ~/.commandcode/auth.json (usa CLI cmdc).",
-		};
-	}
 	if (!piCcKey && !piAuth?.commandcode) {
 		return {
 			compatible: false,
