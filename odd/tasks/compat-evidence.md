@@ -10,13 +10,15 @@ Objective: decide harness x model compatibility from cached real pings, with the
 - S6 Readers. The TUI terminal picker, `fleet set-agent` and the optimizer report read the cache only (no pings) and show the source; help text and README document `fleet ping`.
 
 ## Tasks
-- T1 S1-S2 ping + cache module with tests. Route: inline. Status: pending.
-- T2 S3 compatibility decision reads evidence, with tests for pass-overrides-rules, fail-overrides-rules, no-evidence fallback. Route: inline. Status: pending.
-- T3 S4-S6 `fleet ping`, test-model ping-before-exclude, TUI/set-agent labels, README and help. Route: inline. Status: pending.
-- T4 Independent verifier (Risk: item 3, shared compatibility decision consumed by set-agent, TUI, test-model). Route: idu_delegate audit. Status: pending.
+- T1 S1-S2 ping + cache module with tests. Route: inline. Status: done, 0e389cb.
+- T2 S3 compatibility decision reads evidence, with tests for pass-overrides-rules, fail-overrides-rules, no-evidence fallback. Route: inline. Status: done, 0e389cb.
+- T3 S4-S6 `fleet ping`, test-model ping-before-exclude, TUI/set-agent labels, README and help. Route: inline. Status: done, d3849cb.
+- T4 Independent verifier (Risk: item 3, shared compatibility decision consumed by set-agent, TUI, test-model). Route: idu_delegate audit-5. Status: done; 3 blockers fixed in 1079692, recheck FIXED.
 
 ## Log
 - L1 (user, earlier): "esto Tenías razón: el proveedor Command Code pasa con varios mas ejemplo con provedores que estan activos en pi o mcode o cmdc"
 - L2 (user, 2026-12-09): "el 4 perfecto lo aplicamos." Accepted design: cached real pings, 24 h pass / 15 min fail TTL, rules as fallback, "sin verificar" label.
 - L3 (user, 2026-12-09): "dejalo manual por que luego tendre un script modelestadno cada x tiempo es mejor manual nomas como esta siento que es mas problematico dejar que sea solo"
 - L4: Map from explore-1: decision in src/fleets.ts:1086-1205; the remaining false INCOMPATIBLE comes from the "model not declared in opencode.jsonc / pi models.json" branch (fleets.ts:914-922, 969-974). Probe template: process-manager.ts:510-560 (version canary).
+- L5 (2026-12-09): Suite 647 pass, 0 fail. Real pings with a temp IDU_HOME: opencode-go/deepseek-v4.1-flash works on opencode, pi and commandcode; xiaomi/mimo-v2.6-pro was "sin verificar" on opencode and pi by the rules, and the pings settled it (works on commandcode; opencode "Model unavailable", pi "No API key found for xiaomi."). S5 RED observed by stashing the runner change (1 fail), GREEN after.
+- L6 (2026-12-09): Verifier audit-5 (IDU-20261209184741-audit-5-x4o1): S2-S5 PASS; blockers: short/labeled/URL secrets leaked into ping reasons, POSIX timeout kill missed descendants, ping evidence invisible in set-agent/TUI keep-current/test-model cells. One correction batch (1079692) with the probes as regression tests; suite 649 pass, 0 fail. Recheck (IDU-20261209185820-audit-5-b8xf): all three FIXED. Nits left: case-folded cache key (model ids treated case-insensitively), writeJsonAtomic best-effort fallback.
