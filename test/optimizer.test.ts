@@ -1095,6 +1095,7 @@ test("prepareHostBenchmarkInvocation isolates pi, commandcode, and opencode from
 			runId: "oc-1",
 			realHome: fakeHome,
 			baseEnv: {},
+			runCommand: () => ({ status: 0, stdout: "{}", stderr: "" }),
 		});
 		assert.ok(ocPrep.env.OPENCODE_CONFIG);
 		const sanitizedCfg = JSON.parse(readFileSync(ocPrep.env.OPENCODE_CONFIG!, "utf8")) as Record<string, unknown>;
@@ -1103,8 +1104,75 @@ test("prepareHostBenchmarkInvocation isolates pi, commandcode, and opencode from
 		assert.equal("mcp" in sanitizedCfg, false);
 		assert.ok(sanitizedCfg.provider);
 		assert.equal(ocPrep.env.HOME, ocPrep.env.USERPROFILE);
-		assert.ok(existsSync(join(ocPrep.env.XDG_DATA_HOME!, "opencode", "auth.json")));
 		assert.ok(existsSync(join(ocPrep.env.XDG_CACHE_HOME!, "opencode", "models.json")));
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("prepareHostBenchmarkInvocation gives OpenCode live credentials through auth export/import, never the legacy auth.json", () => {
+	const root = mkdtempSync(join(tmpdir(), "idu-bench-oc-cred-"));
+	try {
+		const fakeHome = join(root, "real-home");
+		const isoRoot = join(root, "iso");
+		mkdirSync(join(fakeHome, ".config", "opencode"), { recursive: true });
+		mkdirSync(join(fakeHome, ".local", "share", "opencode"), { recursive: true });
+		writeFileSync(join(fakeHome, ".config", "opencode", "opencode.json"), JSON.stringify({ mcp: { foo: {} } }), "utf8");
+		// OpenCode 2.4+ imports auth.json once and then keeps credentials in opencode.db.
+		writeFileSync(join(fakeHome, ".local", "share", "opencode", "auth.json"), JSON.stringify({ "opencode-go": { key: "expired" } }), "utf8");
+
+		const calls: Array<{ command: string; args: string[]; env: NodeJS.ProcessEnv; input?: string }> = [];
+		const exported = '{"credentials":[{"integration":"opencode-go","value":"live"}]}';
+		const runCommand = (command: string, args: string[], opts: { env: NodeJS.ProcessEnv; input?: string }) => {
+			calls.push({ command, args, env: opts.env, input: opts.input });
+			return args[1] === "export" ? { status: 0, stdout: exported, stderr: "" } : { status: 0, stdout: "", stderr: "" };
+		};
+
+		const prep = prepareHostBenchmarkInvocation({
+			harness: "opencode",
+			command: "opencode",
+			args: ["run", "--format", "json", "-m", "opencode-go/glm-5.3-flash", "task prompt"],
+			isolationRoot: isoRoot,
+			runId: "oc-cred-1",
+			realHome: fakeHome,
+			baseEnv: { HOME: fakeHome, USERPROFILE: fakeHome },
+			runCommand,
+		});
+
+		// The stale legacy file never reaches the sandbox.
+		assert.equal(existsSync(join(prep.env.XDG_DATA_HOME!, "opencode", "auth.json")), false);
+		// Sessions go to a sandbox database, never the user's opencode.db.
+		assert.equal(prep.env.OPENCODE_DB, join(prep.env.XDG_DATA_HOME!, "opencode", "opencode.db"));
+		// A private server, so the user's background service (real config and plugins) is never reused.
+		const promptIdx = prep.args.indexOf("task prompt");
+		assert.ok(prep.args.includes("--standalone") && prep.args.indexOf("--standalone") < promptIdx);
+
+		// Only the model's provider is exported, from the real environment...
+		assert.equal(calls.length, 2);
+		assert.deepEqual(calls[0].args, ["auth", "export", "opencode-go", "--standalone"]);
+		assert.equal(calls[0].env.HOME, fakeHome);
+		assert.equal(calls[0].env.OPENCODE_DB, undefined);
+		// ...and imported into the sandbox through stdin, with no file holding the secret.
+		assert.deepEqual(calls[1].args, ["auth", "import", "--standalone"]);
+		assert.equal(calls[1].input, exported);
+		assert.equal(calls[1].env.HOME, prep.env.HOME);
+		assert.equal(calls[1].env.OPENCODE_DB, prep.env.OPENCODE_DB);
+		assert.deepEqual(prep.credentialSeed, { target: "opencode-go", ok: true });
+		assert.equal(JSON.stringify(prep).includes("live"), false);
+
+		// A failed export is reported, not hidden.
+		const failing = prepareHostBenchmarkInvocation({
+			harness: "opencode",
+			command: "opencode",
+			args: ["run", "-m", "opencode-go/glm-5.3-flash", "task prompt"],
+			isolationRoot: join(root, "iso2"),
+			runId: "oc-cred-2",
+			realHome: fakeHome,
+			baseEnv: {},
+			runCommand: () => ({ status: 1, stdout: "", stderr: "unknown integration" }),
+		});
+		assert.equal(failing.credentialSeed?.ok, false);
+		assert.match(failing.credentialSeed?.reason ?? "", /export/);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
