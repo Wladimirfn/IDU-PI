@@ -6,16 +6,21 @@
  * null ("sin dato"), never an estimated number: the scorecard shows that a
  * value is unknown instead of inventing one.
  *
- * This module is pure: it reads local caches, never the network, and never
- * writes anything. Fetching and refreshing the caches is a caller's job.
+ * This module is pure for lookups: it reads local caches and never writes on its
+ * own. `refreshModelsDevCache` is the explicit exception, invoked by the caller
+ * before lookups so a run can be priced against fresh data.
  */
 
-import { readdirSync, statSync, type Stats } from "node:fs";
+import { mkdirSync, readdirSync, statSync, writeFileSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { getIduHome } from "../config-defaults.js";
 import { readJsonFile } from "../json-file.js";
+import type { TokenUsage } from "../types.js";
 import { DEFAULT_PLAN_LIMITS, type PlanLimit, type PlanLimits } from "./plan-limits-data.js";
+
+/** Source of the list-price catalog (S4). */
+export const MODELS_DEV_URL = "https://models.dev/api.json";
 
 export interface ModelPrice {
 	/** USD per 1M uncached input tokens. */
@@ -115,6 +120,66 @@ function selectModelsDevJson(injected: unknown, iduHome: string, homeDir: string
 	const openCodeCachePath = join(homeDir, ".cache", "opencode", "models.json");
 	const openCodeCache = readJsonFile<unknown>(openCodeCachePath);
 	return isObject(openCodeCache) ? (openCodeCache as ModelsDevJson) : null;
+}
+
+export interface RefreshModelsDevCacheOptions {
+	iduHome?: string;
+	fetchImpl?: typeof fetch;
+	now?: () => number;
+}
+
+/**
+ * Downloads the models.dev catalog into `<iduHome>/cache/models-dev.json` when
+ * the file is missing or older than 24h, and never throws.
+ *
+ * A failed download, a non-OK response or a malformed body leaves the old cache
+ * untouched: the scorecard shows "sin dato" rather than pricing a run off
+ * invented data. The caller decides when to refresh; lookups stay offline.
+ */
+export async function refreshModelsDevCache(
+	options: RefreshModelsDevCacheOptions = {},
+): Promise<{ refreshed: boolean }> {
+	const iduHome = options.iduHome ?? getIduHome();
+	const now = options.now ?? Date.now;
+	const fetchImpl = options.fetchImpl ?? fetch;
+	const cachePath = join(iduHome, "cache", "models-dev.json");
+	const stat = safeStat(cachePath);
+	if (stat && now() - stat.mtimeMs < MODELS_DEV_CACHE_TTL_MS) return { refreshed: false };
+
+	try {
+		const response = await fetchImpl(MODELS_DEV_URL);
+		if (!response.ok) return { refreshed: false };
+		const body = await response.text();
+		const parsed: unknown = JSON.parse(body);
+		if (!isObject(parsed)) return { refreshed: false };
+		mkdirSync(dirname(cachePath), { recursive: true });
+		writeFileSync(cachePath, body, "utf8");
+		return { refreshed: true };
+	} catch {
+		return { refreshed: false };
+	}
+}
+
+/**
+ * Maps one harness's reported tokens onto billing semantics.
+ *
+ * Codex reports cache-read tokens inside `inputTokens`, so the uncached share
+ * is `inputTokens - cacheReadTokens`. Every other harness (opencode, claude,
+ * pi, commandcode and the rest) already reports input tokens excluding cache
+ * reads. Unknown counts stay null, never zero.
+ */
+export function tokensForBilling(harness: string, usage: TokenUsage): RunTokens {
+	const cacheRead = usage.cacheReadTokens;
+	let uncached = usage.inputTokens;
+	if (harness.trim().toLowerCase() === "codex" && uncached !== null && cacheRead !== null) {
+		uncached = Math.max(0, uncached - cacheRead);
+	}
+	return {
+		uncachedInputTokens: uncached,
+		cacheReadTokens: cacheRead,
+		outputTokens: usage.outputTokens,
+		reasoningTokens: usage.reasoningTokens,
+	};
 }
 
 function findModelsDevPrice(data: ModelsDevJson, provider: string, modelId: string): ModelPrice | null {

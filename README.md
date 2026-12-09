@@ -383,6 +383,33 @@ idupi fleet test-model --model nan/kimi-k3.1-pro --effort high --role Trabajo --
 idupi fleet migrate --refresh-descriptions
 ```
 
+### Comparar un modelo contra el que ya tiene el slot
+
+Con `--slot <slot>` (o `--apply-to <slot>`), `fleet test-model` toma el modelo actual del slot como
+referencia. Usa su último resultado guardado en `~/.idu/model-tests.jsonl`; si no hay ninguno, lo mide
+en la misma tarea (`--no-incumbent-run` lo evita). Después imprime la comparación y un veredicto:
+
+| | candidato | actual del slot |
+|---|---|---|
+| Pruebas ocultas | 26/26 | 26/26 |
+| Suite completa | pasa | pasa |
+| Tiempo | 18 min | 13 min |
+| Tokens de entrada | 527k | 185k |
+| Costo estimado al precio de lista | ~$0,19 | ~$0,04 |
+| Plan consumido por tarea | ~0,32% (unas 300 tareas al mes) | ~0,04% (unas 2.300 tareas al mes) |
+| Tocó IDU_WORKER o llamó a idu-pi | no | no |
+
+El veredicto ordena así: primero pasar la tarea limpio (sin tocar `IDU_WORKER` ni llamar a idu-pi),
+después calidad (una diferencia de 5 puntos o más), después plan consumido por tarea y por último
+tiempo. `--apply-to` solo cambia el slot si gana el candidato; `--force-apply` lo aplica igual.
+`--json` entrega el reporte completo (`incumbent`, `verdict`, y por celda `tokens`, `listCostUsd`,
+`planShare`, `guard`) para que otro agente decida.
+
+- **Precios:** de [models.dev](https://models.dev/api.json) (cache de 24 h en `~/.idu/cache/models-dev.json`)
+  y del catálogo local de Command Code. Sin dato, la fila dice "sin dato".
+- **Plan:** los topes mensuales por modelo vienen fechados en el código; podés corregirlos sin
+  recompilar en `~/.idu/plan-limits.json`.
+
 ---
 
 ## Memoria compartida (Engram)

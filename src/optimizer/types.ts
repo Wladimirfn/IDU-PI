@@ -1,4 +1,6 @@
 import type { IduProfile, QuotaSnapshot, ReasoningEffort } from "../types.js";
+import type { PlanShare, RunTokens } from "./plan-economics.js";
+import type { WorkerGuardScan } from "./test-history.js";
 
 export type BillingModel = "plan" | "api";
 
@@ -214,6 +216,14 @@ export interface MiniBenchCellOutcome {
 	compositeBenchScore: number;
 	summaryPreview: string;
 	error?: string;
+	/** Billing token counts mapped from the run's usage, when the run reported usage. */
+	tokens?: RunTokens;
+	/** List-price cost of the run; null when the model has no known price. */
+	listCostUsd?: number | null;
+	/** Share of the model's monthly plan the run consumed. */
+	planShare?: PlanShare;
+	/** IDU_WORKER / idu-pi guard scan of the run log. */
+	guard?: WorkerGuardScan;
 }
 
 export interface ProfileChangeRecommendation {
@@ -285,6 +295,37 @@ export interface ModelTerminalTestCell {
 	compositeBenchScore: number;
 	summaryPreview: string;
 	error?: string;
+	/** Billing token counts mapped from the run's usage, when the run reported usage. */
+	tokens?: RunTokens;
+	/** List-price cost of the run; null when the model has no known price. */
+	listCostUsd?: number | null;
+	/** Share of the model's monthly plan the run consumed. */
+	planShare?: PlanShare;
+	/** IDU_WORKER / idu-pi guard scan of the run log. */
+	guard?: WorkerGuardScan;
+}
+
+/**
+ * The model a slot currently holds, compared against the tested candidate (S2).
+ *
+ * `history` reuses the previous stored result for the same task; `measured`
+ * comes from this run (the candidate's own cell when it is the same model, or
+ * one extra incumbent cell); `unavailable` means there was nothing to compare.
+ */
+export interface ModelTestIncumbent {
+	slot: string;
+	harness: string;
+	profileModel: string;
+	effort: ReasoningEffort | null;
+	source: "history" | "measured" | "unavailable";
+	testedAt?: string;
+	cell?: ModelTerminalTestCell;
+}
+
+/** One-line ranking verdict for the candidate against the incumbent (S6). */
+export interface ModelTestVerdict {
+	winner: "candidate" | "incumbent" | "tie" | "none";
+	line: string;
 }
 
 export interface ModelTerminalTestReport {
@@ -303,4 +344,6 @@ export interface ModelTerminalTestReport {
 	recommendationReason: string;
 	userConfigUntouched: boolean;
 	results: ModelTerminalTestCell[];
+	incumbent?: ModelTestIncumbent;
+	verdict: ModelTestVerdict;
 }

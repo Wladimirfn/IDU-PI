@@ -28,7 +28,7 @@ import {
 	useFleet,
 } from "./fleets.js";
 import { discoverFleetCapabilities } from "./optimizer/discovery.js";
-import { testModelAcrossTerminals } from "./optimizer/runner.js";
+import { formatModelTestComparison, testModelAcrossTerminals } from "./optimizer/runner.js";
 import type { ModelTerminalTestReport } from "./optimizer/types.js";
 import type { IduProfile, ReasoningEffort } from "./types.js";
 
@@ -223,6 +223,7 @@ async function promptSelect<T>(
 	params: {
 		title: string;
 		subtitle?: string;
+		notes?: string[];
 		items: Array<SelectItem<T>>;
 		allowFilter?: boolean;
 		pinnedValue?: T;
@@ -261,6 +262,9 @@ async function promptSelect<T>(
 			`${ANSI_BOLD}${ANSI_BRIGHT_PURPLE}IDU-PI · ${params.title}${ANSI_RESET}`,
 		];
 		if (params.subtitle) lines.push(`${ANSI_DIM}${params.subtitle}${ANSI_RESET}`);
+		for (const note of params.notes ?? []) {
+			if (note.trim()) lines.push(`${ANSI_DIM}${note}${ANSI_RESET}`);
+		}
 		if (params.allowFilter) {
 			lines.push(`${ANSI_CYAN}Filtro:${ANSI_RESET} ${filter || `${ANSI_DIM}(escribí para filtrar)${ANSI_RESET}`}`);
 		}
@@ -565,6 +569,14 @@ async function runTerminalTestFlow(
 			modelInput: params.modelInput,
 			...(params.effort ? { effort: params.effort } : {}),
 			permissions: params.permissions,
+			slot: params.slotName,
+			...(() => {
+				const target = fleetTarget(ctx);
+				return {
+					...(target.fleet ? { fleet: target.fleet } : {}),
+					workingDir: target.workingDir,
+				};
+			})(),
 			installedClisOverride: ctx.installedClis.map((c) => ({ name: c.name, available: c.available })),
 			onProgress: (line) => {
 				progressLines.push(line);
@@ -596,9 +608,14 @@ async function runTerminalTestFlow(
 		};
 	});
 
+	const comparisonNotes = formatModelTestComparison(report)
+		.split("\n")
+		.filter((line) => line.trim().length > 0 && !line.startsWith("## "));
+
 	const picked = await promptSelect(io, {
 		title: `Resultados · ${report.parsedModel.display}`,
 		subtitle: report.recommendationReason,
+		notes: comparisonNotes,
 		items,
 	});
 	if (picked.kind !== "select") return null;
