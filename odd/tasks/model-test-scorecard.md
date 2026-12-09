@@ -19,6 +19,7 @@ Objective: `idu-pi fleet test-model` grades a candidate against the model alread
 - S5: The worker-guard row: the run's log is checked for changes to `IDU_WORKER` and for calls to idu-pi tools or the idu-pi CLI.
 - S6: "necesito que asigenes los mejores modelos mas vartaos y mejor caldia ... otros agente spuedan tener un mejor criterio al igual que el usurio que va a cambiarlo manual": the report ends with a one-line verdict that ranks by: passes the task cleanly, then quality score, then plan share per task, then time. The same data is in `--json` for agents, and the TUI/manual flow shows it before applying.
 - S7: `fleet test-model` must work for OpenCode Go: the benchmark sandbox must not use the stale `~/.local/share/opencode/auth.json` (live credentials are in `opencode.db`); today every opencode-go cell fails with "This API key has expired".
+- S8: the TUI agent "Detalle" panel shows the slot model's cost and performance from stored test results: "en el  Detalle  puede qudar el costo del del modelo mas su redimiento tipo [the comparison table rows] agregando puntaje que obtubo en cada cli por que fui a idupi y no vi una forma de ver eso". One line per CLI (harness) with its latest score for the slot's model, plus list price. Assumption: the snapshot JSON (`idupi --json`) carries the same data for agents.
 
 ## Tasks
 - [x] T1 (S7): fix OpenCode credentials in the benchmark sandbox. Route: explore-1 mapped it, then inline. Risk: item 2 (credentials). Commits 023064d, 51245d5, 4f8e07b; audit-5 verified FIXED after two correction batches.
@@ -26,6 +27,7 @@ Objective: `idu-pi fleet test-model` grades a candidate against the model alread
 - [x] T3 (S3, S5): history store and guard scan. Route: delegated to work-3 (parallel with T2); parent fixed a missed prefix assignment, OpenCode part.state.input events and quote-aware splitting. Commit 8281035.
 - [x] T4 (S1, S2, S6): comparison, verdict, JSON, TUI. Route: delegated to work-1 (context backstop); parent made guard breaks disqualify a clean pass. Commit c41617f.
 - [x] T5: README and help text. Route: inline. Commit 028f8fd (help text in c41617f).
+- [x] T6 (S8): TUI Detalle shows per-CLI score, cost and plan share for the slot's model. Route: inline. Suite 634 pass / 0 fail.
 
 ## Log
 - L1 (user, 2026-12-09, verbatim): "esta es la comparacion en los test que necesitamos agrgar por que ya nos da una nota nos faltava justo esto [table] , si mergea . es portante esto y compare con el modelo que estaba anterior al momento de generer ek test mas el retsultado anterior pero ejemplo cuando te digo necesito que asigenes los mejores modelos mas vartaos y mejor caldia dcomo ejemplo peudas tener o otros agente spuedan tener un mejor criterio al igual que el usurio que va a cambiarlo manual"
@@ -35,3 +37,5 @@ Objective: `idu-pi fleet test-model` grades a candidate against the model alread
 - L5: The T1 verifier (audit-5) raised two blockers: unseeded providerless cells, and a credential DB that could survive cleanup. Both fixed in 51245d5; recheck pending.
 - L6: Assumption for S6: `--apply-to` applies only when the verdict favors the candidate (or when there is no incumbent to compare); `--force-apply` overrides. Today --apply-to applies any clean pass, which would have swapped DeepSeek for GLM at 7x the plan cost.
 - L7: audit-5 recheck: providerless fixed; rmSync ignores retry options for files, so an explicit retry loop was added (4f8e07b); final recheck FIXED. T4 suite 633 pass / 0 fail. Real end-to-end run (GLM vs work-3 DeepSeek) pending.
+- L8 (2026-12-09): "hagamoslo por parte para que pase bien, lo otro en el  Detalle  puede qudar el costo del del modelo mas su redimiento tipo [table] agregando puntaje que obtubo en cada cli por que fui a idupi y no vi una forma de ver eso". Delivery: chained PRs.
+- L9: T6 adds ~85 ms to a 4.6 s snapshot load (catalog parsed once per load, 31 ms).

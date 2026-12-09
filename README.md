@@ -370,6 +370,7 @@ Desde la TUI interactiva **`idupi`** podés:
 - **`Enter` / `m`**: cambiar el modelo de cualquier agente (del catálogo descubierto o manual como `nan/kimi-k3.1-pro`) y elegir esfuerzo (`off|minimal|low|medium|high|xhigh|max|default`) más **testear todas las terminales compatibles** (con recomendación medida) o **elegir una terminal manualmente**, regenerando la descripción automáticamente.
 - **`e`**: ver y cambiar el nivel de esfuerzo (`off|minimal|low|medium|high|xhigh|max|default`) y mostrar el default real que usa la terminal (`--thinking`, `--effort`, `#variant` o `-c model_reasoning_effort`).
 - **`t`**: testear terminales para el modelo actual del agente seleccionado.
+- **Detalle**: muestra el rendimiento del modelo del slot en cada terminal donde se testeó (puntaje, pruebas ocultas, suite, tiempo), su precio de lista y el plan que consume por tarea, desde los resultados guardados por `fleet test-model`. `idupi --json` entrega lo mismo en `agents[].performance`.
 - **`c`**: cambiar la terminal manualmente sin cambiar de modelo.
 - **`n` / `x` / `u`**: crear un slot nuevo, borrar un slot o migrar nombres viejos (`work-mimo` → `work-3`).
 

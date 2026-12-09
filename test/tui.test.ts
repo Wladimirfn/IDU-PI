@@ -97,6 +97,92 @@ test("inferProfileRole, extractRoleRank, and buildAgentTuiSnapshot sort roles an
 	assert.equal(snap.agents[2].cliAvailable, false);
 });
 
+test("the Detalle panel shows the slot model's score per CLI, list price and plan share from stored tests", () => {
+	const iduHome = mkdtempSync(join(tmpdir(), "idu-tui-perf-"));
+	try {
+		mkdirSync(join(iduHome, "cache"), { recursive: true });
+		writeFileSync(
+			join(iduHome, "cache", "models-dev.json"),
+			JSON.stringify({ "opencode-go": { models: { "deepseek-v4.1-flash": { cost: { input: 0.14, output: 0.28, cache_read: 0.028 } } } } }),
+		);
+		const record = (harness: string, profileModel: string, score: number, testedAt: string) => ({
+			testedAt,
+			role: "Trabajo",
+			taskId: "tb-01-log-forensics",
+			harness,
+			profileModel,
+			effort: "max",
+			slot: "work-3",
+			resolved: true,
+			regressionsClean: true,
+			autonomous: true,
+			failToPassPassed: 2,
+			failToPassTotal: 2,
+			durationMs: 120_000,
+			tokens: { uncachedInputTokens: 55_867, cacheReadTokens: 503_680, outputTokens: 4_471, reasoningTokens: 4_631 },
+			costUsd: 0,
+			compositeBenchScore: score,
+			guard: { iduWorkerChanges: 0, iduCalls: 0 },
+		});
+		writeFileSync(
+			join(iduHome, "model-tests.jsonl"),
+			[
+				record("pi", "opencode-go/deepseek-v4.1-flash", 85, "2026-12-08T10:00:00.000Z"),
+				record("opencode", "opencode-go/deepseek-v4.1-flash", 80, "2026-12-08T10:00:00.000Z"),
+				// The latest result per CLI wins.
+				record("opencode", "opencode-go/deepseek-v4.1-flash", 91.13, "2026-12-09T10:00:00.000Z"),
+				// Another model's result never shows up for this slot.
+				record("opencode", "opencode-go/glm-5.3-flash", 93.09, "2026-12-09T10:00:00.000Z"),
+			]
+				.map((r) => JSON.stringify(r))
+				.join("\n"),
+		);
+
+		const { config } = makeSampleFixtures();
+		const capabilities: CapabilitiesResult = {
+			installedClis: [
+				{ name: "opencode", command: "opencode", available: true },
+				{ name: "pi", command: "pi", available: true },
+			],
+			profiles: {
+				"work-3": { harness: "opencode", model: "opencode-go/deepseek-v4.1-flash", effort: "max", permissions: "workspace", description: "ROL TRABAJO (3º)." },
+				"work-1": { harness: "pi", model: "opencode-go/kimi-k3.1-pro", permissions: "workspace", description: "ROL TRABAJO (1º)." },
+			},
+			oneOrchestratorRule: { enabled: true, allowRecursiveDelegation: false, configurable: false },
+		};
+		const snap = buildAgentTuiSnapshot({ capabilities, config, replaceDefaults: true, iduHome, cliHomeDir: iduHome });
+
+		// JSON snapshot carries the data for other agents.
+		const work3 = snap.agents.find((a) => a.name === "work-3");
+		assert.deepEqual(
+			work3?.performance?.perHarness.map((p) => [p.harness, p.score]),
+			[
+				["opencode", 91.13],
+				["pi", 85],
+			],
+		);
+		assert.equal(work3?.performance?.price?.inputPer1M, 0.14);
+
+		let state = createTuiState();
+		const items = getFilteredAgents(snap, state);
+		state = { ...state, selectedIndex: items.findIndex((a) => a.name === "work-3") };
+		const frame = renderAgentTui(snap, state, { width: 180, height: 60, useColor: false });
+		assert.match(frame, /Rendimiento por terminal/);
+		assert.match(frame, /Precio lista: \$0,14 entrada · \$0,28 salida por 1M/);
+		assert.match(frame, /★ opencode +91,1 pts · 2\/2 · suite pasa · 2 min/);
+		assert.match(frame, /  pi +85,0 pts/);
+		assert.match(frame, /~\$0,02 · plan ~0,02% \(unas \d{1,3}(\.\d{3})* tareas al mes\)/);
+		assert.ok(frame.indexOf("★ opencode") < frame.indexOf("  pi "), "best score first");
+		assert.doesNotMatch(frame, /93,1 pts/);
+
+		state = { ...state, selectedIndex: items.findIndex((a) => a.name === "work-1") };
+		const empty = renderAgentTui(snap, state, { width: 180, height: 60, useColor: false });
+		assert.match(empty, /Sin tests todavía · t para testear/);
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});
+
 test("reduceTuiState and renderAgentTui handle navigation, role filtering, reload, editor hotkeys, and quit cleanly", () => {
 	const { capabilities, config } = makeSampleFixtures();
 	const snap = buildAgentTuiSnapshot({
