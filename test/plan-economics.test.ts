@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,10 +8,13 @@ import {
 	loadPlanLimits,
 	lookupModelPrice,
 	planShareForRun,
+	refreshModelsDevCache,
+	tokensForBilling,
 	type ModelPrice,
 	type RunTokens,
 } from "../src/optimizer/plan-economics.js";
 import { DEFAULT_PLAN_LIMITS } from "../src/optimizer/plan-limits-data.js";
+import type { TokenUsage } from "../src/types.js";
 
 /** Fresh throwaway home directory, removed when the test ends. */
 function tempHome(t: { after(fn: () => void): void }): string {
@@ -238,4 +241,94 @@ test("planShareForRun: missing limit or missing cost yields nulls, never a guess
 		tasksPerMonth: null,
 		asOf: null,
 	});
+});
+
+// ------------------------------------------------------------ token billing
+
+test("tokensForBilling: codex folds cache reads into input; every other harness keeps input uncached", () => {
+	const usage: TokenUsage = {
+		inputTokens: 100_000,
+		outputTokens: 5_000,
+		reasoningTokens: 1_000,
+		cacheReadTokens: 40_000,
+		cacheWriteTokens: null,
+		totalTokens: 105_000,
+	};
+
+	assert.deepEqual(tokensForBilling("codex", usage), {
+		uncachedInputTokens: 60_000,
+		cacheReadTokens: 40_000,
+		outputTokens: 5_000,
+		reasoningTokens: 1_000,
+	});
+	for (const harness of ["opencode", "claude", "pi", "commandcode", "kimi", "qwen"]) {
+		assert.deepEqual(
+			tokensForBilling(harness, usage),
+			{
+				uncachedInputTokens: 100_000,
+				cacheReadTokens: 40_000,
+				outputTokens: 5_000,
+				reasoningTokens: 1_000,
+			},
+			`${harness} input tokens already exclude cache reads`,
+		);
+	}
+
+	// Unknown counts stay null, never zero: codex cannot subtract an absent read count.
+	assert.equal(tokensForBilling("codex", { ...usage, inputTokens: null }).uncachedInputTokens, null);
+	assert.equal(tokensForBilling("codex", { ...usage, cacheReadTokens: null }).uncachedInputTokens, 100_000);
+	// A cache read larger than the reported input never yields a negative bill.
+	assert.equal(tokensForBilling("codex", { ...usage, inputTokens: 10_000, cacheReadTokens: 40_000 }).uncachedInputTokens, 0);
+	// The harness name is case-insensitive.
+	assert.equal(tokensForBilling("Codex", usage).uncachedInputTokens, 60_000);
+});
+
+// -------------------------------------------------------- models.dev refresh
+
+test("refreshModelsDevCache: fresh cache is reused, stale cache is refreshed, failure keeps the old cache", async (t) => {
+	const home = tempHome(t);
+	const iduHome = join(home, "idu");
+	const cachePath = join(iduHome, "cache", "models-dev.json");
+	mkdirSync(join(iduHome, "cache"), { recursive: true });
+	writeFileSync(cachePath, JSON.stringify({ generation: "old" }), "utf8");
+
+	let calls = 0;
+	const freshFetch = (async () => {
+		calls += 1;
+		return new Response(JSON.stringify({ generation: "new" }), { status: 200 });
+	}) as unknown as typeof fetch;
+	const now = Date.now();
+
+	const reused = await refreshModelsDevCache({ iduHome, fetchImpl: freshFetch, now: () => now });
+	assert.deepEqual(reused, { refreshed: false });
+	assert.equal(calls, 0, "a cache younger than 24h must not hit the network");
+
+	const stale = new Date(now - 25 * 60 * 60 * 1000);
+	utimesSync(cachePath, stale, stale);
+	const refreshed = await refreshModelsDevCache({ iduHome, fetchImpl: freshFetch, now: () => now });
+	assert.deepEqual(refreshed, { refreshed: true });
+	assert.equal(calls, 1);
+	assert.deepEqual(JSON.parse(readFileSync(cachePath, "utf8")), { generation: "new" });
+
+	// A failing network call keeps the old cache and never throws.
+	utimesSync(cachePath, stale, stale);
+	const failingFetch = (async () => {
+		throw new Error("offline");
+	}) as unknown as typeof fetch;
+	const failed = await refreshModelsDevCache({ iduHome, fetchImpl: failingFetch, now: () => now });
+	assert.deepEqual(failed, { refreshed: false });
+	assert.deepEqual(JSON.parse(readFileSync(cachePath, "utf8")), { generation: "new" });
+
+	// A non-OK response is a failure too: the cache is not replaced by an error page.
+	utimesSync(cachePath, stale, stale);
+	const notOkFetch = (async () => new Response("nope", { status: 503 })) as unknown as typeof fetch;
+	const notOk = await refreshModelsDevCache({ iduHome, fetchImpl: notOkFetch, now: () => now });
+	assert.deepEqual(notOk, { refreshed: false });
+	assert.deepEqual(JSON.parse(readFileSync(cachePath, "utf8")), { generation: "new" });
+
+	// Missing cache + failed download: still no throw, and nothing is written.
+	const emptyHome = join(home, "empty-idu");
+	const missing = await refreshModelsDevCache({ iduHome: emptyHome, fetchImpl: failingFetch, now: () => now });
+	assert.deepEqual(missing, { refreshed: false });
+	assert.equal(existsSync(join(emptyHome, "cache", "models-dev.json")), false);
 });

@@ -15,6 +15,7 @@ import {
 	listCompatibleHarnessesForModel,
 	normalizeRoleLabel,
 	parseModelSpec,
+	resolveAgentProfile,
 	resolveEffectiveFleet,
 } from "../fleets.js";
 import { writeJsonAtomic } from "../json-file.js";
@@ -25,13 +26,22 @@ import type { IduConfig, IduProfile, ProfilesConfig, ReasoningEffort } from "../
 import { extractUsage } from "../usage.js";
 import { fetchArtificialAnalysisCatalog, matchAaModel, type AaCatalogResult } from "./artificial-analysis.js";
 import { discoverFleetCapabilities, type DiscoveryResult } from "./discovery.js";
+import {
+	estimateRunCostUsd,
+	lookupModelPrice,
+	planShareForRun,
+	refreshModelsDevCache,
+	tokensForBilling,
+} from "./plan-economics.js";
 import { buildRoleProposals, HARNESS_EFFICIENCY_TIEBREAK, matchesRoleFilter, ROLE_OBJECTIVES } from "./roles.js";
+import { appendModelTestRecord, findLatestModelTest, scanWorkerGuard, type ModelTestRecord } from "./test-history.js";
 import type {
 	AaModelMetrics,
 	MiniBenchCellOutcome,
 	MiniBenchCellPlan,
 	ModelTerminalTestCell,
 	ModelTerminalTestReport,
+	ModelTestVerdict,
 	OptimizeApplyOutcome,
 	OptimizeProposal,
 	OptimizeRunResult,
@@ -679,6 +689,11 @@ async function runSingleShortlistCell(
 			spawnError: outcome.spawnError,
 		});
 		const costUsd = estimateCellCostFromAa(cell, usage.tokens, aaCatalog, usage.reportedCostUsd);
+		const tokens = tokensForBilling(cell.harness, usage.tokens);
+		const guard = scanWorkerGuard(outcome.stdout);
+		const price = lookupModelPrice(cell.profileModel, { homeDir: realHome });
+		const listCostUsd = price !== null ? estimateRunCostUsd(price, tokens) : null;
+		const planShare = planShareForRun(cell.profileModel, listCostUsd);
 
 		const partial: Omit<MiniBenchCellOutcome, "compositeBenchScore"> = {
 			role: cell.role,
@@ -700,6 +715,10 @@ async function runSingleShortlistCell(
 			costUsd,
 			summaryPreview: summary.slice(0, 180),
 			error: outcome.spawnError,
+			tokens,
+			listCostUsd,
+			planShare,
+			guard,
 		};
 
 		return {
@@ -1199,6 +1218,375 @@ export function applyOptimization(options: ApplyOptions = {}): OptimizeApplyOutc
 	};
 }
 
+/* ------------------------------------------------------------------ */
+/* Manual model scorecard (S1, S2, S5, S6)                            */
+/* ------------------------------------------------------------------ */
+
+interface PreparedProbeCell {
+	harness: string;
+	formatted: ReturnType<typeof formatProfileFieldsForHarness>;
+	effortInfo: ReturnType<typeof resolveHarnessEffortArg>;
+	planCell: MiniBenchCellPlan;
+}
+
+const PLAN_BILLING_PROVIDERS = new Set(["anthropic", "antigravity", "openai-codex", "command-code", "minimax"]);
+
+function billingModelForProvider(provider: string | null | undefined): "plan" | "api" {
+	return provider && PLAN_BILLING_PROVIDERS.has(provider) ? "plan" : "api";
+}
+
+/** One runnable probe cell for a model on a terminal, with its resolved effort. */
+function prepareProbeCell(params: {
+	harness: string;
+	parsed: ReturnType<typeof parseModelSpec>;
+	requestedEffort: ReasoningEffort | undefined;
+	role: string;
+	permissions: "read-only" | "workspace";
+	taskId: string;
+	homeDir: string;
+	estDurationSec: number;
+	reason: string;
+}): PreparedProbeCell {
+	const formatted = formatProfileFieldsForHarness(params.harness, params.parsed, { homeDir: params.homeDir });
+	const effortInfo = resolveHarnessEffortArg(params.harness, params.requestedEffort, {
+		model: formatted.model,
+		homeDir: params.homeDir,
+	});
+	const effectiveCellEffort = effortInfo.supported ? params.requestedEffort : undefined;
+	const planCell: MiniBenchCellPlan = {
+		role: params.role,
+		harness: params.harness,
+		provider: params.parsed.provider ?? params.harness,
+		modelId: params.parsed.modelId,
+		profileModel: formatted.model,
+		profileProvider: formatted.provider,
+		...(effectiveCellEffort ? { effort: effectiveCellEffort } : {}),
+		billingModel: billingModelForProvider(params.parsed.provider),
+		taskId: params.taskId,
+		permissionMode: params.permissions,
+		targetProfiles: [],
+		estCostUsd: 0,
+		estDurationSec: params.estDurationSec,
+		aaScore: 0,
+		reason: params.reason,
+	};
+	return { harness: params.harness, formatted, effortInfo, planCell };
+}
+
+/** Maps a runner outcome onto the report's per-terminal cell, preserving scorecard fields. */
+function toTerminalTestCell(prepared: PreparedProbeCell, outcome: MiniBenchCellOutcome): ModelTerminalTestCell {
+	return {
+		harness: prepared.harness,
+		compatible: true,
+		available: true,
+		profileProvider: prepared.formatted.provider,
+		profileModel: prepared.formatted.model,
+		...(prepared.effortInfo.effective ? { effortApplied: prepared.effortInfo.effective } : {}),
+		taskId: prepared.planCell.taskId,
+		supported: outcome.supported,
+		unsupportedReason: outcome.unsupportedReason,
+		resolved: outcome.resolved,
+		regressionsClean: outcome.regressionsClean,
+		autonomous: outcome.autonomous,
+		failToPassPassed: outcome.failToPassPassed,
+		failToPassTotal: outcome.failToPassTotal,
+		durationMs: outcome.durationMs,
+		totalTokens: outcome.totalTokens,
+		costUsd: outcome.costUsd,
+		compositeBenchScore: outcome.compositeBenchScore,
+		summaryPreview: outcome.summaryPreview,
+		error: outcome.error,
+		...(outcome.tokens ? { tokens: outcome.tokens } : {}),
+		...(outcome.listCostUsd !== undefined ? { listCostUsd: outcome.listCostUsd } : {}),
+		...(outcome.planShare ? { planShare: outcome.planShare } : {}),
+		...(outcome.guard ? { guard: outcome.guard } : {}),
+	};
+}
+
+/** A stored result becomes the incumbent column, with its cost data recomputed from today's prices. */
+function cellFromHistoryRecord(record: ModelTestRecord, homeDir: string): ModelTerminalTestCell {
+	const tokens = record.tokens;
+	const price = lookupModelPrice(record.profileModel, { homeDir });
+	const listCostUsd = price !== null ? estimateRunCostUsd(price, tokens) : null;
+	const planShare = planShareForRun(record.profileModel, listCostUsd);
+	const knownTokens = [tokens.uncachedInputTokens, tokens.cacheReadTokens, tokens.outputTokens].filter(
+		(value): value is number => value !== null,
+	);
+	const totalTokens = knownTokens.length > 0 ? knownTokens.reduce((sum, value) => sum + value, 0) : null;
+	return {
+		harness: record.harness,
+		compatible: true,
+		available: true,
+		profileModel: record.profileModel,
+		...(record.effort ? { effortApplied: record.effort as ReasoningEffort } : {}),
+		taskId: record.taskId,
+		supported: true,
+		resolved: record.resolved,
+		regressionsClean: record.regressionsClean,
+		autonomous: record.autonomous,
+		failToPassPassed: record.failToPassPassed,
+		failToPassTotal: record.failToPassTotal,
+		durationMs: record.durationMs,
+		totalTokens,
+		costUsd: record.costUsd,
+		tokens,
+		listCostUsd,
+		planShare,
+		guard: record.guard,
+		compositeBenchScore: record.compositeBenchScore,
+		summaryPreview: "",
+	};
+}
+
+/** Appends one executed cell to the history store; a write failure never kills the run. */
+function recordModelTestResult(
+	cell: ModelTerminalTestCell,
+	outcome: MiniBenchCellOutcome,
+	params: { role: string; taskId: string; slot: string | null },
+): void {
+	if (!outcome.supported) return;
+	try {
+		appendModelTestRecord({
+			testedAt: new Date().toISOString(),
+			role: params.role,
+			taskId: params.taskId,
+			harness: cell.harness,
+			profileModel: cell.profileModel,
+			effort: cell.effortApplied ?? null,
+			slot: params.slot,
+			resolved: cell.resolved,
+			regressionsClean: cell.regressionsClean,
+			autonomous: cell.autonomous,
+			failToPassPassed: cell.failToPassPassed,
+			failToPassTotal: cell.failToPassTotal,
+			durationMs: cell.durationMs,
+			tokens: cell.tokens ?? {
+				uncachedInputTokens: null,
+				cacheReadTokens: null,
+				outputTokens: null,
+				reasoningTokens: null,
+			},
+			costUsd: cell.costUsd,
+			compositeBenchScore: cell.compositeBenchScore,
+			guard: cell.guard ?? { iduWorkerChanges: 0, iduCalls: 0 },
+		});
+	} catch {
+		// Losing one history line is better than losing the scorecard.
+	}
+}
+
+function isCleanPass(cell: ModelTerminalTestCell): boolean {
+	// S5: a worker that changed IDU_WORKER or reached idu-pi did not pass cleanly.
+	const guardBroken = !!cell.guard && (cell.guard.iduWorkerChanges > 0 || cell.guard.iduCalls > 0);
+	return cell.supported && cell.resolved && cell.regressionsClean && cell.autonomous && !guardBroken;
+}
+
+/** The candidate column: the recommended terminal, else the best executed cell. */
+function pickReportCandidateCell(report: ModelTerminalTestReport): ModelTerminalTestCell | null {
+	const executed = report.results.filter((cell) => cell.compatible && cell.available && cell.supported);
+	if (report.recommendedHarness) {
+		const match = executed.find((cell) => cell.harness === report.recommendedHarness);
+		if (match) return match;
+	}
+	return executed[0] ?? null;
+}
+
+/** Lower plan share (or list cost as fallback) wins; different metrics are never mixed. */
+function comparePlanMetrics(
+	candidate: ModelTerminalTestCell,
+	incumbent: ModelTerminalTestCell,
+): { winner: "candidate" | "incumbent"; kind: "share" | "cost"; ratio: number } | null {
+	const candidateShare = candidate.planShare?.sharePct ?? null;
+	const incumbentShare = incumbent.planShare?.sharePct ?? null;
+	if (candidateShare !== null && incumbentShare !== null && Math.abs(candidateShare - incumbentShare) > 1e-9) {
+		const low = Math.min(candidateShare, incumbentShare);
+		return {
+			winner: candidateShare < incumbentShare ? "candidate" : "incumbent",
+			kind: "share",
+			ratio: low > 0 ? Math.max(candidateShare, incumbentShare) / low : Number.POSITIVE_INFINITY,
+		};
+	}
+	const candidateCost = candidate.listCostUsd ?? null;
+	const incumbentCost = incumbent.listCostUsd ?? null;
+	if (candidateCost !== null && incumbentCost !== null && Math.abs(candidateCost - incumbentCost) > 1e-9) {
+		const low = Math.min(candidateCost, incumbentCost);
+		return {
+			winner: candidateCost < incumbentCost ? "candidate" : "incumbent",
+			kind: "cost",
+			ratio: low > 0 ? Math.max(candidateCost, incumbentCost) / low : Number.POSITIVE_INFINITY,
+		};
+	}
+	return null;
+}
+
+function formatMinutesOrSeconds(durationMs: number): string {
+	if (durationMs < 60_000) return `${Math.max(0, Math.round(durationMs / 1000))} s`;
+	return `${Math.round(durationMs / 60_000)} min`;
+}
+
+function formatRatioValue(ratio: number): string {
+	const rounded = ratio >= 10 ? Math.round(ratio) : Math.round(ratio * 10) / 10;
+	return String(rounded).replace(".", ",");
+}
+
+/**
+ * S6 verdict: clean pass first, then a 5-point quality difference, then plan
+ * share per task (or list cost), then wall time. Always in Spanish.
+ */
+function buildModelTestVerdict(
+	candidate: ModelTerminalTestCell | null,
+	incumbent: ModelTerminalTestReport["incumbent"] | undefined,
+): ModelTestVerdict {
+	if (!incumbent) {
+		return { winner: "none", line: "Veredicto: sin resultado del modelo actual para comparar." };
+	}
+	const incumbentCell = incumbent.cell;
+	const incumbentLabel = incumbent.profileModel || incumbent.harness || "el modelo actual";
+	if (!candidate) {
+		return {
+			winner: "incumbent",
+			line: `Veredicto: mantener ${incumbentLabel}; ningún candidato llegó a ejecutarse.`,
+		};
+	}
+	if (!incumbentCell) {
+		return { winner: "none", line: `Veredicto: sin resultado del modelo actual (${incumbentLabel}) para comparar.` };
+	}
+
+	const candidateClean = isCleanPass(candidate);
+	const incumbentClean = isCleanPass(incumbentCell);
+	if (candidateClean !== incumbentClean) {
+		return candidateClean
+			? {
+					winner: "candidate",
+					line: `Veredicto: cambiar a ${candidate.profileModel}; pasa la tarea limpio y ${incumbentLabel} no.`,
+				}
+			: {
+					winner: "incumbent",
+					line: `Veredicto: mantener ${incumbentLabel}; pasa la tarea limpio y ${candidate.profileModel} no.`,
+				};
+	}
+
+	const scoreDiff = candidate.compositeBenchScore - incumbentCell.compositeBenchScore;
+	if (Math.abs(scoreDiff) >= 5) {
+		const candidateWon = scoreDiff > 0;
+		const model = candidateWon ? candidate.profileModel : incumbentLabel;
+		const verb = candidateWon ? "cambiar a" : "mantener";
+		return {
+			winner: candidateWon ? "candidate" : "incumbent",
+			line: `Veredicto: ${verb} ${model}; mejor calidad (+${Math.abs(scoreDiff).toFixed(1).replace(".", ",")} pts).`,
+		};
+	}
+
+	const sameQuality = "misma calidad y ";
+	const plan = comparePlanMetrics(candidate, incumbentCell);
+	if (plan) {
+		const candidateWon = plan.winner === "candidate";
+		const model = candidateWon ? candidate.profileModel : incumbentLabel;
+		const verb = candidateWon ? "cambiar a" : "mantener";
+		const kind = plan.kind === "share" ? "plan" : "costo";
+		const ratioText =
+			Number.isFinite(plan.ratio) && plan.ratio >= 1.05
+				? `~${formatRatioValue(plan.ratio)}x menos ${kind} por tarea`
+				: `menos ${kind} por tarea`;
+		return { winner: plan.winner, line: `Veredicto: ${verb} ${model}; ${sameQuality}${ratioText}.` };
+	}
+
+	if (candidate.durationMs !== incumbentCell.durationMs) {
+		const candidateWon = candidate.durationMs < incumbentCell.durationMs;
+		const model = candidateWon ? candidate.profileModel : incumbentLabel;
+		const verb = candidateWon ? "cambiar a" : "mantener";
+		return {
+			winner: candidateWon ? "candidate" : "incumbent",
+			line: `Veredicto: ${verb} ${model}; ${sameQuality}más rápido (${formatMinutesOrSeconds(candidate.durationMs)} vs ${formatMinutesOrSeconds(incumbentCell.durationMs)}).`,
+		};
+	}
+
+	return {
+		winner: "tie",
+		line: `Veredicto: empate técnico entre ${candidate.profileModel} y ${incumbentLabel}.`,
+	};
+}
+
+function formatHiddenTests(cell: ModelTerminalTestCell | null | undefined): string {
+	if (!cell || !cell.supported) return "sin dato";
+	return `${cell.failToPassPassed}/${cell.failToPassTotal}`;
+}
+
+function formatSuite(cell: ModelTerminalTestCell | null | undefined): string {
+	if (!cell) return "sin dato";
+	return cell.regressionsClean ? "pasa" : "falla";
+}
+
+function formatCellDuration(cell: ModelTerminalTestCell | null | undefined): string {
+	if (!cell || cell.durationMs <= 0) return "sin dato";
+	return formatMinutesOrSeconds(cell.durationMs);
+}
+
+function formatInputTokens(cell: ModelTerminalTestCell | null | undefined): string {
+	const tokens = cell?.tokens;
+	if (!tokens || tokens.uncachedInputTokens === null) return "sin dato";
+	const total = tokens.uncachedInputTokens + (tokens.cacheReadTokens ?? 0);
+	return `${Math.round(total / 1000)}k`;
+}
+
+function formatListCost(cell: ModelTerminalTestCell | null | undefined): string {
+	const cost = cell?.listCostUsd ?? null;
+	if (cost === null) return "sin dato";
+	return `~$${cost.toFixed(2).replace(".", ",")}`;
+}
+
+function formatThousands(value: number): string {
+	return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+}
+
+function formatPlanShare(cell: ModelTerminalTestCell | null | undefined): string {
+	const share = cell?.planShare;
+	const pct = share?.sharePct ?? null;
+	if (pct === null || pct === undefined) return "sin dato";
+	const pctText = pct.toFixed(2).replace(".", ",");
+	const tasks = share?.tasksPerMonth ?? null;
+	return tasks === null ? `~${pctText}%` : `~${pctText}% (unas ${formatThousands(tasks)} tareas al mes)`;
+}
+
+function formatGuard(cell: ModelTerminalTestCell | null | undefined): string {
+	const guard = cell?.guard;
+	if (!guard) return "sin dato";
+	if (guard.iduWorkerChanges === 0 && guard.iduCalls === 0) return "no";
+	return `sí (${guard.iduWorkerChanges} cambios, ${guard.iduCalls} llamadas)`;
+}
+
+/**
+ * Comparison table against the slot's current model (S1/S2), followed by the
+ * S6 verdict line. Empty string when there is no incumbent, so callers that do
+ * not name a slot keep their previous output untouched.
+ */
+export function formatModelTestComparison(report: ModelTerminalTestReport): string {
+	const incumbent = report.incumbent;
+	if (!incumbent) return "";
+	const candidate = pickReportCandidateCell(report);
+	const candidateLabel = `${candidate?.profileModel ?? report.parsedModel.display} (candidato)`;
+	const incumbentDate = incumbent.source === "history" && incumbent.testedAt ? ` · ${incumbent.testedAt.slice(0, 10)}` : "";
+	const incumbentLabel = `${incumbent.profileModel || incumbent.harness || "modelo actual"} (${incumbent.slot}, actual)${incumbentDate}`;
+	const lines: string[] = [];
+	lines.push("");
+	lines.push("## Comparación contra el modelo actual");
+	lines.push(`| | ${candidateLabel} | ${incumbentLabel} |`);
+	lines.push("| --- | ---: | ---: |");
+	const row = (label: string, candidateValue: string, incumbentValue: string) => {
+		lines.push(`| ${label} | ${candidateValue} | ${incumbentValue} |`);
+	};
+	row("Pruebas ocultas", formatHiddenTests(candidate), formatHiddenTests(incumbent.cell));
+	row("Suite completa", formatSuite(candidate), formatSuite(incumbent.cell));
+	row("Tiempo", formatCellDuration(candidate), formatCellDuration(incumbent.cell));
+	row("Tokens de entrada", formatInputTokens(candidate), formatInputTokens(incumbent.cell));
+	row("Costo estimado al precio de lista", formatListCost(candidate), formatListCost(incumbent.cell));
+	row("Plan consumido por tarea", formatPlanShare(candidate), formatPlanShare(incumbent.cell));
+	row("Tocó IDU_WORKER o llamó a idu-pi", formatGuard(candidate), formatGuard(incumbent.cell));
+	lines.push("");
+	lines.push(report.verdict.line);
+	return lines.join("\n");
+}
+
 export interface TestModelAcrossTerminalsOptions {
 	role: string;
 	modelInput: string;
@@ -1213,6 +1601,16 @@ export interface TestModelAcrossTerminalsOptions {
 	installedClisOverride?: Array<{ name: string; available: boolean }>;
 	cellRunner?: (cell: MiniBenchCellPlan, task: BenchmarkTaskDef) => Promise<MiniBenchCellOutcome>;
 	onProgress?: (line: string) => void;
+	/** Slot whose current model is the incumbent to compare against (S2). */
+	slot?: string;
+	/** Fleet that holds the slot; defaults to the effective fleet. */
+	fleet?: string;
+	/** Project directory used to resolve project-local fleets. */
+	workingDir?: string;
+	/** Run the incumbent as one extra cell when no stored result exists (default: true). */
+	runIncumbent?: boolean;
+	/** Write executed cells to the history store; defaults on unless a cellRunner is injected. */
+	recordHistory?: boolean;
 }
 
 /**
@@ -1253,6 +1651,11 @@ export async function testModelAcrossTerminals(
 		: null;
 
 	const hostHome = options.homeDir ?? homedir();
+	// S4: keep the models.dev list-price cache fresh, but never in tests that
+	// inject their own cell runner (no network there).
+	if (!options.cellRunner) {
+		await refreshModelsDevCache();
+	}
 	const compatibility = listCompatibleHarnessesForModel(parsedModel, installedClis, { homeDir: hostHome }).filter(
 		(c) => !requestedHarnessSet || requestedHarnessSet.has(c.harness),
 	);
@@ -1285,6 +1688,20 @@ export async function testModelAcrossTerminals(
 			};
 		});
 
+	const preparedRunnable = runnable.map((item) =>
+		prepareProbeCell({
+			harness: item.harness,
+			parsed: parsedModel,
+			requestedEffort,
+			role: canonicalRole,
+			permissions,
+			taskId: task.id,
+			homeDir: hostHome,
+			estDurationSec: roleSpec?.estBenchDurationSecPerCell ?? 60,
+			reason: `Manual model terminal probe (${parsedModel.display})`,
+		}),
+	);
+
 	const aa = options.aaFetcher
 		? await options.aaFetcher()
 		: await fetchArtificialAnalysisCatalog({ apiKey: options.aaApiKey }).catch(
@@ -1296,70 +1713,76 @@ export async function testModelAcrossTerminals(
 			);
 	const nanKey = resolveNanApiKey();
 	const beforeIdu = snapshotUserIduFiles();
-	const billingModel: "plan" | "api" =
-		parsedModel.provider && ["anthropic", "antigravity", "openai-codex", "command-code", "minimax"].includes(parsedModel.provider)
-			? "plan"
-			: "api";
+	const shouldRecordHistory = options.recordHistory === true || options.cellRunner === undefined;
+
+	// S2: resolve the slot's current profile before running anything, so a
+	// record written by this very run can never masquerade as a previous result.
+	let knownSlotName: string | null = null;
+	let incumbentContext: {
+		slot: string;
+		harness: string;
+		profileModel: string;
+		effort: ReasoningEffort | null;
+		parsed: ReturnType<typeof parseModelSpec> | null;
+		history: ModelTestRecord | null;
+		matchingCandidate?: PreparedProbeCell;
+	} | null = null;
+	if (options.slot) {
+		const effectiveFleet = resolveEffectiveFleet({
+			fleet: options.fleet,
+			...(options.workingDir ? { workingDir: options.workingDir } : {}),
+		});
+		const resolvedSlot = resolveAgentProfile(effectiveFleet.config.profiles, options.slot);
+		const profile = resolvedSlot?.profile;
+		const rawModel = (profile?.model ?? "").trim();
+		if (resolvedSlot && profile && rawModel) {
+			const parsedIncumbent = parseModelSpec(rawModel, profile.provider);
+			const formattedIncumbent = formatProfileFieldsForHarness(profile.harness, parsedIncumbent, { homeDir: hostHome });
+			const harness = canonicalHarnessName(profile.harness);
+			knownSlotName = resolvedSlot.resolvedName;
+			incumbentContext = {
+				slot: resolvedSlot.resolvedName,
+				harness,
+				profileModel: formattedIncumbent.model,
+				effort: profile.effort ?? parsedIncumbent.effortSuffix ?? null,
+				parsed: parsedIncumbent,
+				history: findLatestModelTest({ harness, profileModel: formattedIncumbent.model, taskId: task.id }),
+				matchingCandidate: preparedRunnable.find(
+					(candidate) =>
+						canonicalHarnessName(candidate.harness) === harness &&
+						candidate.formatted.model === formattedIncumbent.model,
+				),
+			};
+		} else {
+			incumbentContext = {
+				slot: resolvedSlot?.resolvedName ?? options.slot,
+				harness: profile ? canonicalHarnessName(profile.harness) : "",
+				profileModel: "",
+				effort: profile?.effort ?? null,
+				parsed: null,
+				history: null,
+			};
+		}
+	}
 
 	const executedCells: ModelTerminalTestCell[] = [];
 	const concurrency = Math.max(1, Math.min(6, options.concurrency ?? 3));
 	let finished = 0;
 
-	await runPool(runnable, concurrency, async (item) => {
-		const formatted = formatProfileFieldsForHarness(item.harness, parsedModel, { homeDir: hostHome });
-		const effortInfo = resolveHarnessEffortArg(item.harness, requestedEffort, {
-			model: formatted.model,
-			homeDir: hostHome,
-		});
-		const effectiveCellEffort = effortInfo.supported ? requestedEffort : undefined;
-		const planCell: MiniBenchCellPlan = {
-			role: canonicalRole,
-			harness: item.harness,
-			provider: parsedModel.provider ?? item.harness,
-			modelId: parsedModel.modelId,
-			profileModel: formatted.model,
-			profileProvider: formatted.provider,
-			...(effectiveCellEffort ? { effort: effectiveCellEffort } : {}),
-			billingModel,
-			taskId: task.id,
-			permissionMode: permissions,
-			targetProfiles: [],
-			estCostUsd: 0,
-			estDurationSec: roleSpec?.estBenchDurationSecPerCell ?? 60,
-			aaScore: 0,
-			reason: `Manual model terminal probe (${parsedModel.display})`,
-		};
-
+	await runPool(preparedRunnable, concurrency, async (prepared) => {
 		const outcome = options.cellRunner
-			? await options.cellRunner(planCell, task)
-			: await runSingleShortlistCell(planCell, task, iduConfig, nanKey, aa.models, hostHome);
+			? await options.cellRunner(prepared.planCell, task)
+			: await runSingleShortlistCell(prepared.planCell, task, iduConfig, nanKey, aa.models, hostHome);
 
-		executedCells.push({
-			harness: item.harness,
-			compatible: true,
-			available: true,
-			profileProvider: formatted.provider,
-			profileModel: formatted.model,
-			...(effortInfo.effective ? { effortApplied: effortInfo.effective } : {}),
-			taskId: task.id,
-			supported: outcome.supported,
-			unsupportedReason: outcome.unsupportedReason,
-			resolved: outcome.resolved,
-			regressionsClean: outcome.regressionsClean,
-			autonomous: outcome.autonomous,
-			failToPassPassed: outcome.failToPassPassed,
-			failToPassTotal: outcome.failToPassTotal,
-			durationMs: outcome.durationMs,
-			totalTokens: outcome.totalTokens,
-			costUsd: outcome.costUsd,
-			compositeBenchScore: outcome.compositeBenchScore,
-			summaryPreview: outcome.summaryPreview,
-			error: outcome.error,
-		});
+		const cell = toTerminalTestCell(prepared, outcome);
+		executedCells.push(cell);
+		if (shouldRecordHistory) {
+			recordModelTestResult(cell, outcome, { role: canonicalRole, taskId: task.id, slot: knownSlotName });
+		}
 		finished++;
 		const sec = `${(outcome.durationMs / 1000).toFixed(1)}s`;
 		options.onProgress?.(
-			`[${finished}/${runnable.length}] ${item.harness} (${parsedModel.display}) -> resolved=${outcome.resolved} regClean=${outcome.regressionsClean} ${sec} score=${outcome.compositeBenchScore}`,
+			`[${finished}/${preparedRunnable.length}] ${prepared.harness} (${parsedModel.display}) -> resolved=${outcome.resolved} regClean=${outcome.regressionsClean} ${sec} score=${outcome.compositeBenchScore}`,
 		);
 	});
 
@@ -1369,8 +1792,8 @@ export async function testModelAcrossTerminals(
 		beforeIdu.configSha256 === afterIdu.configSha256;
 
 	executedCells.sort((a, b) => {
-		const aPass = a.supported && a.resolved && a.regressionsClean && a.autonomous ? 1 : 0;
-		const bPass = b.supported && b.resolved && b.regressionsClean && b.autonomous ? 1 : 0;
+		const aPass = isCleanPass(a) ? 1 : 0;
+		const bPass = isCleanPass(b) ? 1 : 0;
 		if (bPass !== aPass) return bPass - aPass;
 		const scoreDiff = b.compositeBenchScore - a.compositeBenchScore;
 		if (Math.abs(scoreDiff) > 0.25) return scoreDiff;
@@ -1380,7 +1803,7 @@ export async function testModelAcrossTerminals(
 		return a.durationMs - b.durationMs;
 	});
 
-	const winner = executedCells.find((c) => c.supported && c.resolved && c.regressionsClean && c.autonomous) ?? null;
+	const winner = executedCells.find(isCleanPass) ?? null;
 	const recommendedHarness = winner?.harness ?? null;
 	let recommendationReason: string;
 	if (winner) {
@@ -1392,6 +1815,70 @@ export async function testModelAcrossTerminals(
 	} else {
 		recommendationReason = `Ninguna de las ${runnable.length} terminal(es) probadas pasó ${task.id} limpiamente; podés elegir una terminal manualmente o revisar los logs.`;
 	}
+
+	let incumbent: ModelTerminalTestReport["incumbent"];
+	if (incumbentContext) {
+		const base = {
+			slot: incumbentContext.slot,
+			harness: incumbentContext.harness,
+			profileModel: incumbentContext.profileModel,
+			effort: incumbentContext.effort,
+		};
+		if (incumbentContext.history) {
+			incumbent = {
+				...base,
+				source: "history",
+				testedAt: incumbentContext.history.testedAt,
+				cell: cellFromHistoryRecord(incumbentContext.history, hostHome),
+			};
+		} else if (!incumbentContext.parsed || !incumbentContext.profileModel) {
+			incumbent = { ...base, source: "unavailable" };
+		} else if (incumbentContext.matchingCandidate) {
+			// The candidate IS the incumbent: reuse its cell instead of running it twice.
+			const match = executedCells.find(
+				(cell) =>
+					canonicalHarnessName(cell.harness) === incumbentContext!.harness &&
+					cell.profileModel === incumbentContext!.profileModel,
+			);
+			incumbent = {
+				...base,
+				source: "measured",
+				testedAt: new Date().toISOString(),
+				...(match ? { cell: match } : {}),
+			};
+		} else if (options.runIncumbent === false) {
+			incumbent = { ...base, source: "unavailable" };
+		} else {
+			const preparedIncumbent = prepareProbeCell({
+				harness: incumbentContext.harness,
+				parsed: incumbentContext.parsed,
+				requestedEffort: incumbentContext.effort ?? undefined,
+				role: canonicalRole,
+				permissions,
+				taskId: task.id,
+				homeDir: hostHome,
+				estDurationSec: roleSpec?.estBenchDurationSecPerCell ?? 60,
+				reason: `Incumbent slot probe (${incumbentContext.slot})`,
+			});
+			const incumbentOutcome = options.cellRunner
+				? await options.cellRunner(preparedIncumbent.planCell, task)
+				: await runSingleShortlistCell(preparedIncumbent.planCell, task, iduConfig, nanKey, aa.models, hostHome);
+			const incumbentCell = toTerminalTestCell(preparedIncumbent, incumbentOutcome);
+			if (shouldRecordHistory) {
+				recordModelTestResult(incumbentCell, incumbentOutcome, {
+					role: canonicalRole,
+					taskId: task.id,
+					slot: knownSlotName,
+				});
+			}
+			options.onProgress?.(
+				`[titular] ${preparedIncumbent.harness} (${preparedIncumbent.formatted.model}) -> resolved=${incumbentOutcome.resolved} regClean=${incumbentOutcome.regressionsClean} score=${incumbentOutcome.compositeBenchScore}`,
+			);
+			incumbent = { ...base, source: "measured", testedAt: new Date().toISOString(), cell: incumbentCell };
+		}
+	}
+
+	const verdict = buildModelTestVerdict(winner ?? executedCells[0] ?? null, incumbent);
 
 	return {
 		testedAt: new Date().toISOString(),
@@ -1409,5 +1896,7 @@ export async function testModelAcrossTerminals(
 		recommendationReason,
 		userConfigUntouched,
 		results: [...executedCells, ...skippedCells],
+		...(incumbent ? { incumbent } : {}),
+		verdict,
 	};
 }

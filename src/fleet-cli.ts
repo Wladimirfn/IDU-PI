@@ -25,8 +25,23 @@ import {
 	writeLocalFleetMarker,
 } from "./fleets.js";
 import { formatTerminalTestMarkdown } from "./optimizer/index.js";
-import { testModelAcrossTerminals } from "./optimizer/runner.js";
+import { formatModelTestComparison, testModelAcrossTerminals } from "./optimizer/runner.js";
+import type { ModelTerminalTestReport } from "./optimizer/types.js";
 import type { IduProfile } from "./types.js";
+
+/**
+ * L6: `--apply-to` only swaps the slot when the verdict favors the candidate,
+ * or when there is no incumbent result to compare. `--force-apply` overrides.
+ */
+export function decideTestModelApply(
+	report: ModelTerminalTestReport,
+	options: { forceApply?: boolean } = {},
+): { apply: boolean; reason: "forced" | "no-incumbent" | "candidate-won" | "incumbent-equal-or-better" } {
+	if (options.forceApply) return { apply: true, reason: "forced" };
+	if (!report.incumbent || !report.incumbent.cell) return { apply: true, reason: "no-incumbent" };
+	if (report.verdict.winner === "candidate") return { apply: true, reason: "candidate-won" };
+	return { apply: false, reason: "incumbent-equal-or-better" };
+}
 
 function flagValue(args: string[], flag: string): string | undefined {
 	const idx = args.indexOf(flag);
@@ -56,7 +71,7 @@ export function printFleetHelp(): void {
 			"  idu-pi fleet delete <name> [--json]",
 			"  idu-pi fleet migrate [--fleet <name>] [--refresh-descriptions] [--json]",
 			"  idu-pi fleet set-agent <slot> [--model <m>] [--effort <level|default>] [--harness <h>] [--test-terminals] [--fleet <f>] [--role <r>] [--permissions <p>] [--json]",
-			"  idu-pi fleet test-model --model <m> [--effort <level>] [--role <r>] [--harnesses a,b] [--apply-to <slot>] [--fleet <f>] [--include-heavy] [--json]",
+			"  idu-pi fleet test-model --model <m> [--effort <level>] [--role <r>] [--harnesses a,b] [--slot <slot>|--apply-to <slot>] [--no-incumbent-run] [--force-apply] [--fleet <f>] [--include-heavy] [--json]",
 		].join("\n"),
 	);
 }
@@ -190,13 +205,16 @@ export async function runFleetCli(args: string[]): Promise<void> {
 		case "test-model": {
 			const modelInput = flagValue(args, "--model");
 			if (!modelInput) {
-				console.error("Uso: idu-pi fleet test-model --model <provider/model> [--effort <level>] [--role <role>] [--harnesses a,b] [--apply-to <slot>] [--fleet <f>]");
+				console.error("Uso: idu-pi fleet test-model --model <provider/model> [--effort <level>] [--role <role>] [--harnesses a,b] [--slot <slot>|--apply-to <slot>] [--no-incumbent-run] [--force-apply] [--fleet <f>]");
 				process.exit(1);
 			}
 			const role = normalizeRoleLabel(flagValue(args, "--role") ?? "Trabajo");
 			const harnesses = csvFlagValues(args, "--harnesses");
 			const fleet = flagValue(args, "--fleet");
 			const applyTo = flagValue(args, "--apply-to");
+			const slot = applyTo ?? flagValue(args, "--slot");
+			const forceApply = args.includes("--force-apply");
+			const runIncumbent = !args.includes("--no-incumbent-run");
 			const includeHeavyBench = args.includes("--include-heavy");
 			const effortFlag = flagValue(args, "--effort");
 			const explicitEffort = effortFlag !== undefined ? parseReasoningEffortInput(effortFlag) : undefined;
@@ -209,11 +227,19 @@ export async function runFleetCli(args: string[]): Promise<void> {
 				harnesses,
 				includeHeavyBench,
 				homeDir: hostHome,
+				...(slot ? { slot } : {}),
+				...(fleet ? { fleet } : {}),
+				runIncumbent,
 				onProgress: asJson ? undefined : (line) => console.log(line),
 			});
 
+			// L6: name the slot's current model as the incumbent even when
+			// `--apply-to` is absent, but only `--apply-to` writes the slot.
+			const applyDecision =
+				applyTo && report.recommendedHarness ? decideTestModelApply(report, { forceApply }) : null;
+
 			let applied: unknown = null;
-			if (applyTo && report.recommendedHarness) {
+			if (applyTo && report.recommendedHarness && applyDecision?.apply) {
 				const effective = resolveEffectiveFleet({ fleet });
 				const resolvedExisting = resolveAgentProfile(effective.config.profiles, applyTo);
 				const slotName = resolvedExisting?.resolvedName ?? applyTo;
@@ -275,8 +301,13 @@ export async function runFleetCli(args: string[]): Promise<void> {
 				console.log(JSON.stringify({ report, applied }, null, 2));
 			} else {
 				console.log(formatTerminalTestMarkdown(report));
+				const comparison = formatModelTestComparison(report);
+				if (comparison) console.log(comparison);
 				if (applied) {
 					console.log(`\nAplicado automáticamente a "${applyTo}" en perfil "${fleet ?? "activo"}".`);
+				} else if (applyDecision && !applyDecision.apply) {
+					if (!comparison) console.log(`\n${report.verdict.line}`);
+					console.log("No se aplicó: el modelo actual rinde igual o mejor. Usá --force-apply para aplicarlo igual.");
 				}
 			}
 			return;
