@@ -321,6 +321,11 @@ test("resolveCoreTargetPath knows the global instruction file of every maintaine
 	assert.equal(resolveCoreTargetPath("codex", home), join(home, ".codex", "AGENTS.md"));
 	assert.equal(resolveCoreTargetPath("qwen", home), join(home, ".qwen", "QWEN.md"));
 	assert.equal(resolveCoreTargetPath("kimi", home), join(home, ".kimi", "KIMI.md"));
+	// Command Code: getUserMemoryPath() -> ~/.commandcode/AGENTS.md (dist/cli.mjs).
+	assert.equal(resolveCoreTargetPath("commandcode", home), join(home, ".commandcode", "AGENTS.md"));
+	assert.equal(resolveCoreTargetPath("cmdc", home), join(home, ".commandcode", "AGENTS.md"));
+	// MiniMax Code: readGlobalInstructions reads <dataDir>/AGENTS.md, dataDir = ~/.minimax.
+	assert.equal(resolveCoreTargetPath("mcode", home), join(home, ".minimax", "AGENTS.md"));
 	// A path that is not a harness name stays a path.
 	assert.equal(resolveCoreTargetPath("./custom.md", home), resolve("./custom.md"));
 });

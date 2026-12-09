@@ -1233,7 +1233,7 @@ async function main(): Promise<void> {
 				break;
 			}
 			console.error(
-				"Usage: idu-pi core <print|status|install|remove> [--target claude|opencode|antigravity|gemini|pi|gentle-shell|codex|qwen|kimi|all|<path>] [--dry-run] [--no-backup] [--json]",
+				"Usage: idu-pi core <print|status|install|remove> [--target claude|opencode|antigravity|gemini|pi|gentle-shell|codex|qwen|kimi|commandcode|mcode|all|<path>] [--dry-run] [--no-backup] [--json]",
 			);
 			process.exit(1);
 		}

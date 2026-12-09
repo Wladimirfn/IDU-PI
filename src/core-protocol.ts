@@ -32,8 +32,9 @@ export function renderFleetCoreBlock(): string {
 /**
  * Global instruction file each maintained harness reads, relative to the home
  * directory. Aliases that share a file (gemini/antigravity, pi/gentle-shell)
- * point at the same path. Command Code and mcode document no global
- * instruction file, so they have no entry.
+ * point at the same path. Command Code reads ~/.commandcode/AGENTS.md
+ * (getUserMemoryPath in its dist/cli.mjs); MiniMax Code reads <dataDir>/AGENTS.md
+ * with dataDir = ~/.minimax (readGlobalInstructions in its bundle).
  */
 export const CORE_TARGETS: Record<string, string[]> = {
 	claude: [".claude", "CLAUDE.md"],
@@ -45,6 +46,9 @@ export const CORE_TARGETS: Record<string, string[]> = {
 	codex: [".codex", "AGENTS.md"],
 	qwen: [".qwen", "QWEN.md"],
 	kimi: [".kimi", "KIMI.md"],
+	commandcode: [".commandcode", "AGENTS.md"],
+	cmdc: [".commandcode", "AGENTS.md"],
+	mcode: [".minimax", "AGENTS.md"],
 };
 
 export function resolveCoreTargetPath(
