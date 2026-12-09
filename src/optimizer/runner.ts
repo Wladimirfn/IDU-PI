@@ -1,4 +1,5 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { buildHarnessInvocation, collectGitChangedFiles, prepareTaskSandbox, resolveNanApiKey, snapshotUserIduFiles, spawnIsolatedWorker } from "../../bench/isolation.js";
@@ -323,6 +324,94 @@ function insertFlagsBeforePromptArg(args: string[], flags: string[]): string[] {
  * `gentle-pi`, OpenCode `skill-registry.ts`, global MCP servers) so read-only
  * sandboxes stay free of plugin side-effect files.
  */
+export type BenchCommandRunner = (
+	command: string,
+	args: string[],
+	opts: { env: NodeJS.ProcessEnv; input?: string },
+) => { status: number | null; stdout: string; stderr: string };
+
+const defaultBenchCommandRunner: BenchCommandRunner = (command, args, opts) => {
+	const resolved = unwrapCmdExecutable(command, args);
+	const res = spawnSync(resolved.command, resolved.args, {
+		env: opts.env,
+		input: opts.input,
+		encoding: "utf8",
+		timeout: 60_000,
+		windowsHide: true,
+		maxBuffer: 16 * 1024 * 1024,
+	});
+	return { status: res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+};
+
+function modelArgProvider(args: string[]): string | null {
+	const idx = args.findIndex((a) => a === "-m" || a === "--model");
+	const value = idx !== -1 ? args[idx + 1] : undefined;
+	const slash = value ? value.indexOf("/") : -1;
+	return value && slash > 0 ? value.slice(0, slash) : null;
+}
+
+/**
+ * OpenCode 2.4+ keeps live credentials in its database (`opencode.db`, table
+ * `credential`); `auth.json` is a legacy file imported once and then left stale.
+ * The sandbox gets only the model provider's credentials, piped from
+ * `opencode auth export` in the real environment into `opencode auth import`
+ * in the sandbox through stdin, so no file ever holds the secret.
+ */
+function seedOpenCodeCredentials(
+	command: string,
+	target: string,
+	realEnv: NodeJS.ProcessEnv,
+	sandboxEnv: NodeJS.ProcessEnv,
+	run: BenchCommandRunner,
+): { target: string; ok: boolean; reason?: string } {
+	const exported = run(command, ["auth", "export", target, "--standalone"], { env: realEnv });
+	if (exported.status !== 0 || !exported.stdout.trim()) {
+		return { target, ok: false, reason: `opencode auth export ${target} failed (exit ${exported.status ?? "signal"})` };
+	}
+	const imported = run(command, ["auth", "import", "--standalone"], { env: sandboxEnv, input: exported.stdout });
+	if (imported.status !== 0) {
+		return { target, ok: false, reason: `opencode auth import into the sandbox failed (exit ${imported.status ?? "signal"})` };
+	}
+	return { target, ok: true };
+}
+
+/**
+ * Deletes the sandbox database that holds seeded credentials (with its SQLite
+ * sidecars) before the sandbox itself is removed. The generic sandbox cleanup is
+ * best-effort; this one warns loudly with the path when a locked file survives,
+ * because that file holds the user's live provider credentials.
+ */
+export function removeSeededCredentialStore(
+	dbPath: string | undefined,
+	opts: { remove?: (path: string) => void; warn?: (message: string) => void; attempts?: number; sleep?: (ms: number) => void } = {},
+): boolean {
+	if (!dbPath) return true;
+	// rmSync ignores maxRetries/retryDelay for plain files (they need recursive:true),
+	// so a transient Windows lock (EBUSY/EPERM) is retried here explicitly.
+	const remove = opts.remove ?? ((p: string) => rmSync(p, { force: true }));
+	const attempts = opts.attempts ?? 6;
+	const sleep = opts.sleep ?? ((ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms));
+	const warn = opts.warn ?? ((m: string) => console.error(m));
+	const leftovers: string[] = [];
+	for (const p of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+		for (let attempt = 1; attempt <= attempts; attempt += 1) {
+			try {
+				remove(p);
+			} catch {
+				// Checked below.
+			}
+			if (!existsSync(p)) break;
+			if (attempt < attempts) sleep(250);
+		}
+		if (existsSync(p)) leftovers.push(p);
+	}
+	if (leftovers.length > 0) {
+		warn(`[idu-pi] could not delete the benchmark sandbox database that holds your provider credentials; delete it by hand: ${leftovers.join(", ")}`);
+		return false;
+	}
+	return true;
+}
+
 export function prepareHostBenchmarkInvocation(params: {
 	harness: string;
 	command: string;
@@ -331,7 +420,17 @@ export function prepareHostBenchmarkInvocation(params: {
 	runId: string;
 	realHome?: string;
 	baseEnv?: NodeJS.ProcessEnv;
-}): { command: string; args: string[]; env: NodeJS.ProcessEnv } {
+	/** Injectable for tests; runs `opencode auth export|import`. */
+	runCommand?: BenchCommandRunner;
+}): {
+	command: string;
+	args: string[];
+	env: NodeJS.ProcessEnv;
+	/** OpenCode only: whether the sandbox received the provider's live credentials. */
+	credentialSeed?: { target: string; ok: boolean; reason?: string };
+	/** OpenCode only: the sandbox database that holds the seeded credentials; remove it after the cell. */
+	credentialStorePath?: string;
+} {
 	const harness = canonicalHarnessName(params.harness.trim().toLowerCase());
 	const realHome = params.realHome ?? homedir();
 	let args = [...params.args];
@@ -392,10 +491,8 @@ export function prepareHostBenchmarkInvocation(params: {
 		const isolatedCfgPath = join(ocCfgDir, "opencode.json");
 		writeFileSync(isolatedCfgPath, JSON.stringify(sanitizedConfigObj, null, 2), "utf8");
 
-		const realAuthPath = join(realHome, ".local", "share", "opencode", "auth.json");
-		if (existsSync(realAuthPath)) {
-			copyFileSync(realAuthPath, join(ocDataDir, "auth.json"));
-		}
+		// Credentials are seeded after the sandbox env is built (see seedOpenCodeCredentials);
+		// the legacy auth.json is never copied because OpenCode would import its stale keys.
 		const realModelsCache = join(realHome, ".cache", "opencode", "models.json");
 		if (existsSync(realModelsCache)) {
 			copyFileSync(realModelsCache, join(ocCacheDir, "models.json"));
@@ -408,17 +505,41 @@ export function prepareHostBenchmarkInvocation(params: {
 		extraEnv.XDG_STATE_HOME = join(ocHome, ".local", "state");
 		extraEnv.XDG_CACHE_HOME = join(ocHome, ".cache");
 		extraEnv.OPENCODE_CONFIG = isolatedCfgPath;
+		extraEnv.OPENCODE_DB = join(ocDataDir, "opencode.db");
+		args = insertFlagsBeforePromptArg(args, ["--standalone"]);
 	}
 
+	const baseEnv = params.baseEnv ?? process.env;
 	const env = buildWorkerSpawnEnv(
 		{
 			harness: params.harness,
 			args,
 			env: extraEnv,
 		},
-		params.baseEnv ?? process.env,
+		baseEnv,
 		realHome,
 	);
+	if (harness === "opencode") {
+		const credentialStorePath = env.OPENCODE_DB;
+		const target = modelArgProvider(args);
+		if (!target) {
+			return {
+				command: params.command,
+				args,
+				env,
+				credentialStorePath,
+				credentialSeed: {
+					target: "",
+					ok: false,
+					reason: "the model has no provider prefix (-m provider/model), so its credentials cannot be seeded into the sandbox",
+				},
+			};
+		}
+		const realEnv: NodeJS.ProcessEnv = { ...baseEnv };
+		delete realEnv.OPENCODE_DB;
+		const credentialSeed = seedOpenCodeCredentials(params.command, target, realEnv, env, params.runCommand ?? defaultBenchCommandRunner);
+		return { command: params.command, args, env, credentialSeed, credentialStorePath };
+	}
 	return { command: params.command, args, env };
 }
 
@@ -433,6 +554,7 @@ async function runSingleShortlistCell(
 	const runId = `opt_${cell.harness}_${cell.modelId}_${task.id}`;
 	const sentinel = `IDU_OPT_SENTINEL_${runId}_${Math.random().toString(36).slice(2, 7)}`;
 	const sb = prepareTaskSandbox(task, sentinel);
+	let credentialStorePath: string | undefined;
 
 	try {
 		const useControlledNan = cell.provider === "nan" && nanKey !== null && NAN_CONTROLLED_HARNESSES.has(cell.harness.toLowerCase());
@@ -500,6 +622,32 @@ async function runSingleShortlistCell(
 				runId,
 				realHome,
 			});
+			credentialStorePath = isolated.credentialStorePath;
+			if (isolated.credentialSeed && !isolated.credentialSeed.ok) {
+				// Running without the provider's credentials would only fail as a confusing auth error.
+				return {
+					role: cell.role,
+					harness: cell.harness,
+					provider: cell.provider,
+					modelId: cell.modelId,
+					profileModel: cell.profileModel,
+					profileProvider: cell.profileProvider,
+					billingModel: cell.billingModel,
+					taskId: task.id,
+					supported: false,
+					unsupportedReason: isolated.credentialSeed.reason,
+					resolved: false,
+					regressionsClean: true,
+					autonomous: false,
+					failToPassPassed: 0,
+					failToPassTotal: 1,
+					durationMs: 0,
+					totalTokens: null,
+					costUsd: null,
+					compositeBenchScore: 0,
+					summaryPreview: "",
+				};
+			}
 			const unwrapped = unwrapCmdExecutable(isolated.command, isolated.args);
 			command = unwrapped.command;
 			args = unwrapped.args;
@@ -559,6 +707,7 @@ async function runSingleShortlistCell(
 			compositeBenchScore: scoreMeasuredCell(partial, cell.role),
 		};
 	} finally {
+		removeSeededCredentialStore(credentialStorePath);
 		sb.cleanup();
 	}
 }

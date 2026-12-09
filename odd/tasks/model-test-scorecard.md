@@ -1,0 +1,34 @@
+# Model test scorecard
+Objective: `idu-pi fleet test-model` grades a candidate against the model already in the slot, with quality, time, tokens, cost and share of the subscription plan, so agents and users can pick the best, cheapest and most varied models. Branch: `feat/model-test-scorecard`. Delivery: ask-on-risk. Runner: node:test (`node scripts/run-tests-isolated.mjs`).
+
+## Specs
+- S1: The test result shows, for the candidate and for the slot's current model, these rows in the user's own table: "Pruebas ocultas", "Suite completa", "Tiempo", "Tokens de entrada", "Costo estimado al precio de lista", "Plan consumido por tarea" (percent plus tasks per month), "Tocó IDU_WORKER o llamó a idu-pi". Reference table from the user (verbatim):
+  ```
+  │     glm-5.3-flash (work-3)      │   deepseek-v4.1-flash (work-1)    │
+  │ Pruebas ocultas                   │ 26/26                           │ 26/26                             │
+  │ Suite completa                    │ pasa                            │ pasa                              │
+  │ Tiempo                            │ 18 min                          │ 13 min                            │
+  │ Tokens de entrada                 │ 527k                            │ 185k                              │
+  │ Costo estimado al precio de lista │ ~$0,19                          │ ~$0,04                            │
+  │ Plan consumido por tarea          │ ~0,32% (unas 300 tareas al mes) │ ~0,04% (unas 2.300 tareas al mes) │
+  │ Tocó IDU_WORKER o llamó a idu-pi  │ no                              │ no
+  ```
+- S2: "compare con el modelo que estaba anterior al momento de generer ek test mas el retsultado anterior": when `--apply-to <slot>` (or `--slot <slot>`) names a slot, the comparison column is the model the slot holds at test time, with its previous stored result for the same task. Assumption: if there is no stored result, the incumbent runs in the same test so both columns are measured on the same day.
+- S3: Every test result is stored (per harness, model, effort and task, with date) so later tests can show "el resultado anterior".
+- S4: Cost and plan share come from data, not guesses: list prices from models.dev (`https://models.dev/api.json`, cached) and the Command Code catalog (`~/.commandcode/cache/model-catalog/v1/*.json` `pricing`); per-model plan limits from a dated, user-editable table seeded from https://opencode.ai/console/go (Go limits on 2026-12-09: deepseek-v4.1-flash $100, mimo-v2.6-flash $60, glm-5.3-flash $60, qwen3.8-flash $30, minimax-m3.1-flash $20, mimo-v2.6-pro $15, kimi-k3.1-pro $60). Plan share per task = list cost of the run / the model's monthly limit. A missing price or limit shows "sin dato", never a guess.
+- S5: The worker-guard row: the run's log is checked for changes to `IDU_WORKER` and for calls to idu-pi tools or the idu-pi CLI.
+- S6: "necesito que asigenes los mejores modelos mas vartaos y mejor caldia ... otros agente spuedan tener un mejor criterio al igual que el usurio que va a cambiarlo manual": the report ends with a one-line verdict that ranks by: passes the task cleanly, then quality score, then plan share per task, then time. The same data is in `--json` for agents, and the TUI/manual flow shows it before applying.
+- S7: `fleet test-model` must work for OpenCode Go: the benchmark sandbox must not use the stale `~/.local/share/opencode/auth.json` (live credentials are in `opencode.db`); today every opencode-go cell fails with "This API key has expired".
+
+## Tasks
+- [x] T1 (S7): fix OpenCode credentials in the benchmark sandbox. Route: explore-1 mapped it, then inline. Risk: item 2 (credentials), independent verifier pending.
+- [ ] T2 (S4): plan economics module (prices, dated limits table, plan share). Route: TBD.
+- [ ] T3 (S3, S5): result history store and worker-guard log check. Route: TBD.
+- [ ] T4 (S1, S2, S6): comparison against the incumbent, text table, verdict, JSON, TUI. Route: TBD.
+- [ ] T5: README and help text.
+
+## Log
+- L1 (user, 2026-12-09, verbatim): "esta es la comparacion en los test que necesitamos agrgar por que ya nos da una nota nos faltava justo esto [table] , si mergea . es portante esto y compare con el modelo que estaba anterior al momento de generer ek test mas el retsultado anterior pero ejemplo cuando te digo necesito que asigenes los mejores modelos mas vartaos y mejor caldia dcomo ejemplo peudas tener o otros agente spuedan tener un mejor criterio al igual que el usurio que va a cambiarlo manual"
+- L2: Evidence. The work-1..3 trial and the glm-5.3-flash trial (Engram fleet/work-slot-writer-trial, fleet/opencode-go-plan-economics). OpenCode Go bills a dollar allowance at list price with per-model monthly limits (20% per 5 hours, 50% per week). On the same task GLM matched DeepSeek's quality at about 7x the plan cost.
+- L3: Before starting, PR #749 was merged (Command Code key mismatch) and work-3 was set back to opencode-go/deepseek-v4.1-flash.
+- L4: T1 evidence. explore-1 found that OpenCode 2.4.6 keeps credentials in the opencode.db `credential` table and imports auth.json only once. The fix pipes `opencode auth export <provider>` into `opencode auth import` in the sandbox through stdin, sets OPENCODE_DB inside the sandbox and adds `--standalone`. Real check: `fleet test-model --model opencode-go/deepseek-v4.1-flash --role Trabajo --harnesses opencode` resolved 2/2 with regressions clean and score 88.33 in 138s (before the fix: score 10, "This API key has expired"). Suite: 590 pass, 1 skipped, 0 fail.
