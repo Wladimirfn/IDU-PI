@@ -258,3 +258,39 @@ export function removeFleetCoreBlock(
 	}
 	return { targetPath, removed: true, dryRun, backupPath };
 }
+
+export interface CoreTargetRemoveResult {
+	target: string;
+	targetPath: string;
+	/** skipped: the file does not exist or does not carry the block; nothing was touched. */
+	action: "removed" | "skipped";
+	backupPath: string | null;
+}
+
+/**
+ * Removes the block from every harness file in CORE_TARGETS that carries it.
+ * A missing file, or a file without the block, is skipped: never created,
+ * never written, no backup, and its directory is never created. Shared paths
+ * are visited once (first alias in CORE_TARGETS order wins), exactly like
+ * `installFleetCoreBlockEverywhere`.
+ */
+export function removeFleetCoreBlockEverywhere(
+	homeDir: string = homedir(),
+	options: { dryRun?: boolean; backup?: boolean; now?: () => number } = {},
+): CoreTargetRemoveResult[] {
+	const results: CoreTargetRemoveResult[] = [];
+	const seen = new Set<string>();
+	for (const target of Object.keys(CORE_TARGETS)) {
+		const targetPath = resolveCoreTargetPath(target, homeDir);
+		if (seen.has(targetPath)) continue;
+		seen.add(targetPath);
+		const res = removeFleetCoreBlock(targetPath, options);
+		results.push({
+			target,
+			targetPath,
+			action: res.removed ? "removed" : "skipped",
+			backupPath: res.backupPath,
+		});
+	}
+	return results;
+}
