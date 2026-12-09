@@ -33,8 +33,10 @@ import {
 	IDU_FLEET_MAX_BYTES,
 	inspectFleetCoreBlock,
 	installFleetCoreBlock,
+	installFleetCoreBlockEverywhere,
 	removeFleetCoreBlock,
 	renderFleetCoreBlock,
+	resolveCoreTargetPath,
 } from "../src/core-protocol.js";
 import { buildWorkerBrief, findLatestOddTask } from "../src/brief.js";
 import type { IduConfig, IduProfile } from "../src/types.js";
@@ -184,26 +186,199 @@ test("Pilar 1: renderFleetCoreBlock fits <= 1 KB and install/remove is idempoten
 		const target = join(dir, "CLAUDE.md");
 		writeFileSync(target, "# User Rules\nKeep my custom rules.\n", "utf8");
 
-		const appended = installFleetCoreBlock(target);
-		assert.equal(appended.action, "appended");
-		assert.ok(appended.backupPath && existsSync(appended.backupPath));
+		const prepended = installFleetCoreBlock(target);
+		assert.equal(prepended.action, "prepended");
+		assert.ok(prepended.backupPath && existsSync(prepended.backupPath));
 
 		const inspected = inspectFleetCoreBlock(target);
 		assert.equal(inspected.installed, true);
+		assert.equal(inspected.atTop, true);
 		assert.equal(inspected.upToDate, true);
 
 		const second = installFleetCoreBlock(target);
 		assert.equal(second.action, "unchanged");
 
 		const content = readFileSync(target, "utf8");
+		assert.ok(content.startsWith(`${block}\n`), "block must be the first thing in the file");
 		assert.ok(content.includes("Keep my custom rules."));
-		assert.ok(content.includes(IDU_FLEET_BLOCK_START));
 
 		const removed = removeFleetCoreBlock(target);
 		assert.equal(removed.removed, true);
 		const afterRemove = readFileSync(target, "utf8");
 		assert.ok(afterRemove.includes("Keep my custom rules."));
 		assert.ok(!afterRemove.includes(IDU_FLEET_BLOCK_START));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("Fleet core block: workers keep their native harness, orchestrator precedence is explicit and maps ODD workers to slots", () => {
+	const block = renderFleetCoreBlock();
+	const workerLine = block.split("\n").find((l) => l.includes("**Worker guard:**")) ?? "";
+	const precedenceLine = block.split("\n").find((l) => l.includes("**Orchestrator precedence:**")) ?? "";
+
+	assert.ok(block.includes("MANDATORY"), "block must carry the same weight as the generic orchestrator rules");
+	// Workers use their own harness as designed; only idu-pi is cut off.
+	assert.ok(!workerLine.includes("never delegate"), "worker guard must not forbid the harness's own subagents");
+	assert.ok(workerLine.includes("native subagents"), "worker guard must keep the native harness available");
+	assert.ok(workerLine.includes("never reach idu-pi"));
+	assert.ok(workerLine.includes("`idu-pi` CLI"), "worker guard must close the CLI route too");
+	assert.ok(workerLine.includes("never change `IDU_WORKER`"), "worker guard must forbid clearing the marker");
+	// Precedence applies to the orchestrator only, and names what it overrides.
+	assert.ok(precedenceLine.includes("when `idu_delegate` is available"), "precedence must not bind workers");
+	assert.ok(precedenceLine.includes("overrides harness-native subagents"));
+	for (const section of ["Agent Teams Lite", "Implementation Routing", "ODD worker assignments"]) {
+		assert.ok(precedenceLine.includes(section), `precedence must name '${section}'`);
+	}
+	assert.ok(precedenceLine.includes("gentle-ai review"), "RDD review CLI must stay usable");
+	assert.ok(block.indexOf("**Worker guard:**") < block.indexOf("**Orchestrator precedence:**"));
+	for (const mapping of ["`odd-explorer` -> `explore-1..3`", "`odd-worker` -> `work-1..3`", "`odd-verify` -> `audit-1..5`"]) {
+		assert.ok(block.includes(mapping), `block must map ${mapping}`);
+	}
+});
+
+test("installFleetCoreBlock moves a block found below the top to the start of the file, once", () => {
+	const block = renderFleetCoreBlock();
+	const oldBlock = `${IDU_FLEET_BLOCK_START}\n## IDU-PI Fleet & Core Discipline\n- old rule\n${IDU_FLEET_BLOCK_END}`;
+	const dir = mkdtempSync(join(tmpdir(), "idu-core-move-"));
+	try {
+		const target = join(dir, "CLAUDE.md");
+		writeFileSync(target, `# Generic orchestrator\nLong rules.\n\n${oldBlock}\n\n## Tail\nKeep me.\n`, "utf8");
+
+		const before = inspectFleetCoreBlock(target);
+		assert.equal(before.installed, true);
+		assert.equal(before.atTop, false);
+		assert.equal(before.upToDate, false);
+
+		const moved = installFleetCoreBlock(target);
+		assert.equal(moved.action, "moved");
+		assert.ok(moved.backupPath && existsSync(moved.backupPath));
+
+		const content = readFileSync(target, "utf8");
+		assert.ok(content.startsWith(`${block}\n`), "block must be the first thing in the file");
+		assert.equal(content.split(IDU_FLEET_BLOCK_START).length - 1, 1, "exactly one block after the move");
+		assert.ok(!content.includes("- old rule"), "the stale block must be gone");
+		assert.ok(content.includes("# Generic orchestrator\nLong rules."));
+		assert.ok(content.includes("## Tail\nKeep me."));
+
+		const after = inspectFleetCoreBlock(target);
+		assert.equal(after.atTop, true);
+		assert.equal(after.upToDate, true);
+		assert.equal(installFleetCoreBlock(target).action, "unchanged");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("installFleetCoreBlock never swallows user text after an unterminated start marker", () => {
+	const block = renderFleetCoreBlock();
+	const dir = mkdtempSync(join(tmpdir(), "idu-core-orphan-"));
+	try {
+		const target = join(dir, "CLAUDE.md");
+		writeFileSync(
+			target,
+			`${IDU_FLEET_BLOCK_START}\nKEEP USER TEXT\n${IDU_FLEET_BLOCK_START}\nold\n${IDU_FLEET_BLOCK_END}\nTail\n`,
+			"utf8",
+		);
+
+		assert.equal(inspectFleetCoreBlock(target).atTop, false, "the valid block does not open the file");
+		assert.equal(installFleetCoreBlock(target).action, "moved");
+		const content = readFileSync(target, "utf8");
+		assert.ok(content.startsWith(`${block}\n`));
+		assert.ok(content.includes("KEEP USER TEXT"), "text after an orphan start marker must survive");
+		assert.ok(content.includes("Tail"));
+		assert.ok(!content.includes("\nold\n"), "the stale block must be gone");
+		assert.equal(installFleetCoreBlock(target).action, "unchanged");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("inspectFleetCoreBlock reports duplicated blocks as stale, matching what install does", () => {
+	const block = renderFleetCoreBlock();
+	const dir = mkdtempSync(join(tmpdir(), "idu-core-dup-"));
+	try {
+		const target = join(dir, "CLAUDE.md");
+		writeFileSync(target, `${block}\n\n# Rules\n\n${block}\n`, "utf8");
+
+		assert.equal(inspectFleetCoreBlock(target).upToDate, false);
+		assert.equal(installFleetCoreBlock(target).action, "moved");
+		assert.equal(readFileSync(target, "utf8"), `${block}\n\n# Rules\n`);
+		assert.equal(inspectFleetCoreBlock(target).upToDate, true);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("resolveCoreTargetPath knows the global instruction file of every maintained harness", () => {
+	const home = join(tmpdir(), "idu-core-home");
+	assert.equal(resolveCoreTargetPath("claude", home), join(home, ".claude", "CLAUDE.md"));
+	assert.equal(resolveCoreTargetPath("opencode", home), join(home, ".config", "opencode", "AGENTS.md"));
+	assert.equal(resolveCoreTargetPath("antigravity", home), join(home, ".gemini", "GEMINI.md"));
+	assert.equal(resolveCoreTargetPath("gemini", home), join(home, ".gemini", "GEMINI.md"));
+	assert.equal(resolveCoreTargetPath("pi", home), join(home, ".pi", "agent", "AGENTS.md"));
+	assert.equal(resolveCoreTargetPath("gentle-shell", home), join(home, ".pi", "agent", "AGENTS.md"));
+	assert.equal(resolveCoreTargetPath("codex", home), join(home, ".codex", "AGENTS.md"));
+	assert.equal(resolveCoreTargetPath("qwen", home), join(home, ".qwen", "QWEN.md"));
+	assert.equal(resolveCoreTargetPath("kimi", home), join(home, ".kimi", "KIMI.md"));
+	// Command Code: getUserMemoryPath() -> ~/.commandcode/AGENTS.md (dist/cli.mjs).
+	assert.equal(resolveCoreTargetPath("commandcode", home), join(home, ".commandcode", "AGENTS.md"));
+	assert.equal(resolveCoreTargetPath("cmdc", home), join(home, ".commandcode", "AGENTS.md"));
+	// MiniMax Code: readGlobalInstructions reads <dataDir>/AGENTS.md, dataDir = ~/.minimax.
+	assert.equal(resolveCoreTargetPath("mcode", home), join(home, ".minimax", "AGENTS.md"));
+	// A path that is not a harness name stays a path.
+	assert.equal(resolveCoreTargetPath("./custom.md", home), resolve("./custom.md"));
+});
+
+test("installFleetCoreBlockEverywhere installs only for harnesses present on the machine", () => {
+	const block = renderFleetCoreBlock();
+	const home = mkdtempSync(join(tmpdir(), "idu-core-all-"));
+	try {
+		mkdirSync(join(home, ".claude"), { recursive: true });
+		writeFileSync(join(home, ".claude", "CLAUDE.md"), "# Mine\n", "utf8");
+		mkdirSync(join(home, ".pi", "agent"), { recursive: true }); // installed, no AGENTS.md yet
+
+		const results = installFleetCoreBlockEverywhere(home, { backup: false });
+		const byTarget = Object.fromEntries(results.map((r) => [r.target, r]));
+
+		assert.equal(byTarget.claude.action, "prepended");
+		assert.equal(byTarget.pi.action, "created", "an installed harness without the file gets one");
+		assert.equal(byTarget.codex.action, "skipped", "a harness that is not installed is left alone");
+		assert.ok(!existsSync(join(home, ".codex")), "skipping must not create the harness directory");
+		assert.ok(readFileSync(join(home, ".claude", "CLAUDE.md"), "utf8").startsWith(`${block}\n`));
+		assert.equal(readFileSync(join(home, ".pi", "agent", "AGENTS.md"), "utf8"), `${block}\n`);
+		// Aliases that share a file (gemini/antigravity, pi/gentle-shell) are visited once.
+		assert.equal(new Set(results.map((r) => r.targetPath)).size, results.length);
+
+		const again = installFleetCoreBlockEverywhere(home, { backup: false });
+		assert.ok(again.every((r) => r.action === "unchanged" || r.action === "skipped"));
+
+		// onlyWhereInstalled (used by `idu-pi update`): refresh existing blocks, add none.
+		mkdirSync(join(home, ".codex"), { recursive: true });
+		writeFileSync(join(home, ".codex", "AGENTS.md"), "# Codex rules\n", "utf8");
+		writeFileSync(join(home, ".claude", "CLAUDE.md"), `# Mine\n\n${IDU_FLEET_BLOCK_START}\n- old\n${IDU_FLEET_BLOCK_END}\n`, "utf8");
+		const refreshed = Object.fromEntries(
+			installFleetCoreBlockEverywhere(home, { backup: false, onlyWhereInstalled: true }).map((r) => [r.target, r]),
+		);
+		assert.equal(refreshed.claude.action, "moved");
+		assert.equal(refreshed.codex.action, "skipped", "a file without the block is not touched");
+		assert.equal(readFileSync(join(home, ".codex", "AGENTS.md"), "utf8"), "# Codex rules\n");
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("installFleetCoreBlock updates a stale block that is already at the top in place", () => {
+	const block = renderFleetCoreBlock();
+	const oldBlock = `${IDU_FLEET_BLOCK_START}\n- old rule\n${IDU_FLEET_BLOCK_END}`;
+	const dir = mkdtempSync(join(tmpdir(), "idu-core-update-"));
+	try {
+		const target = join(dir, "CLAUDE.md");
+		writeFileSync(target, `${oldBlock}\n\n# User Rules\nKeep my custom rules.\n`, "utf8");
+
+		const updated = installFleetCoreBlock(target);
+		assert.equal(updated.action, "updated");
+		assert.equal(readFileSync(target, "utf8"), `${block}\n\n# User Rules\nKeep my custom rules.\n`);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

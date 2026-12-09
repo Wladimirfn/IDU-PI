@@ -108,7 +108,13 @@ function updateIduPi(deps: UpdateDeps, options: UpdateOptions): UpdateStep {
 	if (!pnpm) return { ...step, message: NO_PNPM };
 	const installArgs = ["install", "--frozen-lockfile", "--ignore-scripts"];
 	const buildArgs = ["build"];
-	step.commands = [fmt("git", ["pull", "--ff-only"]), `${fmtPnpm(pnpm, installArgs)} (only when package.json or pnpm-lock.yaml changed)`, fmtPnpm(pnpm, buildArgs), "idu-pi --version"];
+	step.commands = [
+		fmt("git", ["pull", "--ff-only"]),
+		`${fmtPnpm(pnpm, installArgs)} (only when package.json or pnpm-lock.yaml changed)`,
+		fmtPnpm(pnpm, buildArgs),
+		"idu-pi --version",
+		"idu-pi core install --target installed",
+	];
 	if (options.dryRun) return { ...step, status: "dry_run", message: `would fast-forward ${upstream.stdout.trim()} in ${root}` };
 
 	const before = git("rev-parse", "HEAD").stdout.trim();
@@ -132,6 +138,14 @@ function updateIduPi(deps: UpdateDeps, options: UpdateOptions): UpdateStep {
 	const to = parseVersion(version.stdout);
 	if (version.status !== 0 || !to) return { ...step, message: `the rebuilt CLI did not report a version: ${(version.stderr || version.stdout).trim()}` };
 
+	// The fleet core block in each CLI's instruction file comes from this code. Refresh it
+	// with the rebuilt CLI wherever the user already installed it; never add new files here.
+	const core = deps.run(process.execPath, [join(root, "dist", "src", "cli.js"), "core", "install", "--target", "installed"]);
+	const coreNote =
+		core.status === 0
+			? "; refreshed the fleet core block where it was installed"
+			: "; could not refresh the fleet core block, run `idu-pi core install --target installed`";
+
 	let changelog: ChangelogEntry[] = [];
 	try {
 		changelog = readChangelog({ repoDir: root, since: before }).entries;
@@ -145,7 +159,7 @@ function updateIduPi(deps: UpdateDeps, options: UpdateOptions): UpdateStep {
 		to,
 		changelog,
 		pendingAction: PENDING["idu-pi"],
-		message: `fast-forwarded ${before.slice(0, 7)}..${after.slice(0, 7)} (${changelog.length} commits), built and verified idu-pi ${to}`,
+		message: `fast-forwarded ${before.slice(0, 7)}..${after.slice(0, 7)} (${changelog.length} commits), built and verified idu-pi ${to}${coreNote}`,
 	};
 }
 
