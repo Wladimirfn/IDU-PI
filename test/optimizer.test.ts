@@ -15,6 +15,7 @@ import {
 	parseAaLeaderboardHtml,
 	parseCsvFlag,
 	prepareHostBenchmarkInvocation,
+	removeSeededCredentialStore,
 	proposeOptimization,
 	ROLE_OBJECTIVES,
 	runOptimizationBench,
@@ -1110,6 +1111,32 @@ test("prepareHostBenchmarkInvocation isolates pi, commandcode, and opencode from
 	}
 });
 
+test("removeSeededCredentialStore deletes the sandbox credential database and warns loudly when it cannot", () => {
+	const root = mkdtempSync(join(tmpdir(), "idu-bench-cred-rm-"));
+	try {
+		const db = join(root, "opencode.db");
+		for (const p of [db, `${db}-wal`, `${db}-shm`]) writeFileSync(p, "secret", "utf8");
+		const warnings: string[] = [];
+		assert.equal(removeSeededCredentialStore(db, { warn: (m) => warnings.push(m) }), true);
+		assert.equal([db, `${db}-wal`, `${db}-shm`].some((p) => existsSync(p)), false);
+		assert.equal(warnings.length, 0);
+
+		writeFileSync(db, "secret", "utf8");
+		const locked = removeSeededCredentialStore(db, {
+			warn: (m) => warnings.push(m),
+			remove: () => {
+				throw new Error("EBUSY: resource busy or locked");
+			},
+		});
+		assert.equal(locked, false);
+		assert.equal(warnings.length, 1);
+		assert.ok(warnings[0].includes(db));
+		assert.match(warnings[0], /credentials/i);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("prepareHostBenchmarkInvocation gives OpenCode live credentials through auth export/import, never the legacy auth.json", () => {
 	const root = mkdtempSync(join(tmpdir(), "idu-bench-oc-cred-"));
 	try {
@@ -1173,6 +1200,26 @@ test("prepareHostBenchmarkInvocation gives OpenCode live credentials through aut
 		});
 		assert.equal(failing.credentialSeed?.ok, false);
 		assert.match(failing.credentialSeed?.reason ?? "", /export/);
+
+		// A model without a provider prefix cannot be seeded: say so instead of running without credentials.
+		let providerlessCalls = 0;
+		const providerless = prepareHostBenchmarkInvocation({
+			harness: "opencode",
+			command: "opencode",
+			args: ["run", "-m", "deepseek-v4.1-flash", "task prompt"],
+			isolationRoot: join(root, "iso3"),
+			runId: "oc-cred-3",
+			realHome: fakeHome,
+			baseEnv: {},
+			runCommand: () => {
+				providerlessCalls += 1;
+				return { status: 0, stdout: "{}", stderr: "" };
+			},
+		});
+		assert.equal(providerlessCalls, 0);
+		assert.equal(providerless.credentialSeed?.ok, false);
+		assert.match(providerless.credentialSeed?.reason ?? "", /provider/);
+		assert.equal(prep.credentialStorePath, prep.env.OPENCODE_DB);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -375,6 +375,35 @@ function seedOpenCodeCredentials(
 	return { target, ok: true };
 }
 
+/**
+ * Deletes the sandbox database that holds seeded credentials (with its SQLite
+ * sidecars) before the sandbox itself is removed. The generic sandbox cleanup is
+ * best-effort; this one warns loudly with the path when a locked file survives,
+ * because that file holds the user's live provider credentials.
+ */
+export function removeSeededCredentialStore(
+	dbPath: string | undefined,
+	opts: { remove?: (path: string) => void; warn?: (message: string) => void } = {},
+): boolean {
+	if (!dbPath) return true;
+	const remove = opts.remove ?? ((p: string) => rmSync(p, { force: true, maxRetries: 6, retryDelay: 250 }));
+	const warn = opts.warn ?? ((m: string) => console.error(m));
+	const leftovers: string[] = [];
+	for (const p of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+		try {
+			remove(p);
+		} catch {
+			// Checked below.
+		}
+		if (existsSync(p)) leftovers.push(p);
+	}
+	if (leftovers.length > 0) {
+		warn(`[idu-pi] could not delete the benchmark sandbox database that holds your provider credentials; delete it by hand: ${leftovers.join(", ")}`);
+		return false;
+	}
+	return true;
+}
+
 export function prepareHostBenchmarkInvocation(params: {
 	harness: string;
 	command: string;
@@ -391,6 +420,8 @@ export function prepareHostBenchmarkInvocation(params: {
 	env: NodeJS.ProcessEnv;
 	/** OpenCode only: whether the sandbox received the provider's live credentials. */
 	credentialSeed?: { target: string; ok: boolean; reason?: string };
+	/** OpenCode only: the sandbox database that holds the seeded credentials; remove it after the cell. */
+	credentialStorePath?: string;
 } {
 	const harness = canonicalHarnessName(params.harness.trim().toLowerCase());
 	const realHome = params.realHome ?? homedir();
@@ -481,12 +512,25 @@ export function prepareHostBenchmarkInvocation(params: {
 		realHome,
 	);
 	if (harness === "opencode") {
+		const credentialStorePath = env.OPENCODE_DB;
 		const target = modelArgProvider(args);
-		if (!target) return { command: params.command, args, env };
+		if (!target) {
+			return {
+				command: params.command,
+				args,
+				env,
+				credentialStorePath,
+				credentialSeed: {
+					target: "",
+					ok: false,
+					reason: "the model has no provider prefix (-m provider/model), so its credentials cannot be seeded into the sandbox",
+				},
+			};
+		}
 		const realEnv: NodeJS.ProcessEnv = { ...baseEnv };
 		delete realEnv.OPENCODE_DB;
 		const credentialSeed = seedOpenCodeCredentials(params.command, target, realEnv, env, params.runCommand ?? defaultBenchCommandRunner);
-		return { command: params.command, args, env, credentialSeed };
+		return { command: params.command, args, env, credentialSeed, credentialStorePath };
 	}
 	return { command: params.command, args, env };
 }
@@ -502,6 +546,7 @@ async function runSingleShortlistCell(
 	const runId = `opt_${cell.harness}_${cell.modelId}_${task.id}`;
 	const sentinel = `IDU_OPT_SENTINEL_${runId}_${Math.random().toString(36).slice(2, 7)}`;
 	const sb = prepareTaskSandbox(task, sentinel);
+	let credentialStorePath: string | undefined;
 
 	try {
 		const useControlledNan = cell.provider === "nan" && nanKey !== null && NAN_CONTROLLED_HARNESSES.has(cell.harness.toLowerCase());
@@ -569,6 +614,7 @@ async function runSingleShortlistCell(
 				runId,
 				realHome,
 			});
+			credentialStorePath = isolated.credentialStorePath;
 			if (isolated.credentialSeed && !isolated.credentialSeed.ok) {
 				// Running without the provider's credentials would only fail as a confusing auth error.
 				return {
@@ -653,6 +699,7 @@ async function runSingleShortlistCell(
 			compositeBenchScore: scoreMeasuredCell(partial, cell.role),
 		};
 	} finally {
+		removeSeededCredentialStore(credentialStorePath);
 		sb.cleanup();
 	}
 }
