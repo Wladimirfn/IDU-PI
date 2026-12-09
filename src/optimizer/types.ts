@@ -278,6 +278,10 @@ export interface ModelTerminalTestCell {
 	compatible: boolean;
 	available: boolean;
 	incompatibleReason?: string;
+	/** ping: a real call decided compatibility; rules: the static rules did. */
+	compatibilityEvidence?: "ping" | "rules";
+	/** When the deciding ping ran. */
+	compatibilityCheckedAt?: string;
 	profileProvider?: string;
 	profileModel: string;
 	effortApplied?: ReasoningEffort;

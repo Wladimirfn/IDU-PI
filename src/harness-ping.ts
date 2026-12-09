@@ -39,6 +39,7 @@ export interface PingProbeOutput {
 	stdout: string;
 	stderr?: string;
 	error?: string;
+	timedOut?: boolean;
 }
 
 export type PingProbeFn = (call: PingProbeCall) => Promise<PingProbeOutput>;
@@ -101,6 +102,9 @@ const spawnProbe: PingProbeFn = (call) =>
 				stdio: ["ignore", "pipe", "pipe"],
 				shell: false,
 				windowsHide: true,
+				// On POSIX the child gets its own process group, so the timeout kill
+				// (kill(-pid)) also reaches the harness's own children.
+				detached: process.platform !== "win32",
 			});
 		} catch (err) {
 			resolve({ exitCode: null, stdout: "", error: err instanceof Error ? err.message : String(err) });
@@ -108,7 +112,7 @@ const spawnProbe: PingProbeFn = (call) =>
 		}
 		const timer = setTimeout(() => {
 			if (child.pid) killProcessTree(child.pid, "harness ping timeout");
-			finish({ exitCode: null, stdout, stderr, error: `ping timed out after ${Math.round(call.timeoutMs / 1000)}s` });
+			finish({ exitCode: null, stdout, stderr, timedOut: true, error: `ping timed out after ${Math.round(call.timeoutMs / 1000)}s` });
 		}, call.timeoutMs);
 		child.stdout?.on("data", (chunk: Buffer) => {
 			if (stdout.length < MAX_CAPTURE_BYTES) stdout += chunk.toString("utf8");
@@ -136,13 +140,26 @@ function errorLine(text: string | undefined): string | undefined {
 	return lines.filter((l) => ERROR_LINE_RE.test(l)).at(-1) ?? lines.at(-1);
 }
 
+/** `x-api-key: v`, `token=v`, `"apiKey": "v"`: a labeled value is a secret whatever its length. */
+const LABELED_SECRET_RE =
+	/\b(x-api-key|api[\s_-]?key|access[_-]?token|token|secret|password|authorization)("?\s*[:=]\s*"?)([^\s"',;&]{3,})/gi;
+/** `invalid api key abc123`: an unlabeled value right after the label, only when it looks like a key (has a digit). */
+const LOOSE_SECRET_RE = /\b(api[\s_-]?key|token|secret)(\s+)((?=\S*\d)[A-Za-z0-9._~+/-]{6,})/gi;
+/** `?key=v` and friends in a URL. */
+const QUERY_SECRET_RE = /([?&](?:key|api[_-]?key|token|access_token|secret)=)[^&\s"']+/gi;
+
 /**
- * Short, single-line and with anything credential-shaped removed. Both
- * redactors run: the security scanner only matches full-length keys, while
- * an auth error may echo a shorter or truncated one.
+ * Short, single-line and with anything credential-shaped removed. The shared
+ * redactors only match well-known key formats at full length, and an auth
+ * error may echo a short, truncated or custom one, so labeled and URL secrets
+ * are removed here too, before the reason reaches the cache or the screen.
  */
 function cleanReason(text: string): string {
-	return redactErrorDetail(redactSecretsInText(text), MAX_REASON_CHARS);
+	const scrubbed = redactSecretsInText(text)
+		.replace(QUERY_SECRET_RE, "$1[REDACTED]")
+		.replace(LABELED_SECRET_RE, (_m, label: string, sep: string) => `${label}${sep}[REDACTED]`)
+		.replace(LOOSE_SECRET_RE, (_m, label: string, sep: string) => `${label}${sep}[REDACTED]`);
+	return redactErrorDetail(scrubbed, MAX_REASON_CHARS);
 }
 
 export async function pingHarnessModel(request: PingRequest, deps: PingDeps = {}): Promise<PingResult> {
@@ -195,7 +212,17 @@ export async function pingHarnessModel(request: PingRequest, deps: PingDeps = {}
 		{
 			ok,
 			...(rawReason ? { reason: cleanReason(rawReason) } : {}),
-			...(!ok && outcome.errorClass ? { errorClass: outcome.errorClass } : {}),
+			...(!ok
+				? {
+						// A timeout or a spawn failure is known for certain; only otherwise
+						// does the harness's own output name the class.
+						errorClass: out.timedOut
+							? "EXECUTION_TIMEOUT"
+							: out.error
+								? "SPAWN_FAILED"
+								: (outcome.errorClass ?? (out.exitCode !== 0 ? "NONZERO_EXIT" : "HARNESS_ERROR_ENVELOPE")),
+					}
+				: {}),
 			durationMs,
 		},
 		{ ...cacheOpts, now: now() },

@@ -290,3 +290,63 @@ test("a failed ping keeps the line that explains the error, not a trailing doc l
 		rmSync(iduHome, { recursive: true, force: true });
 	}
 });
+
+test("a failed ping's reason never carries a labeled, short or URL secret, and keeps plain error text", async () => {
+	const cases: Array<{ stderr: string; secret: string }> = [
+		{ stderr: "401 x-api-key: abcdefghijklmnopqrstuvwxyz123456", secret: "abcdefghijklmnopqrstuvwxyz123456" },
+		{ stderr: "invalid api key abc123", secret: "abc123" },
+		{ stderr: "GET https://api.example.com/v1/chat?key=abc123&model=x failed", secret: "abc123" },
+		{ stderr: 'error: {"apiKey": "zz9-short"} rejected', secret: "zz9-short" },
+	];
+	for (const { stderr, secret } of cases) {
+		const iduHome = tempHome();
+		try {
+			const result = await pingHarnessModel(
+				{ harness: "opencode", modelInput: "opencode-go/glm-5.3-flash" },
+				{ probe: async () => ({ exitCode: 1, stdout: "", stderr }), config: CONFIG, iduHome, homeDir: iduHome },
+			);
+			assert.equal(result.ok, false);
+			assert.ok(!JSON.stringify(result).includes(secret), `result leaks ${secret} from: ${stderr}`);
+			assert.ok(!readFileSync(pingCachePath(iduHome), "utf8").includes(secret), `cache leaks ${secret}`);
+			assert.ok(!formatPingResults([result], Date.now()).includes(secret), `output leaks ${secret}`);
+		} finally {
+			rmSync(iduHome, { recursive: true, force: true });
+		}
+	}
+
+	const iduHome = tempHome();
+	try {
+		const plain = await pingHarnessModel(
+			{ harness: "pi", modelInput: "xiaomi/mimo-v2.6-pro" },
+			{ probe: async () => ({ exitCode: 1, stdout: "", stderr: "No API key found for xiaomi." }), config: CONFIG, iduHome, homeDir: iduHome },
+		);
+		assert.equal(plain.reason, "No API key found for xiaomi.");
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});
+
+test("a failed ping always carries an error class, like the version canary", async () => {
+	const iduHome = tempHome();
+	try {
+		const deps = { config: CONFIG, iduHome, homeDir: iduHome };
+		const nonzero = await pingHarnessModel(
+			{ harness: "opencode", modelInput: "opencode-go/a", refresh: true },
+			{ ...deps, probe: async () => ({ exitCode: 1, stdout: OK_STDOUT, stderr: "provider failed" }) },
+		);
+		assert.equal(nonzero.ok, false);
+		assert.equal(nonzero.errorClass, "NONZERO_EXIT");
+		const timeout = await pingHarnessModel(
+			{ harness: "opencode", modelInput: "opencode-go/b", refresh: true },
+			{ ...deps, probe: async () => ({ exitCode: null, stdout: "", timedOut: true, error: "ping timed out after 45s" }) },
+		);
+		assert.equal(timeout.errorClass, "EXECUTION_TIMEOUT");
+		const spawnErr = await pingHarnessModel(
+			{ harness: "opencode", modelInput: "opencode-go/c", refresh: true },
+			{ ...deps, probe: async () => ({ exitCode: null, stdout: "", error: "spawn opencode ENOENT" }) },
+		);
+		assert.equal(spawnErr.errorClass, "SPAWN_FAILED");
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});

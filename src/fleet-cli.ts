@@ -482,6 +482,9 @@ export async function runFleetCli(args: string[]): Promise<void> {
 			} else {
 				console.log(`Actualizado "${saved.slotName}" en perfil "${saved.fleetName}" -> ${formatted.harness} · ${parsed.display}${saveEffort ? ` · effort=${saveEffort}` : ""}`);
 				console.log(`Descripción: ${description}`);
+				if (compat.evidence === "ping") {
+					console.log(`Compatibilidad verificada por ping real (${compat.checkedAt}).`);
+				}
 			}
 			return;
 		}

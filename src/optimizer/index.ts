@@ -57,7 +57,9 @@ export function formatTerminalTestMarkdown(report: import("./types.js").ModelTer
 	lines.push("| --- | --- | --- | --- | ---: | ---: | ---: |");
 	for (const r of report.results) {
 		const st = !r.compatible
-			? `INCOMP (${r.incompatibleReason ?? ""})`
+			? r.compatibilityEvidence === "rules"
+				? `SIN VERIFICAR (${r.incompatibleReason ?? ""})`
+				: `INCOMP (${r.incompatibleReason ?? ""})`
 			: !r.available
 				? "NO INSTALADA"
 				: !r.supported

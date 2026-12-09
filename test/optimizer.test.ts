@@ -1525,7 +1525,12 @@ test("testModelAcrossTerminals pings a terminal the rules reject before excludin
 		const pi = report.results.find((r) => r.harness === "pi");
 		assert.equal(pi?.compatible, false);
 		assert.equal(pi?.incompatibleReason, "el ping real falló: provider deepseek not configured");
-		assert.equal(report.results.find((r) => r.harness === "opencode")?.compatible, true);
+		const opencode = report.results.find((r) => r.harness === "opencode");
+		assert.equal(opencode?.compatible, true);
+		assert.equal(opencode?.compatibilityEvidence, "ping");
+		assert.equal(opencode?.compatibilityCheckedAt, "2026-12-09T12:00:00.000Z");
+		assert.equal(report.results.find((r) => r.harness === "commandcode")?.compatibilityEvidence, "rules");
+		assert.equal(pi?.compatibilityEvidence, "ping");
 	} finally {
 		rmSync(emptyHome, { recursive: true, force: true });
 	}

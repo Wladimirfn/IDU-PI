@@ -778,7 +778,9 @@ export async function runEditModelAction(
 				label: `3. Mantener terminal actual (${agent.harness})`,
 				detail: currentCompat?.compatible
 					? "Actualiza modelo/esfuerzo y regenera la descripción"
-					: `Incompatible: ${currentCompat?.reason ?? "no soporta este proveedor"}`,
+					: currentCompat?.unverified
+						? `Sin verificar (regla): ${currentCompat.reason ?? "no soporta este proveedor"} · probalo con idu-pi fleet ping`
+						: `Incompatible: ${currentCompat?.reason ?? "no soporta este proveedor"}`,
 				disabled: !currentCompat?.compatible,
 				value: "keep",
 			},

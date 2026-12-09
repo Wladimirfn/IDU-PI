@@ -1932,7 +1932,17 @@ export async function testModelAcrossTerminals(
 		recommendedHarness,
 		recommendationReason,
 		userConfigUntouched,
-		results: [...executedCells, ...skippedCells],
+		// S6: every cell says whether a real ping or the static rules decided it.
+		results: [...executedCells, ...skippedCells].map((cell) => {
+			const compat = compatibility.find((c) => c.harness === cell.harness);
+			return compat?.evidence
+				? {
+						...cell,
+						compatibilityEvidence: compat.evidence,
+						...(compat.checkedAt ? { compatibilityCheckedAt: compat.checkedAt } : {}),
+					}
+				: cell;
+		}),
 		...(incumbent ? { incumbent } : {}),
 		verdict,
 	};
