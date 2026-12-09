@@ -229,6 +229,32 @@ test("update --idupi fast-forwards a clean checkout, reinstalls when the lockfil
 	});
 });
 
+test("update --idupi refreshes the fleet core block where it is already installed, with the rebuilt CLI", async () => {
+	await withTmp(async (dir) => {
+		const { installed } = repoPair(dir, { file: "notes.txt", content: "x", message: "docs: notes" });
+		const argsLog = join(dir, "cli-args.log");
+		const deps = {
+			...iduDeps(installed, join(dir, "s.json"), []),
+			runInRepo: (_command: string, args: string[], cwd: string) => {
+				if (args.includes("build")) {
+					mkdirSync(join(cwd, "dist", "src"), { recursive: true });
+					// The rebuilt CLI records every invocation, then answers --version.
+					writeFileSync(
+						join(cwd, "dist", "src", "cli.js"),
+						`require("fs").appendFileSync(${JSON.stringify(argsLog)}, process.argv.slice(2).join(" ") + "\\n");\nconsole.log("idu-pi 2.4.0");\n`,
+					);
+				}
+				return ok("");
+			},
+		};
+		const [step] = await runUpdate(["idu-pi"], deps);
+		assert.equal(step.status, "updated", step.message);
+		assert.ok(step.commands.includes("idu-pi core install --target installed"), step.commands.join(" | "));
+		assert.match(step.message, /refreshed the fleet core block/);
+		assert.ok(readFileSync(argsLog, "utf8").split("\n").includes("core install --target installed"));
+	});
+});
+
 test("update --idupi builds without reinstalling when only code changed, and refuses a dirty tree", async () => {
 	await withTmp(async (dir) => {
 		const { installed } = repoPair(dir, { file: "notes.txt", content: "x", message: "docs: notes" });

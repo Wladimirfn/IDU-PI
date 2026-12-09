@@ -86,13 +86,52 @@ pnpm run cli status
 `~/.idu/profiles.json` con la flota calibrada de 26 agentes si todavía no existe (`setup profiles-init`,
 sin pisar tu configuración previa salvo `--force`; `--no-profiles` lo omite), instala y sincroniza
 las 25 skills del repositorio —incluida `security-audit-practice` y `ecosystem-citizen`— en los harnesses detectados
-(`scripts/install-protocol-skill.mjs`; `--no-skills` lo omite), y crea el shim `idu-pi`. En Windows
+(`scripts/install-protocol-skill.mjs`; `--no-skills` lo omite), pone el bloque core del orquestador al
+inicio de las instrucciones globales de cada CLI instalado (ver [Bloque core del orquestador](#bloque-core-del-orquestador);
+`--no-core` lo omite), y crea el shim `idu-pi`. En Windows
 el shim son `idu-pi.cmd` e `idu-pi.ps1` en `%LOCALAPPDATA%\idu-pi\bin`; en Linux y macOS es un script
 `idu-pi` con permiso de ejecución en `~/.local/bin`. En POSIX el instalador **no** edita tu shell rc:
 si esa carpeta no está en `PATH`, imprime la línea exacta que tenés que agregar. Para ejecutar
 únicamente un paso de setup: `pnpm run cli setup mcp-init` o `pnpm run cli setup profiles-init`
 (`--dry-run` para ver el resultado sin escribir, `--force` para reemplazar una configuración existente).
 `pnpm run cli status` muestra qué CLIs detecta: los que no tengas simplemente no aparecen.
+
+### Bloque core del orquestador
+
+`idu-pi core` mantiene un bloque de menos de 1 KB (`<!-- idu-pi:fleet -->`) **al inicio** del archivo de
+instrucciones globales de cada CLI. Va arriba porque, si queda al final, después de cientos de líneas de
+reglas genéricas de orquestación (por ejemplo las de gentle-ai), un orquestador que arranca en frío les
+da prioridad y delega con sus subagentes nativos en vez de `idu_delegate`. El bloque dice:
+
+- **Orquestador**: si `idu_delegate` está disponible, delega por ahí (reemplaza a los subagentes nativos
+  y a las reglas genéricas de ruteo), con el mapeo `odd-explorer` -> `explore-*`, `odd-worker` -> `work-*`,
+  `odd-verify` -> `audit-*`.
+- **Worker** (`IDU_WORKER=true`): usa su propio arnés tal como fue diseñado (subagentes nativos, skills),
+  pero nunca llega a idu-pi: ni `idu_delegate`, ni el CLI `idu-pi`, ni cambia `IDU_WORKER`.
+
+| CLI | Archivo |
+|---|---|
+| Claude Code | `~/.claude/CLAUDE.md` |
+| OpenCode | `~/.config/opencode/AGENTS.md` |
+| Antigravity y Gemini CLI | `~/.gemini/GEMINI.md` |
+| Pi y gentle-shell | `~/.pi/agent/AGENTS.md` |
+| Codex | `~/.codex/AGENTS.md` |
+| Qwen | `~/.qwen/QWEN.md` |
+| Kimi | `~/.kimi/KIMI.md` |
+| Command Code | `~/.commandcode/AGENTS.md` |
+| MiniMax Code (mcode) | `~/.minimax/AGENTS.md` |
+
+```bash
+idu-pi core status --target all      # por archivo: installed, atTop, upToDate
+idu-pi core install --target all     # instala o sube el bloque en cada CLI instalado (con respaldo .bak-idu-core-*)
+idu-pi core install --target codex   # un solo CLI; también acepta una ruta
+idu-pi core remove --target claude   # lo quita, dejando el resto del archivo intacto
+```
+
+`install --target all` solo escribe para los CLIs presentes en la máquina y nunca crea la carpeta de uno
+que no está instalado. `idu-pi update --idupi` refresca el bloque solo donde ya estaba
+(`core install --target installed`), así que tras actualizar idu-pi el texto nuevo llega solo. Si otro
+instalador lo empuja hacia abajo, `core status` lo marca `upToDate=false` y `core install` lo vuelve a subir.
 
 ### Conectar el servidor MCP
 
@@ -463,6 +502,7 @@ idu-pi video render --project /ruta/al/video                          # style/au
 pnpm run cli status                 # CLIs detectados y salud
 idu-pi --version                    # versión en una línea (también -V, --json; idupi --version)
 idu-pi changelog [--since <ref>]    # commits desde un tag/ref (por defecto el último tag v*) [--limit n] [--json]
+idu-pi core status --target all     # bloque core del orquestador en cada CLI (install --target all lo instala)
 idu-pi doctor [--json] [--offline]  # herramientas instaladas: ruta, versión, origen, última versión, reinicios pendientes
 idu-pi update --all                 # actualiza cada herramienta con su mecanismo y verifica (--idupi, --gentle-ai, --engram, --dry-run)
 idu-pi updates [--all] [--json]     # versiones nuevas de todo lo que usan los CLIs y los MCP (familia, CLIs npm, servidores MCP, apps ancladas)
@@ -486,7 +526,7 @@ directorio actual.
 `idu-pi doctor` es de solo lectura: lee la versión de cada binario que realmente se ejecuta, su
 módulo Go (`go version -m`) y la última release, sin `git fetch` ni instalaciones. `idu-pi update`
 hace fast-forward + build + verificación del checkout de idu-pi (rechaza un árbol con cambios sin
-commit) y reinstala gentle-ai/engram con `go install` en la carpeta del binario que corre
+commit), refresca el bloque core donde ya estaba instalado y reinstala gentle-ai/engram con `go install` en la carpeta del binario que corre
 (`GOBIN`), así un engram fuera de `GOPATH` se reemplaza en su lugar en vez de duplicarse. Lo que
 queda pendiente para una persona (reiniciar OpenCode o los clientes MCP) aparece en `doctor` como
 `needsRestart` hasta que lo confirmas con `idu-pi doctor --ack <herramienta>`.

@@ -200,10 +200,12 @@ export interface CoreTargetInstallResult {
  * Installs the block for every harness in CORE_TARGETS that is present on the
  * machine: the file exists, or the harness's own directory exists. A harness
  * that is not installed is skipped, and its directory is never created.
+ * With `onlyWhereInstalled`, only files that already carry a block are
+ * refreshed (what `idu-pi update` runs), so no new file is ever touched.
  */
 export function installFleetCoreBlockEverywhere(
 	homeDir: string = homedir(),
-	options: { dryRun?: boolean; backup?: boolean; now?: () => number } = {},
+	options: { dryRun?: boolean; backup?: boolean; now?: () => number; onlyWhereInstalled?: boolean } = {},
 ): CoreTargetInstallResult[] {
 	const results: CoreTargetInstallResult[] = [];
 	const seen = new Set<string>();
@@ -211,7 +213,10 @@ export function installFleetCoreBlockEverywhere(
 		const targetPath = resolveCoreTargetPath(target, homeDir);
 		if (seen.has(targetPath)) continue;
 		seen.add(targetPath);
-		if (!existsSync(targetPath) && !existsSync(dirname(targetPath))) {
+		const absent = options.onlyWhereInstalled
+			? !inspectFleetCoreBlock(targetPath).installed
+			: !existsSync(targetPath) && !existsSync(dirname(targetPath));
+		if (absent) {
 			results.push({ target, targetPath, action: "skipped", backupPath: null });
 			continue;
 		}

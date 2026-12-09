@@ -82,6 +82,17 @@ test("installer plan schedules profiles-init and skills sync, and skips them wit
 	assert.doesNotMatch(skipped.stdout, /^- node .*install-protocol-skill\.mjs$/mu);
 });
 
+test("installer plan installs the fleet core block in every detected CLI, and --no-core skips it", () => {
+	const full = runInstaller(["--dry-run"]);
+	assert.equal(full.status, 0);
+	assert.match(full.stdout, /^- node .*core install --target all$/mu);
+
+	const skipped = runInstaller(["--dry-run", "--no-core"]);
+	assert.equal(skipped.status, 0);
+	assert.match(skipped.stdout, /--no-core/u);
+	assert.doesNotMatch(skipped.stdout, /^- node .*core install --target all$/mu);
+});
+
 test("POSIX install writes an executable idu-pi shim", { skip: IS_WINDOWS }, () => {
 	const shimDir = mkdtempSync(join(tmpdir(), "idu-shim-"));
 	try {

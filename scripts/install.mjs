@@ -64,6 +64,7 @@ function parseArgs(argv) {
 		noMcp: false,
 		noProfiles: false,
 		noSkills: false,
+		noCore: false,
 		noShim: false,
 		openWizard: false,
 		addPath: false,
@@ -75,6 +76,7 @@ function parseArgs(argv) {
 		else if (arg === "--no-mcp") parsed.noMcp = true;
 		else if (arg === "--no-profiles") parsed.noProfiles = true;
 		else if (arg === "--no-skills") parsed.noSkills = true;
+		else if (arg === "--no-core") parsed.noCore = true;
 		else if (arg === "--no-shim") parsed.noShim = true;
 		else if (arg === "--open-wizard") parsed.openWizard = true;
 		else if (arg === "--add-path") parsed.addPath = true;
@@ -89,7 +91,7 @@ function formatHelp() {
 		"Idu-pi secure bootstrap installer",
 		"",
 		"Uso:",
-		"  node scripts/install.mjs [--yes] [--dry-run] [--no-mcp] [--no-profiles] [--no-skills] [--no-shim] [--open-wizard] [--add-path]",
+		"  node scripts/install.mjs [--yes] [--dry-run] [--no-mcp] [--no-profiles] [--no-skills] [--no-core] [--no-shim] [--open-wizard] [--add-path]",
 		"",
 		"Flags:",
 		"  --yes          acepta confirmaciones del instalador; para PATH requiere --add-path",
@@ -97,6 +99,7 @@ function formatHelp() {
 		"  --no-mcp       omite setup mcp-init",
 		"  --no-profiles  omite setup profiles-init (~/.idu/profiles.json)",
 		"  --no-skills    omite instalación/sincronización de skills en los harnesses locales",
+		"  --no-core      omite el bloque core del orquestador en las instrucciones globales de cada CLI",
 		"  --no-shim      omite shim local idu-pi",
 		"  --open-wizard  al final muestra el estado (cli.js status): CLIs y perfiles detectados",
 		"  --add-path     configura el PATH de usuario si falta el shim (sólo Windows); en POSIX imprime la línea a agregar",
@@ -390,6 +393,15 @@ function buildPlan(detection) {
 			skipReason: "Skills IDU-PI: omitido por --no-skills",
 		},
 		{
+			// Puts the <=1 KB orchestrator block at the top of each detected CLI's global
+			// instruction file (backup first); a CLI that is not installed is skipped.
+			name: "Instalar bloque core del orquestador en los CLIs detectados",
+			command: ["node", [cliPath, "core", "install", "--target", "all"]],
+			touches: ["~/.claude/CLAUDE.md, ~/.config/opencode/AGENTS.md, ~/.gemini/GEMINI.md, ~/.pi/agent/AGENTS.md, ~/.codex/AGENTS.md, ~/.qwen/QWEN.md, ~/.kimi/KIMI.md, ~/.commandcode/AGENTS.md, ~/.minimax/AGENTS.md (solo los CLIs instalados)"],
+			enabled: !args.noCore,
+			skipReason: "Bloque core: omitido por --no-core",
+		},
+		{
 			name: "Crear shim idu-pi local",
 			touches: shimPaths(detection.shimDir),
 			enabled: !args.noShim,
@@ -451,7 +463,7 @@ function formatInstaller(detection, plan) {
 		"Seguridad:",
 		"- No ejecuta bootstrap remoto opaco ni scripts de dependencias.",
 		"- Usa pnpm-lock.yaml con --frozen-lockfile --ignore-scripts; pnpm puede descargar paquetes fijados desde el registry/cache configurado.",
-		"- No lanza workers ni delega tareas: sólo instala el CLI, shims, perfiles por defecto si faltan y skills.",
+		"- No lanza workers ni delega tareas: sólo instala el CLI, shims, perfiles por defecto si faltan, skills y el bloque core (con respaldo) en las instrucciones de los CLIs instalados.",
 		"- No enrola proyectos ni crea Project Core.",
 		args.addPath
 			? "- PATH de usuario: se actualizará sólo porque pasaste --add-path."

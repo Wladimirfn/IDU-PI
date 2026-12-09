@@ -352,6 +352,17 @@ test("installFleetCoreBlockEverywhere installs only for harnesses present on the
 
 		const again = installFleetCoreBlockEverywhere(home, { backup: false });
 		assert.ok(again.every((r) => r.action === "unchanged" || r.action === "skipped"));
+
+		// onlyWhereInstalled (used by `idu-pi update`): refresh existing blocks, add none.
+		mkdirSync(join(home, ".codex"), { recursive: true });
+		writeFileSync(join(home, ".codex", "AGENTS.md"), "# Codex rules\n", "utf8");
+		writeFileSync(join(home, ".claude", "CLAUDE.md"), `# Mine\n\n${IDU_FLEET_BLOCK_START}\n- old\n${IDU_FLEET_BLOCK_END}\n`, "utf8");
+		const refreshed = Object.fromEntries(
+			installFleetCoreBlockEverywhere(home, { backup: false, onlyWhereInstalled: true }).map((r) => [r.target, r]),
+		);
+		assert.equal(refreshed.claude.action, "moved");
+		assert.equal(refreshed.codex.action, "skipped", "a file without the block is not touched");
+		assert.equal(readFileSync(join(home, ".codex", "AGENTS.md"), "utf8"), "# Codex rules\n");
 	} finally {
 		rmSync(home, { recursive: true, force: true });
 	}
