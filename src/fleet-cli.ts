@@ -27,6 +27,7 @@ import {
 import { formatPingResults, pingHarnessModels } from "./harness-ping.js";
 import { formatTerminalTestMarkdown } from "./optimizer/index.js";
 import { formatModelTestComparison, testModelAcrossTerminals } from "./optimizer/runner.js";
+import { runScorecardCli } from "./optimizer/scorecard.js";
 import type { ModelTerminalTestReport } from "./optimizer/types.js";
 import type { IduProfile } from "./types.js";
 
@@ -74,6 +75,10 @@ export function printFleetHelp(): void {
 			"  idu-pi fleet set-agent <slot> [--model <m>] [--effort <level|default>] [--harness <h>] [--test-terminals] [--fleet <f>] [--role <r>] [--permissions <p>] [--json]",
 			"  idu-pi fleet test-model --model <m> [--effort <level>] [--role <r>] [--harnesses a,b] [--slot <slot>|--apply-to <slot>] [--no-incumbent-run] [--force-apply] [--fleet <f>] [--include-heavy] [--json]",
 			"  idu-pi fleet ping --model <m> [--harnesses a,b] [--refresh] [--json]   One real turn per installed terminal; the result decides compatibility (24 h if it works, 15 min if it fails)",
+			"  idu-pi fleet scorecard [--role <r>] [--json]",
+			"  idu-pi fleet scorecard queue [--role <r>] [--top <n>] [--json]",
+			"  idu-pi fleet scorecard run [--limit <n>] [--role <r>] [--dry-run]",
+			"      scorecard: modelos testeados y cola manual (top 30 AA + gratis, solo si alguna terminal puede correrlos).",
 		].join("\n"),
 	);
 }
@@ -342,6 +347,11 @@ export async function runFleetCli(args: string[]): Promise<void> {
 					console.log("No se aplicó: el modelo actual rinde igual o mejor. Usá --force-apply para aplicarlo igual.");
 				}
 			}
+			return;
+		}
+
+		case "scorecard": {
+			await runScorecardCli(args.slice(1));
 			return;
 		}
 

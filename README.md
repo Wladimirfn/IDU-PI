@@ -442,6 +442,29 @@ commandcode  funciona    xiaomi/mimo-v2.6-pro (ping real, 18.5 s)
   ping funciona.
 - Nada hace ping por su cuenta. El motivo de un fallo se guarda sin credenciales.
 
+### Scorecard de modelos testeados y cola manual de tests
+
+`fleet scorecard` junta en una tabla los resultados guardados en `~/.idu/model-tests.jsonl` para la
+tarea del rol (`--role`, por defecto `Trabajo`): modelo, mejor terminal, score, si pasó limpio
+(resuelto, regresiones, autonomía y sin tocar el guard), plan consumido por tarea o costo de lista,
+fecha del test y su puesto en el top 30 de Artificial Analysis. Ordena con el mismo criterio del
+veredicto: limpio primero, después calidad, después plan consumido y por último tiempo. `--json`
+entrega las filas para que otro agente las consuma.
+
+`fleet scorecard queue` lista los modelos nuevos que vale la pena testear: solo los que alguna
+terminal instalada puede correr y que además estén en el top 30 por índice de inteligencia de
+[Artificial Analysis](https://artificialanalysis.ai/) (`--top <n>` cambia el corte) o sean gratis
+(precio 0/0 en models.dev, sufijo `:free` o precio inline 0/0; un modelo facturado por plan no
+cuenta como gratis, porque consume el tope del plan). Excluye lo que ya tiene resultado para la
+misma tarea, elige la terminal más probable (ping exitoso primero, después reglas de
+compatibilidad), ordena gratis primero y después por puesto AA, y dice por qué encoló cada modelo
+("gratis", "top 30 AA #k").
+
+`fleet scorecard run --limit <n>` testea los primeros n de la cola con el mismo `fleet test-model`
+(el resultado queda en el historial) e imprime el scorecard actualizado de esos modelos.
+`--dry-run` muestra qué testearía sin gastar nada. **Nada corre solo:** lo llamás vos desde tu
+propio script cuando quieras.
+
 ---
 
 ## Memoria compartida (Engram)
