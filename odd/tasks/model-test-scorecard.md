@@ -39,3 +39,8 @@ Objective: `idu-pi fleet test-model` grades a candidate against the model alread
 - L7: audit-5 recheck: providerless fixed; rmSync ignores retry options for files, so an explicit retry loop was added (4f8e07b); final recheck FIXED. T4 suite 633 pass / 0 fail. Real end-to-end run (GLM vs work-3 DeepSeek) pending.
 - L8 (2026-12-09): "hagamoslo por parte para que pase bien, lo otro en el  Detalle  puede qudar el costo del del modelo mas su redimiento tipo [table] agregando puntaje que obtubo en cada cli por que fui a idupi y no vi una forma de ver eso". Delivery: chained PRs.
 - L9: T6 adds ~85 ms to a 4.6 s snapshot load (catalog parsed once per load, 31 ms).
+- L10: Delivery: stacked PRs to main (user choice). #750 credentials (T1), #751 plan economics (T2), #752 history+guard (T3), #753 comparison+README (T4,T5; size:exception), #754 TUI Detalle (T6). Each intermediate branch built and passed the full suite alone (591/603/618/633 pass, 0 fail); #754 tree equals feat/model-test-scorecard.
+- L11 (2026-12-09): #750 squash-merged as 0992523 (Closes #755). Chain PRs now close approved issues #755/#756 as the PR policy requires. #751 rebased onto main (1 commit, +597) and retargeted; CI and policy green.
+- L12 (2026-12-09): #751 squash-merged as 67bd700. #752 rebased onto main (2 commits, +633 -3), retargeted before push so CI ran; CI and policy green.
+- L13 (2026-12-09): #752 squash-merged as 2ad488a. #753 rebased onto main (3 commits, +1293 -70), retargeted; CI and policy green.
+- L14 (2026-12-09): #753 squash-merged as 93f3901. #754 rebased onto main with this delivery log; merging it closes the chain and issue #756.
