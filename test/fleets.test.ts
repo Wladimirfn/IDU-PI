@@ -860,7 +860,7 @@ test("commandcode catalog guards --effort for non-adjustable models and maps lim
 	}
 });
 
-test("gateway compatibility & routing detect stale commandcode tokens and format commandcode/ providers cleanly", () => {
+test("gateway compatibility accepts a Command Code key that differs from ~/.commandcode/auth.json and formats commandcode/ providers cleanly", () => {
 	const fakeHome = mkdtempSync(join(tmpdir(), "idu-gateway-compat-"));
 	try {
 		mkdirSync(join(fakeHome, ".commandcode"), { recursive: true });
@@ -892,13 +892,26 @@ test("gateway compatibility & routing detect stale commandcode tokens and format
 		const spec = parseModelSpec("xiaomi/mimo-v2.6-pro");
 		assert.equal(checkHarnessModelCompatibility("commandcode", spec, true, { homeDir: fakeHome }).compatible, true);
 
-		const staleOc = checkHarnessModelCompatibility("opencode", spec, true, { homeDir: fakeHome });
-		assert.equal(staleOc.compatible, false);
-		assert.match(staleOc.reason ?? "", /desactualizado/i);
+		// Each Command Code login creates its own named key and older keys stay valid,
+		// so a key that differs from ~/.commandcode/auth.json still routes.
+		const otherKeyOc = checkHarnessModelCompatibility("opencode", spec, true, { homeDir: fakeHome });
+		assert.equal(otherKeyOc.compatible, true, otherKeyOc.reason);
+		assert.equal(formatProfileFieldsForHarness("opencode", spec, { homeDir: fakeHome }).model, "commandcode/xiaomi/mimo-v2.6-pro");
 
-		const stalePi = checkHarnessModelCompatibility("pi", spec, true, { homeDir: fakeHome });
-		assert.equal(stalePi.compatible, false);
-		assert.match(stalePi.reason ?? "", /desactualizado/i);
+		const otherKeyPi = checkHarnessModelCompatibility("pi", spec, true, { homeDir: fakeHome });
+		assert.equal(otherKeyPi.compatible, true, otherKeyPi.reason);
+		assert.equal(formatProfileFieldsForHarness("pi", spec, { homeDir: fakeHome }).model, "xiaomi/mimo-v2.6-pro");
+
+		// A missing key still blocks the route.
+		writeFileSync(join(fakeHome, ".pi", "agent", "auth.json"), JSON.stringify({}), "utf8");
+		writeFileSync(
+			join(fakeHome, ".pi", "agent", "models.json"),
+			JSON.stringify({ providers: { commandcode: { models: [{ id: "xiaomi/mimo-v2.6-pro" }] } } }),
+			"utf8",
+		);
+		const noKeyPi = checkHarnessModelCompatibility("pi", spec, true, { homeDir: fakeHome });
+		assert.equal(noKeyPi.compatible, false);
+		assert.match(noKeyPi.reason ?? "", /sin credenciales/i);
 
 		// Refresh tokens in opencode & pi, but ask for an undeclared model first
 		writeFileSync(

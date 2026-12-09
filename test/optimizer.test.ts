@@ -1110,7 +1110,7 @@ test("prepareHostBenchmarkInvocation isolates pi, commandcode, and opencode from
 	}
 });
 
-test("testModelAcrossTerminals skips stale commandcode gateways on opencode/pi and omits --effort on non-adjustable cmdc model", async () => {
+test("testModelAcrossTerminals runs commandcode gateways on opencode/pi with their own key and omits --effort on non-adjustable cmdc model", async () => {
 	const fakeHome = mkdtempSync(join(tmpdir(), "idu-mimo-terminals-"));
 	try {
 		mkdirSync(join(fakeHome, ".commandcode", "cache", "model-catalog", "v1"), { recursive: true });
@@ -1179,10 +1179,13 @@ test("testModelAcrossTerminals skips stale commandcode gateways on opencode/pi a
 			},
 		});
 
-		assert.deepEqual(ranHarnesses, [{ harness: "commandcode", effort: undefined, profileModel: "xiaomi/mimo-v2.6-pro" }]);
-		assert.equal(report.recommendedHarness, "commandcode");
-		assert.equal(report.results.find((r) => r.harness === "opencode")?.compatible, false);
-		assert.equal(report.results.find((r) => r.harness === "pi")?.compatible, false);
+		assert.deepEqual(
+			ranHarnesses.map((r) => r.harness).sort(),
+			["commandcode", "opencode", "pi"],
+		);
+		assert.deepEqual(ranHarnesses.find((r) => r.harness === "commandcode"), { harness: "commandcode", effort: undefined, profileModel: "xiaomi/mimo-v2.6-pro" });
+		assert.equal(report.results.find((r) => r.harness === "opencode")?.compatible, true);
+		assert.equal(report.results.find((r) => r.harness === "pi")?.compatible, true);
 		assert.equal(report.results.find((r) => r.harness === "commandcode")?.effortApplied, undefined);
 	} finally {
 		rmSync(fakeHome, { recursive: true, force: true });
