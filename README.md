@@ -128,8 +128,8 @@ idu-pi core install --target codex   # un solo CLI; también acepta una ruta
 idu-pi core remove --target claude   # lo quita, dejando el resto del archivo intacto
 ```
 
-`install --target all` solo escribe para los CLIs presentes en la máquina y nunca crea la carpeta de uno
-que no está instalado. `idu-pi update --idupi` refresca el bloque solo donde ya estaba
+`install --target all` solo escribe donde el archivo o la carpeta del CLI ya existe (por ejemplo `~/.codex/`)
+y nunca crea la carpeta de un CLI que no está. `idu-pi update --idupi` refresca el bloque solo donde ya estaba
 (`core install --target installed`), así que tras actualizar idu-pi el texto nuevo llega solo. Si otro
 instalador lo empuja hacia abajo, `core status` lo marca `upToDate=false` y `core install` lo vuelve a subir.
 

@@ -706,6 +706,44 @@ test("inspectProfileEffort reads MiniMax Code per-model defaultEffort from ~/.mi
 	}
 });
 
+test("mcode effort reader accepts quoted keys, inline comments and flow-style option lists", () => {
+	const fakeHome = mkdtempSync(join(tmpdir(), "idu-effort-mcode-yaml-"));
+	try {
+		mkdirSync(join(fakeHome, ".minimax"), { recursive: true });
+		writeFileSync(
+			join(fakeHome, ".minimax", "config.yaml"),
+			[
+				'"defaultModel": "custom_provider:nan/a.b" # active model',
+				"custom_provider:",
+				"  nan:",
+				"    models:",
+				'      "a.b":',
+				"        thinking:",
+				"          defaultEffort: high # tuned",
+				"          effortOptions:",
+				"            - low # cheap",
+				"            - high",
+				"      c.d:",
+				"        thinking:",
+				"          effortOptions: [low, medium]",
+				"          defaultEffort: 'medium'",
+				"",
+			].join("\r\n"),
+			"utf8",
+		);
+
+		const def = inspectProfileEffort({ harness: "mcode" }, fakeHome);
+		assert.equal(def.effective, "high");
+		assert.deepEqual(def.advertisedModelLevels, ["low", "high"]);
+
+		const flow = inspectProfileEffort({ harness: "mcode", model: "custom_provider:nan/c.d" }, fakeHome);
+		assert.equal(flow.effective, "medium");
+		assert.deepEqual(flow.advertisedModelLevels, ["low", "medium"]);
+	} finally {
+		rmSync(fakeHome, { recursive: true, force: true });
+	}
+});
+
 test("CLI `idu-pi fleet set-agent <slot> --effort` updates and clears effort without needing --model", () => {
 	withIsolatedIduHome(({ iduHome }) => {
 		writeFileSync(

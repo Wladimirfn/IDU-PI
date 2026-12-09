@@ -478,6 +478,14 @@ function safeParseEffort(value: unknown): ReasoningEffort | undefined {
 	}
 }
 
+/** A YAML scalar without its inline `# comment` and surrounding quotes. */
+function yamlScalar(raw: string): string {
+	const value = raw.trim();
+	const quoted = value.match(/^(["'])(.*?)\1/);
+	if (quoted) return quoted[2];
+	return value.replace(/\s+#.*$/, "").trim();
+}
+
 /**
  * Finds `models.<model>.thinking` under the given provider key in a MiniMax Code
  * `config.yaml`, by indentation (no YAML dependency). Returns its `defaultEffort`
@@ -491,6 +499,11 @@ function readMcodeModelThinking(
 	if (!model) return undefined;
 	const unquote = (s: string) => s.trim().replace(/^["']|["']$/g, "");
 	const stack: Array<{ indent: number; key: string }> = [];
+	const addOption = (value: string) => {
+		found ??= { options: [] };
+		const level = safeParseEffort(yamlScalar(value));
+		if (level && !found.options.includes(level)) found.options.push(level);
+	};
 	let found: { defaultEffort?: string; options: ReasoningEffort[] } | undefined;
 	const inTarget = (keys: string[]) => {
 		// keys = [..., provider, "models", model, "thinking", <field>]
@@ -509,11 +522,7 @@ function readMcodeModelThinking(
 		const item = line.match(/^\s*-\s*(.+?)\s*$/);
 		if (item) {
 			const keys = stack.map((s) => s.key);
-			if (keys[keys.length - 1] === "effortOptions" && inTarget(keys)) {
-				found ??= { options: [] };
-				const level = safeParseEffort(unquote(item[1]));
-				if (level && !found.options.includes(level)) found.options.push(level);
-			}
+			if (keys[keys.length - 1] === "effortOptions" && inTarget(keys)) addOption(item[1]);
 			continue;
 		}
 		const kv = line.match(/^\s*([^:#]+?):\s*(.*?)\s*$/);
@@ -521,9 +530,14 @@ function readMcodeModelThinking(
 		while (stack.length > 0 && stack[stack.length - 1].indent >= indent) stack.pop();
 		stack.push({ indent, key: unquote(kv[1]) });
 		const keys = stack.map((s) => s.key);
-		if (keys[keys.length - 1] === "defaultEffort" && inTarget(keys)) {
+		const field = keys[keys.length - 1];
+		if (field === "defaultEffort" && inTarget(keys)) {
 			found ??= { options: [] };
-			found.defaultEffort = unquote(kv[2]);
+			found.defaultEffort = yamlScalar(kv[2]);
+		} else if (field === "effortOptions" && inTarget(keys)) {
+			// Flow style: effortOptions: [low, high]
+			const flow = yamlScalar(kv[2]).match(/^\[(.*)\]$/);
+			if (flow) for (const part of flow[1].split(",")) addOption(part);
 		}
 	}
 	return found;
@@ -644,7 +658,8 @@ export function readCliDefaultEffort(
 				const raw = readFileSync(yamlPath, "utf8");
 				let [prov, model] = [provider, modelId];
 				if (!model || model === "default") {
-					const dm = raw.match(/^defaultModel:\s*["']?([^"'\s#]+)/m)?.[1]?.replace(/^custom_provider:/i, "") ?? "";
+					const line = raw.match(/^["']?defaultModel["']?\s*:(.*)$/m)?.[1] ?? "";
+					const dm = yamlScalar(line).replace(/^custom_provider:/i, "");
 					const cut = dm.indexOf("/");
 					[prov, model] = cut !== -1 ? [dm.slice(0, cut).toLowerCase(), dm.slice(cut + 1)] : ["", dm];
 				}
