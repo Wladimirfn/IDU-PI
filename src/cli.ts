@@ -1570,7 +1570,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi sessions                            Display session hierarchy tree");
 	out("  idu-pi capabilities [--fleet <f>]          Print JSON capabilities");
 	out("  idu-pi tui [--fleet <f>] [--plain] [--json] Interactive TUI & profile/model editor (`idupi`)");
-	out("  idu-pi fleet <list|create|use|bind|set-agent|test-model|migrate> Manage named fleets & test terminals");
+	out("  idu-pi fleet <list|create|use|bind|set-agent|test-model|ping|migrate> Manage named fleets & test terminals");
 	out("  idu-pi optimize [--fleet <f>] [--run-bench] [--apply] Discover, bench & apply updates");
 	out("  idu-pi machine probe [--json] [--fresh]    Detect CPU, RAM, GPU, volumes & dynamic roles");
 	out("  idu-pi machine status [--json] [--fresh]   Live process/port snapshot with 8-tier classification");

@@ -1471,3 +1471,62 @@ test("discoverFleetCapabilities merges opencode.db CLI auth with auth.json while
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("testModelAcrossTerminals pings a terminal the rules reject before excluding it, and tests it when the ping passes", async () => {
+	const emptyHome = mkdtempSync(join(tmpdir(), "idu-ping-home-"));
+	const pinged: string[] = [];
+	const ran: string[] = [];
+	try {
+		const report = await testModelAcrossTerminals({
+			role: "Trabajo",
+			modelInput: "deepseek/deepseek-v4.1-flash",
+			homeDir: emptyHome,
+			installedClisOverride: [
+				{ name: "commandcode", available: true },
+				{ name: "opencode", available: true },
+				{ name: "pi", available: true },
+			],
+			harnesses: ["commandcode", "opencode", "pi"],
+			aaFetcher: async () => ({ models: [], source: "unavailable", fetchedAt: null }),
+			pingHarness: async (harness) => {
+				pinged.push(harness);
+				return harness === "opencode"
+					? { ok: true, checkedAt: "2026-12-09T12:00:00.000Z" }
+					: { ok: false, reason: "provider deepseek not configured" };
+			},
+			cellRunner: async (cell, task) => {
+				ran.push(cell.harness);
+				return {
+					role: cell.role,
+					harness: cell.harness,
+					provider: cell.provider,
+					modelId: cell.modelId,
+					profileModel: cell.profileModel,
+					profileProvider: cell.profileProvider,
+					billingModel: cell.billingModel,
+					taskId: task.id,
+					supported: true,
+					resolved: true,
+					regressionsClean: true,
+					autonomous: true,
+					failToPassPassed: 4,
+					failToPassTotal: 4,
+					durationMs: 60_000,
+					totalTokens: 10_000,
+					costUsd: 0,
+					compositeBenchScore: 90,
+					summaryPreview: "ok",
+				};
+			},
+		});
+
+		assert.deepEqual(pinged.sort(), ["opencode", "pi"], "only the rules-rejected, installed terminals are pinged");
+		assert.deepEqual(ran.sort(), ["commandcode", "opencode"]);
+		const pi = report.results.find((r) => r.harness === "pi");
+		assert.equal(pi?.compatible, false);
+		assert.equal(pi?.incompatibleReason, "el ping real falló: provider deepseek not configured");
+		assert.equal(report.results.find((r) => r.harness === "opencode")?.compatible, true);
+	} finally {
+		rmSync(emptyHome, { recursive: true, force: true });
+	}
+});

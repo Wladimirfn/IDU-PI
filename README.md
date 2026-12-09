@@ -411,6 +411,31 @@ tiempo. `--apply-to` solo cambia el slot si gana el candidato; `--force-apply` l
 - **Plan:** los topes mensuales por modelo vienen fechados en el código; podés corregirlos sin
   recompilar en `~/.idu/plan-limits.json`.
 
+### Saber si una terminal corre un modelo: `fleet ping`
+
+Las reglas de compatibilidad leen tus archivos de configuración y a veces se equivocan; por ejemplo,
+un gateway que sirve un modelo que tu `opencode.jsonc` no declara. Un ping manda un solo turno real
+("Reply with OK") con el mismo comando que usaría un worker de solo lectura, y su resultado manda:
+
+```bash
+idupi fleet ping --model xiaomi/mimo-v2.6-pro                # todas las terminales instaladas
+idupi fleet ping --model xiaomi/mimo-v2.6-pro --harnesses opencode,pi --refresh
+```
+
+```
+opencode     no funciona xiaomi/mimo-v2.6-pro (ping real, 3.6 s) · OpenCode error: Model unavailable: xiaomi/mimo-v2.6-pro
+pi           no funciona xiaomi/mimo-v2.6-pro (ping real, 10.4 s) · No API key found for xiaomi.
+commandcode  funciona    xiaomi/mimo-v2.6-pro (ping real, 18.5 s)
+```
+
+- El resultado queda en `~/.idu/cache/harness-pings.json`: un ping que funciona vale 24 h y uno que
+  falla 15 min, para que un corte pasajero no deje la terminal marcada. `--refresh` ignora la caché.
+- El selector de terminal del TUI y `fleet set-agent` leen esa caché (no hacen pings). Sin evidencia,
+  un rechazo de las reglas se muestra como **SIN VERIFICAR** con el comando para probarlo.
+- `fleet test-model` hace ping a las terminales instaladas que las reglas descartan y las prueba si el
+  ping funciona.
+- Nada hace ping por su cuenta. El motivo de un fallo se guarda sin credenciales.
+
 ---
 
 ## Memoria compartida (Engram)

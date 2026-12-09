@@ -120,12 +120,20 @@ const spawnProbe: PingProbeFn = (call) =>
 		child.on("close", (code) => finish({ exitCode: code, stdout, stderr }));
 	});
 
-function lastLine(text: string | undefined): string | undefined {
+const ERROR_LINE_RE =
+	/error|no api key|not found|unknown|unavailable|invalid|denied|unauthori[sz]ed|forbidden|expired|failed|cannot|quota|credits|\b(?:40[0-9]|429|5\d\d)\b/i;
+
+/**
+ * The line that explains the failure. CLIs print banners and doc links after
+ * the error (pi ends with paths to its docs), so the last line that reads like
+ * an error wins, and the plain last line is only the fallback.
+ */
+function errorLine(text: string | undefined): string | undefined {
 	const lines = (text ?? "")
 		.split(/\r?\n/)
 		.map((l) => l.trim())
 		.filter(Boolean);
-	return lines.at(-1);
+	return lines.filter((l) => ERROR_LINE_RE.test(l)).at(-1) ?? lines.at(-1);
 }
 
 /**
@@ -178,7 +186,7 @@ export async function pingHarnessModel(request: PingRequest, deps: PingDeps = {}
 		? undefined
 		: (out.error ??
 			outcome.protocolError ??
-			lastLine(out.stderr) ??
+			errorLine(out.stderr) ??
 			(outcome.anomalyCode ? `anomaly ${outcome.anomalyCode}` : undefined) ??
 			(outcome.emptyOutput ? "empty output" : `exit code ${String(out.exitCode)}`));
 	const entry = recordPingResult(
@@ -212,4 +220,25 @@ export async function pingHarnessModels(
 	};
 	await Promise.all(Array.from({ length: limit }, worker));
 	return results;
+}
+
+function formatAge(ms: number): string {
+	const min = Math.max(0, Math.round(ms / 60_000));
+	if (min < 1) return "recién";
+	if (min < 60) return `hace ${min} min`;
+	return `hace ${Math.round(min / 60)} h`;
+}
+
+/** One line per terminal: result, whether it was a fresh call or the cache, and the reason when it failed. */
+export function formatPingResults(results: PingResult[], now: number): string {
+	return results
+		.map((r) => {
+			const verdict = (r.ok ? "funciona" : "no funciona").padEnd(11);
+			const source = r.cached
+				? `caché, ${formatAge(now - Date.parse(r.checkedAt))}`
+				: `ping real, ${(r.durationMs / 1000).toFixed(1)} s`;
+			const reason = r.ok || !r.reason ? "" : ` · ${r.reason}`;
+			return `${r.harness.padEnd(12)} ${verdict} ${r.model} (${source})${reason}`;
+		})
+		.join("\n");
 }

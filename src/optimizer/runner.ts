@@ -35,6 +35,7 @@ import {
 } from "./plan-economics.js";
 import { buildRoleProposals, HARNESS_EFFICIENCY_TIEBREAK, matchesRoleFilter, ROLE_OBJECTIVES } from "./roles.js";
 import { appendModelTestRecord, findLatestModelTest, scanWorkerGuard, type ModelTestRecord } from "./test-history.js";
+import { pingHarnessModel } from "../harness-ping.js";
 import type {
 	AaModelMetrics,
 	MiniBenchCellOutcome,
@@ -1611,6 +1612,11 @@ export interface TestModelAcrossTerminalsOptions {
 	runIncumbent?: boolean;
 	/** Write executed cells to the history store; defaults on unless a cellRunner is injected. */
 	recordHistory?: boolean;
+	/**
+	 * Real ping for an available harness the static rules reject (S5). Defaults to
+	 * pingHarnessModel unless a cellRunner is injected (tests spend no real call).
+	 */
+	pingHarness?: (harness: string) => Promise<{ ok: boolean; reason?: string; checkedAt?: string }>;
 }
 
 /**
@@ -1656,9 +1662,40 @@ export async function testModelAcrossTerminals(
 	if (!options.cellRunner) {
 		await refreshModelsDevCache();
 	}
-	const compatibility = listCompatibleHarnessesForModel(parsedModel, installedClis, { homeDir: hostHome }).filter(
+	let compatibility = listCompatibleHarnessesForModel(parsedModel, installedClis, { homeDir: hostHome }).filter(
 		(c) => !requestedHarnessSet || requestedHarnessSet.has(c.harness),
 	);
+
+	// S5: a rules-only rejection is a guess. Before excluding an installed
+	// terminal for it, spend one real ping and let the evidence decide.
+	const pingHarness =
+		options.pingHarness ??
+		(options.cellRunner
+			? undefined
+			: (harness: string) => pingHarnessModel({ harness, modelInput: options.modelInput }, { homeDir: hostHome }));
+	const unverified = compatibility.filter((c) => !c.compatible && c.available && c.unverified);
+	if (pingHarness && unverified.length > 0) {
+		options.onProgress?.(
+			`Ping real a ${unverified.map((c) => c.harness).join(", ")}: las reglas los descartan pero no está verificado.`,
+		);
+		const pinged = new Map(
+			await Promise.all(unverified.map(async (c) => [c.harness, await pingHarness(c.harness)] as const)),
+		);
+		compatibility = compatibility.map((c) => {
+			const ping = pinged.get(c.harness);
+			if (!ping) return c;
+			return ping.ok
+				? { harness: c.harness, compatible: true, available: c.available, evidence: "ping" as const, checkedAt: ping.checkedAt }
+				: {
+						harness: c.harness,
+						compatible: false,
+						available: c.available,
+						reason: `el ping real falló: ${ping.reason ?? "sin detalle"}`,
+						evidence: "ping" as const,
+						checkedAt: ping.checkedAt,
+					};
+		});
+	}
 
 	const runnable = compatibility.filter((c) => c.compatible && c.available);
 	const skippedCells: ModelTerminalTestCell[] = compatibility

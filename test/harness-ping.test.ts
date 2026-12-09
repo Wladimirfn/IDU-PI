@@ -12,7 +12,7 @@ import {
 	readPingEvidence,
 	recordPingResult,
 } from "../src/harness-ping-cache.js";
-import { pingHarnessModel, pingHarnessModels, type PingProbeFn } from "../src/harness-ping.js";
+import { formatPingResults, pingHarnessModel, pingHarnessModels, type PingProbeFn } from "../src/harness-ping.js";
 import { parseModelSpec } from "../src/fleets.js";
 import type { IduConfig } from "../src/types.js";
 
@@ -243,6 +243,49 @@ test("without ping evidence the static rules decide exactly as before", async ()
 		assert.equal(pi.available, false);
 		assert.equal(pi.evidence, "rules");
 		assert.equal(pi.unverified, undefined);
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});
+
+test("formatPingResults prints one line per terminal with source, age and the failure reason", () => {
+	const now = Date.parse("2026-12-09T12:30:00Z");
+	const text = formatPingResults(
+		[
+			{ harness: "opencode", model: "opencode-go/glm-5.3-flash", ok: true, checkedAt: "2026-12-09T12:00:00.000Z", durationMs: 4200, cached: true },
+			{ harness: "pi", model: "opencode-go/glm-5.3-flash", ok: false, reason: "no provider", checkedAt: "2026-12-09T12:30:00.000Z", durationMs: 2100, cached: false },
+		],
+		now,
+	);
+	assert.equal(
+		text,
+		[
+			"opencode     funciona    opencode-go/glm-5.3-flash (caché, hace 30 min)",
+			"pi           no funciona opencode-go/glm-5.3-flash (ping real, 2.1 s) · no provider",
+		].join("\n"),
+	);
+});
+
+test("a failed ping keeps the line that explains the error, not a trailing doc link", async () => {
+	const iduHome = tempHome();
+	const probe: PingProbeFn = async () => ({
+		exitCode: 1,
+		stdout: "",
+		stderr: [
+			'el Gentleman started with profile "current".',
+			"No API key found for xiaomi.",
+			"Use /login to log into a provider via OAuth or API key. See:",
+			"  C:\pi\docs\providers.md",
+			"  C:\pi\docs\models.md",
+		].join("\n"),
+	});
+	try {
+		const result = await pingHarnessModel(
+			{ harness: "pi", modelInput: "xiaomi/mimo-v2.6-pro" },
+			{ probe, config: CONFIG, iduHome, homeDir: iduHome },
+		);
+		assert.equal(result.ok, false);
+		assert.equal(result.reason, "No API key found for xiaomi.");
 	} finally {
 		rmSync(iduHome, { recursive: true, force: true });
 	}

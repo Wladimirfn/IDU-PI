@@ -680,7 +680,13 @@ async function pickTerminalManualFlow(
 	const items: Array<SelectItem<string>> = compatList.map((info) => {
 		const curMark = info.harness === params.currentHarness ? " (actual)" : "";
 		const availMark = info.available ? "CLI OK" : "no encontrado en PATH";
-		const statusText = !info.compatible ? `INCOMPATIBLE: ${info.reason}` : availMark;
+		const statusText = !info.compatible
+			? info.unverified
+				? `SIN VERIFICAR (regla): ${info.reason} · probalo con idu-pi fleet ping --model ${parsed.display}`
+				: `INCOMPATIBLE: ${info.reason}`
+			: info.evidence === "ping"
+				? `${availMark} · verificado por ping`
+				: availMark;
 		return {
 			label: `${info.harness}${curMark}`.padEnd(20),
 			detail: statusText,
