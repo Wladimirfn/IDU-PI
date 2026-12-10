@@ -828,6 +828,7 @@ test("MCP initialize advertises logging capability, wait returns stillRunning on
 					exitCode: 0,
 					completedAt: new Date().toISOString(),
 					resultSummary: `Done using key ${synthSecret}`,
+					notice: "untrusted lab text",
 				},
 				null,
 				2,
@@ -843,6 +844,7 @@ test("MCP initialize advertises logging capability, wait returns stillRunning on
 		assert.equal(notifications[0].data.runId, runId);
 		assert.equal(notifications[0].data.status, "completed");
 		assert.ok(!notifications[0].data.summary.includes(synthSecret));
+		assert.equal(notifications[0].data.notice, "untrusted lab text", "a lab's warning travels with its text");
 	} finally {
 		stopAllRunWatchers();
 		setWorkerNotificationSink(null);

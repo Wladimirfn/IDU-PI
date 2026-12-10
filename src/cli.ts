@@ -128,6 +128,7 @@ async function waitRunCommand(
 				console.log(JSON.stringify(result, null, 2));
 			} else {
 				console.log(`\n=== IDU RUN FINISHED: ${status.status.toUpperCase()} (code: ${status.exitCode}) ===`);
+				if (status.notice) console.log(`[aviso] ${status.notice}`);
 				if (status.resultSummary) {
 					console.log(`Summary:\n${status.resultSummary}`);
 				}
@@ -147,6 +148,7 @@ async function waitRunCommand(
 			console.log(JSON.stringify(result, null, 2));
 		} else {
 			console.log(`\n=== IDU RUN FINISHED: ${status.status.toUpperCase()} (code: ${status.exitCode}) ===`);
+			if (status.notice) console.log(`[aviso] ${status.notice}`);
 			if (status.resultSummary) {
 				console.log(`Summary:\n${status.resultSummary}`);
 			}

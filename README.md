@@ -425,8 +425,8 @@ idu-pi lab                  # laboratorios en uso
 idu-pi lab clean            # borra restos de ejecuciones cortadas; --image borra también la imagen
 ```
 
-Necesita Docker corriendo (los contenedores son Linux). La primera vez prepara una imagen de unos 2 GB y tarda
-unos minutos.
+Necesita Docker corriendo (los contenedores son Linux). La primera vez prepara una imagen de unos 1,4 GB y
+tarda unos minutos.
 
 - **El código y el agente van separados.** El repo corre en un contenedor sin internet, sin tu red y sin carpetas
   de tu computador. El agente trabaja desde otro, que solo alcanza el servidor del modelo.
@@ -434,8 +434,11 @@ unos minutos.
   en la flota de nivel `libre`.
 - **Sin límite de tiempo ni de memoria.** Termina cuando el agente termina, o si se cae un contenedor que necesita.
 - **Se limpia solo.** Borra lo que creó, también si falla o lo matas. Nunca toca tus otros contenedores.
-- **Qué acepta:** repos públicos de GitHub, GitLab y Codeberg. Instala dependencias de Node y Python sin ejecutar los
-  scripts de instalación de npm. No recibe archivos tuyos, no retoma sesiones y devuelve solo texto.
+- **Qué acepta:** repos públicos de GitHub, GitLab y Codeberg. No recibe archivos tuyos, no retoma
+  sesiones y devuelve solo texto.
+- **Dependencias de Node y Python:** mientras hay salida para descargar no se ejecuta nada del repo; su código corre
+  recién cuando esa salida se cerró. Por eso no se instalan paquetes de Python que haya que compilar ni se ejecutan
+  los scripts de instalación de npm.
 - **El resultado no es confiable:** un repo malicioso puede influir en lo que el agente escribe. Viene con un aviso
   (`notice`).
 - **Límite:** Docker aísla mucho, pero no garantiza nada contra un ataque que rompa el propio Docker.

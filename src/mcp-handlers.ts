@@ -249,6 +249,7 @@ export interface McpWorkerNotificationParams {
 		exitCode: number | null;
 		durationMs?: number;
 		summary: string;
+		notice?: string;
 	};
 }
 
@@ -303,6 +304,7 @@ export function watchRunCompletion(
 					exitCode: result?.exitCode ?? status.exitCode ?? null,
 					durationMs: result?.durationMs,
 					summary,
+					...(status.notice ? { notice: status.notice } : {}),
 				},
 			});
 		}

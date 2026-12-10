@@ -293,6 +293,8 @@ export interface RunRecord {
 	/** Data tier the run executes under, and why; unset when no fleet declares a tier. */
 	tier?: DataTier;
 	tierReason?: string;
+	/** Warning a lab run's text must be read with. */
+	notice?: string;
 	profile: IduProfile;
 	command: string;
 	args: string[];

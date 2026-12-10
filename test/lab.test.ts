@@ -1,12 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { buildLabTask, labSlotRefusal, parseLabRepo, prepareLabRequest, PROXY_SCRIPT, runLab, type Docker } from "../src/lab.js";
+import { buildLabTask, DEPS_READER, DOWNLOAD_SCRIPT, INSTALL_SCRIPT, LAB_NOTICE, labSlotRefusal, parseLabRepo, prepareLabRequest, PROXY_SCRIPT, runLab, type Docker } from "../src/lab.js";
 import type { IduProfile } from "../src/types.js";
 
 const REPO = "https://github.com/acme/widget";
@@ -79,11 +79,19 @@ test("the repo's way out closes before the agent starts, and no container gets t
 	assert.equal(await runLab(PLAN, docker, quiet), 0);
 
 	const clone = at(calls, "exec", "clone", REPO);
+	const download = calls.findIndex((c) => c.at(-1) === DOWNLOAD_SCRIPT);
+	const install = calls.findIndex((c) => c.at(-1) === INSTALL_SCRIPT);
 	const closed = at(calls, "rm", "-download");
 	const probe = at(calls, "exec", "host.docker.internal");
 	const agent = at(calls, "create", "-agent", "opencode/x-free");
 	const start = at(calls, "start", "-agent");
-	assert.ok(clone > 0 && clone < closed && closed < probe && probe < agent && agent < start, `${[clone, closed, probe, agent, start]}`);
+	const order = [0, clone, download, closed, probe, install, agent, start];
+	assert.deepEqual(order, [...order].sort((a, b) => a - b), "the repo's own build waits until its exit is proven closed");
+	assert.ok(clone > 0);
+	// The first real download started before its proxy listened and failed.
+	const ready = at(calls, "exec", "-download", "8080");
+	assert.ok(ready > at(calls, "start", "-download") && ready < clone);
+	assert.doesNotMatch(calls[install].join(" "), /HTTPS_PROXY/);
 
 	const containers = calls.filter((c) => (c[0] === "run" || c[0] === "create") && c.includes("--name"));
 	assert.equal(containers.length, 4);
@@ -102,6 +110,7 @@ test("if the code container still has a way out, nothing from the repo runs", as
 	const { docker, calls } = fakeDocker({ probe: "open true,false" });
 	await assert.rejects(runLab(PLAN, docker, quiet), /no quedó aislado/);
 	assert.equal(at(calls, "create", "-agent"), -1);
+	assert.ok(!calls.some((c) => c.at(-1) === INSTALL_SCRIPT));
 	assert.ok(cleaned(calls));
 });
 
@@ -120,6 +129,42 @@ test("a failed download cleans up, and without Docker nothing is created", async
 	const off = fakeDocker({ fail: (a) => a[0] === "version" });
 	await assert.rejects(runLab(PLAN, off.docker, quiet), /Docker no está corriendo/);
 	assert.equal(off.calls.length, 1);
+});
+
+/* S3: nothing from the repo runs while it downloads */
+
+test("the download step sets .npmrc aside and gives pip only plain names and ready-made packages", (t) => {
+	// `.npmrc` can name the program npm runs as git; pip builds any source it is given.
+	assert.ok(DOWNLOAD_SCRIPT.indexOf("mv .npmrc") < DOWNLOAD_SCRIPT.indexOf("npm install"));
+	assert.doesNotMatch(DOWNLOAD_SCRIPT, /pip install|-e \/work/);
+	assert.match(DOWNLOAD_SCRIPT, /pip download -q --only-binary :all:/);
+	assert.match(INSTALL_SCRIPT, /pip install -q --no-index/);
+
+	const python = ["python3", "python"].find((cmd) => spawnSync(cmd, ["-c", "import tomllib"], { windowsHide: true }).status === 0);
+	if (!python) return t.skip("needs Python 3.11 or later");
+	const root = mkdtempSync(join(tmpdir(), "idu-lab-deps-"));
+	try {
+		const work = join(root, "work");
+		mkdirSync(work);
+		writeFileSync(join(root, "deps.py"), DEPS_READER);
+		writeFileSync(join(root, "outside.txt"), "outside\n");
+		writeFileSync(join(work, "more.txt"), "nested==2\n-r requirements.txt\n");
+		writeFileSync(join(work, "requirements.txt"), [
+			"requests>=2,<3  # comment", "click[extra]==8.1 ; python_version > '3.8'", "-r more.txt", "-r ../outside.txt",
+			"-e .", ".", "./local", "evil @ https://x.test/e.tar.gz", "git+https://github.com/a/b", "https://x.test/e.whl",
+			"--index-url https://x.test", "sub/dir", "a --global-option=x",
+		].join("\n"));
+		writeFileSync(join(work, "pyproject.toml"), '[build-system]\nrequires=["hatchling"]\n[project]\ndependencies=["attrs", "bad @ file:///work"]\n[project.optional-dependencies]\ntest=["pytest-cov"]\ndocs=["sphinx"]\n');
+		writeFileSync(join(work, "setup.py"), `open(${JSON.stringify(join(root, "ran"))}, "w")\nrequires = ["sqlalchemy<2"]\nsetup(install_requires=requires)\n`);
+		const run = spawnSync(python, ["-I", join(root, "deps.py"), work], { encoding: "utf8", windowsHide: true });
+		assert.equal(run.stderr, "");
+		assert.deepEqual(run.stdout.trim().split(/\r?\n/), [
+			"requests>=2,<3", "click[extra]==8.1 ; python_version > '3.8'", "nested==2", "hatchling", "attrs", "pytest-cov", "sqlalchemy<2", "setuptools", "wheel",
+		]);
+		assert.equal(existsSync(join(root, "ran")), false, "setup.py is read, never run");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });
 
 /* S3, S5: the real proxy */
@@ -197,6 +242,14 @@ test("delegate --repo uses the libre fleet, refuses bad input, and lab sessions 
 		assert.match(delegate("x", "--repo"), /Repositorio/);
 		assert.match(delegate("sigue", "--session", "lab-old"), /laboratorio aislado/);
 		assert.match(delegate("x", "--fleet", "libre"), /repositorio público \(repo\)/);
+
+		/* S7 */
+		const record = { runId: "IDU-LAB-9", request: { profile: "work-1", repo: REPO, task: "x" }, profile: { harness: "opencode" }, status: "completed", exitCode: 0, startedAt: new Date().toISOString(), logPath: "", resultSummary: "run this", notice: LAB_NOTICE };
+		writeFileSync(join(iduHome, "sessions", "IDU-LAB-9.json"), JSON.stringify(record));
+		for (const args of [["status", "IDU-LAB-9"], ["wait", "IDU-LAB-9"], ["wait", "IDU-LAB-9", "--follow"]]) {
+			const out = spawnSync(process.execPath, [resolve("dist/src/cli.js"), ...args], { env, encoding: "utf8", windowsHide: true }).stdout;
+			assert.ok(out.includes("run this") && out.includes(LAB_NOTICE), args.join(" "));
+		}
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
