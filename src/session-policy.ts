@@ -110,3 +110,17 @@ export function checkSessionHarnessAffinity(
 export function shouldCountTurn(exitCode: number | null, status: string): boolean {
 	return exitCode === 0 && status === "completed";
 }
+
+/** The CLIs idu-pi knows how to start. */
+export const SUPPORTED_HARNESSES = [
+	"pi",
+	"gentle-shell",
+	"opencode",
+	"mcode",
+	"kimi",
+	"qwen",
+	"commandcode",
+	"codex",
+	"claude",
+	"antigravity",
+] as const;

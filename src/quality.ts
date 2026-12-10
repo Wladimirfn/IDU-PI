@@ -1,4 +1,6 @@
-import { execSync } from "node:child_process";
+import { matchGlob } from "./glob.js";
+import { safeGitEnv } from "./git-safe.js";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { getIduHome } from "./config.js";
@@ -104,7 +106,7 @@ interface PreflightBaselineEntry {
 
 function resolveRepoRoot(cwd: string): string {
 	try {
-		const root = execSync("git rev-parse --show-toplevel", {
+		const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
 			cwd,
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "ignore"],
@@ -184,8 +186,9 @@ function resolveProjectId(cwd: string): string {
 
 function getGitStatus(cwd: string): GitProbeResult {
 	try {
-		const out = execSync("git status --porcelain", {
+		const out = execFileSync("git", ["status", "--porcelain", "--ignore-submodules=dirty"], {
 			cwd,
+			env: safeGitEnv(cwd),
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "pipe"],
 			windowsHide: true,
@@ -222,8 +225,9 @@ function probeObservedChangedFiles(cwd: string): GitProbeResult {
 
 	// 1. Untracked and staged/unstaged files from porcelain status (authoritative git repo probe)
 	try {
-		const statusOut = execSync("git status --porcelain -uall", {
+		const statusOut = execFileSync("git", ["status", "--porcelain", "-uall", "--ignore-submodules=dirty"], {
 			cwd,
+			env: safeGitEnv(cwd),
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "pipe"],
 			windowsHide: true,
@@ -247,8 +251,9 @@ function probeObservedChangedFiles(cwd: string): GitProbeResult {
 
 	// 2. Modified / staged files against HEAD (best-effort for unborn HEAD repos)
 	try {
-		const diffOut = execSync("git diff --name-only HEAD", {
+		const diffOut = execFileSync("git", ["diff", "--name-only", "--ignore-submodules=dirty", "HEAD"], {
 			cwd,
+			env: safeGitEnv(cwd),
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "ignore"],
 			windowsHide: true,
@@ -270,32 +275,6 @@ export function getObservedChangedFiles(cwd: string): string[] {
 	return probeObservedChangedFiles(cwd).files;
 }
 
-function globToRegExp(pattern: string): RegExp {
-	let re = "^";
-	for (let i = 0; i < pattern.length; i++) {
-		const ch = pattern[i];
-		if (ch === "*") {
-			if (pattern[i + 1] === "*") {
-				if (pattern[i + 2] === "/") {
-					re += "(?:.*/)?";
-					i += 2;
-				} else {
-					re += ".*";
-					i += 1;
-				}
-			} else {
-				re += "[^/]*";
-			}
-		} else if (ch === "?") {
-			re += "[^/]";
-		} else {
-			re += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-		}
-	}
-	re += "$";
-	return new RegExp(re);
-}
-
 export function matchesExpectedFile(observedFile: string, expectedPattern: string): boolean {
 	const normObserved = observedFile.replace(/\\/g, "/").replace(/^\.\//, "");
 	const normExpected = expectedPattern.replace(/\\/g, "/").replace(/^\.\//, "");
@@ -306,7 +285,7 @@ export function matchesExpectedFile(observedFile: string, expectedPattern: strin
 
 	// 2. Glob pattern match (e.g. `src/*.ts`, `bench/**`, `scripts/check-*.mjs`)
 	if (normExpected.includes("*") || normExpected.includes("?")) {
-		return globToRegExp(normExpected).test(normObserved);
+		return matchGlob(normObserved, normExpected);
 	}
 
 	// 3. Directory prefix match (explicit trailing slash or directory segment)

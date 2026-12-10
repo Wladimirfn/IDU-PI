@@ -1,12 +1,13 @@
+import "./git-safe.js";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve, join } from "node:path";
 import { formatModelForOpenCode, resolveHarnessEffortArg, stripEffortVariantSuffix } from "./effort.js";
 import { NAN_BASE_URL } from "./nan-auth.js";
-import type { IduConfig, IduProfile } from "./types.js";
+import type { CliDefinition, IduConfig, IduProfile } from "./types.js";
 import { isUuid } from "./session-ids.js";
-import { canonicalHarnessName } from "./session-policy.js";
+import { canonicalHarnessName, SUPPORTED_HARNESSES } from "./session-policy.js";
 import {
 	buildClaudeDisallowedEngramTools,
 	buildCodexReadOnlyEngramConfigArg,
@@ -40,7 +41,7 @@ export function resolveWindowsShim(cmdPath: string): string | null {
 	// entirely, so a .bat-only install was never resolved.
 	const lookup = (fileName: string): string | null => {
 		try {
-			const out = execFileSync("where", [fileName], {
+			const out = execFileSync("where", [`$PATH:${fileName}`], {
 				stdio: ["ignore", "pipe", "ignore"],
 				windowsHide: true,
 			})
@@ -165,11 +166,16 @@ export function buildWorkerArgs(
 ): BuiltCommandLine {
 	const rawHarness = profile.harness.trim().toLowerCase();
 	const harness = canonicalHarnessName(rawHarness);
+	const ownCli = (name: string): CliDefinition | undefined => (Object.hasOwn(config.clis, name) ? config.clis[name] : undefined);
 	const cliDef =
-		config.clis[harness] ||
-		config.clis[rawHarness] ||
-		(harness === "antigravity" ? config.clis["agy"] : undefined) ||
-		(harness === "commandcode" ? config.clis["cmdc"] : undefined);
+		ownCli(harness) ??
+		ownCli(rawHarness) ??
+		(harness === "antigravity" ? ownCli("agy") : undefined) ??
+		(harness === "commandcode" ? ownCli("cmdc") : undefined);
+	// A project may bring its own profiles, so the name must never be taken as a program to run.
+	if (!cliDef && !(SUPPORTED_HARNESSES as readonly string[]).includes(harness)) {
+		throw new Error(`"${profile.harness}" no es una CLI conocida. Usa una de: ${SUPPORTED_HARNESSES.join(", ")}; o agrégala en "clis" de ~/.idu/config.json.`);
+	}
 	let command =
 		cliDef?.command ||
 		(harness === "antigravity" ? "agy" : harness === "commandcode" ? "cmdc" : harness);
@@ -525,8 +531,9 @@ export function checkCliAvailable(command: string): boolean {
 	if (!command) return false;
 	if (existsSync(command)) return true;
 	try {
-		const whichCmd = process.platform === "win32" ? "where" : "which";
-		execFileSync(whichCmd, [command], { stdio: "ignore", windowsHide: true });
+		const windows = process.platform === "win32";
+		// Without `$PATH:`, `where` also counts a file of the current folder.
+		execFileSync(windows ? "where" : "which", [windows ? `$PATH:${command}` : command], { stdio: "ignore", windowsHide: true });
 		return true;
 	} catch {
 		return false;

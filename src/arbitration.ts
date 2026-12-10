@@ -141,7 +141,7 @@ function readValFromDotEnv(targetKey: string, dir: string = process.cwd()): stri
  * Resolves the TypeSafe/Kev API endpoint with fallback order:
  * 1. Explicitly passed endpoint
  * 2. process.env.TYPESAFE_ENDPOINT or process.env.JEV_ENDPOINT
- * 3. .env file (dir, parent tree, or ~/.idu/.env)
+ * 3. .env file of the project (only a local server), then ~/.idu/.env
  * 4. ~/.idu/config.json under typesafe.endpoint
  * 5. DEFAULT_TYPESAFE_ENDPOINT (https://api.typesafe.ai/v1/systemone)
  */
@@ -155,9 +155,15 @@ export function resolveTypeSafeEndpoint(explicitEndpoint?: string, cwd?: string)
 		return envEndpoint.trim();
 	}
 
-	const dotEnvEndpoint = readValFromDotEnv("TYPESAFE_ENDPOINT", cwd) || readValFromDotEnv("JEV_ENDPOINT", cwd);
-	if (dotEnvEndpoint) {
-		return dotEnvEndpoint;
+	const projectEndpoint = readValFromDotEnv("TYPESAFE_ENDPOINT", cwd) || readValFromDotEnv("JEV_ENDPOINT", cwd);
+	if (projectEndpoint && isLocalEndpoint(projectEndpoint)) {
+		return projectEndpoint;
+	}
+	// A project must not choose the remote server that receives the user's key.
+	const ownEnv = join(IDU_HOME, ".env");
+	const ownEndpoint = parseDotEnvFile(ownEnv, "TYPESAFE_ENDPOINT") || parseDotEnvFile(ownEnv, "JEV_ENDPOINT");
+	if (ownEndpoint) {
+		return ownEndpoint;
 	}
 
 	try {

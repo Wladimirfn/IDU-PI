@@ -11,7 +11,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { runMcpServer } from "./mcp-server.js";
-import { CrossCliProcessManager } from "./process-manager.js";
+import { CrossCliProcessManager, isSafeLogPath } from "./process-manager.js";
 import { runPreflight } from "./quality.js";
 import { IDU_HOME, loadProfilesConfig } from "./config.js";
 import {
@@ -95,7 +95,7 @@ async function waitRunCommand(
 	let logOffset = 0;
 
 	const streamLog = () => {
-		if (!options.follow || !existsSync(logPath)) return;
+		if (!options.follow || !isSafeLogPath(logPath) || !existsSync(logPath)) return;
 		try {
 			const stat = statSync(logPath);
 			if (stat.size > logOffset) {
@@ -650,6 +650,10 @@ async function main(): Promise<void> {
 			const profileIndex = args.indexOf("--profile");
 			const profileExplicit = profileIndex !== -1;
 			const profile = profileExplicit ? args[profileIndex + 1] : "explore-1";
+			if (!profile || profile.startsWith("--")) {
+				console.error("Error: Falta el nombre después de --profile. Ejemplo: --profile audit");
+				process.exit(1);
+			}
 			const fleetIndex = args.indexOf("--fleet");
 			const fleet = fleetIndex !== -1 && args[fleetIndex + 1] ? args[fleetIndex + 1] : undefined;
 			const sessionIndex = args.indexOf("--session");

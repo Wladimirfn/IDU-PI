@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { withoutOwnPathRule } from "./git-safe.js";
 import {
 	readFileSync,
 	readdirSync,
@@ -80,7 +81,7 @@ export function buildWorkerSpawnEnv(
 	iduHome?: string,
 ): NodeJS.ProcessEnv {
 	const merged: NodeJS.ProcessEnv = {
-		...baseEnv,
+		...withoutOwnPathRule(baseEnv),
 		...spec.env,
 	};
 	try {
