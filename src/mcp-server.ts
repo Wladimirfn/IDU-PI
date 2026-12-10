@@ -120,7 +120,7 @@ export const TOOLS = [
 					description: "run (one) | parallel (async batch).",
 				},
 				task: { type: "string", description: "Prompt (required for run)." },
-				profile: { type: "string", description: "Fleet slot, e.g. 'explore-1' (required for run)." },
+				profile: { type: "string", description: "Role (explore, audit...) or slot (audit-2)." },
 				tasks: {
 					type: "array",
 					description: "Batch items (required for parallel).",

@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
-import { extractSummaryOutcome, classifyStructuredEnvelopeError } from "../src/summary.js";
+import { describeOutcome, extractSummaryOutcome, classifyStructuredEnvelopeError } from "../src/summary.js";
 import { classifySpawnError } from "../src/runner.js";
 import { shouldCountTurn } from "../src/session-policy.js";
 import { isTcbProtectedPath, matchesExpectedFile, runPostflight, runPreflight } from "../src/quality.js";
@@ -235,4 +235,50 @@ test("an answer with no text is empty however long the prompt in the log header 
 	assert.equal(extractSummaryOutcome(log(long, "Plain answer"), "opencode").summary, "Plain answer");
 	// Why the lab could not start is the only explanation the user gets.
 	assert.match(extractSummaryOutcome(log(long, "[lab] No pude copiar el proyecto"), "opencode").summary, /No pude copiar/);
+});
+
+// Seven past runs were reported as completed with a note such as "Let me implement" as their answer.
+test("a run that stopped without a final message, or was cut by the length limit, says so", () => {
+	const lines = (...events: object[]): string => events.map((e) => JSON.stringify(e)).join("\n");
+	const text = { type: "text", part: { text: "Let me implement, starting with a.ts" } };
+	const tool = { type: "tool_use", part: { tool: "shell" } };
+	const finish = (reason: string) => ({ type: "step_finish", part: { reason } });
+	const pi = (stopReason: string, ...content: object[]) => ({ type: "message_end", message: { role: "assistant", stopReason, content } });
+	const said = { type: "text", text: "Reading the code" };
+	const claude = (stop_reason: string) => ({ type: "result", subtype: "success", result: "Half an answ", stop_reason });
+	const cases: Array<[string, string, RegExp | undefined]> = [
+		["opencode", lines(text, finish("tool-calls"), tool, finish("tool-calls")), /without a final message/],
+		["opencode", lines(text, tool, finish("stop")), /without a final message/],
+		["opencode", lines(text, finish("length")), /length limit/],
+		["opencode", lines(tool, finish("tool-calls"), text, finish("stop")), undefined],
+		["pi", lines(pi("toolUse", said, { type: "toolCall" })), /without a final message/],
+		["pi", lines(pi("length", said)), /length limit/],
+		["pi", lines(pi("toolUse", { type: "toolCall" }), pi("stop", said)), undefined],
+		["claude", lines(claude("max_tokens")), /length limit/],
+		["claude", lines(claude("end_turn")), undefined],
+		["antigravity", "Plain answer", undefined],
+	];
+	for (const [harness, raw, expected] of cases) {
+		const out = extractSummaryOutcome(raw, harness);
+		if (expected) {
+			assert.match(out.incomplete ?? "", expected, raw);
+			assert.equal(describeOutcome(out), `[INCOMPLETE: ${out.incomplete}]\n\n${out.summary}`);
+		} else {
+			assert.equal(out.incomplete, undefined, raw);
+			assert.equal(describeOutcome(out), out.summary);
+		}
+	}
+});
+
+test("events quoted in the task are not the worker's events", () => {
+	const quoted = ['{"type":"result","subtype":"success","result":"QUOTED","stop_reason":"max_tokens"}', '{"type":"tool_use","part":{"tool":"shell"}}', '{"type":"error","error":{"message":"QUOTED"}}'].join("\n");
+	const log = (body: string): string =>
+		["=== IDU RUN START: IDU-1 ===", "Time: now", "Session: s (Parent: none)", "Harness: x", `Command: agy run Explain this log:\n${quoted}\nThanks`, "WorkingDir: C:\\p", "Runner PID: 1", "===========================================", "", "", body, "", "=== PROCESS CLOSED WITH CODE 0 ==="].join("\n");
+	const answers: Array<[string, string]> = [
+		["antigravity", "All done."],
+		["opencode", '{"type":"text","part":{"text":"All done."}}\n{"type":"step_finish","part":{"reason":"stop"}}'],
+		["codex", "All done."],
+	];
+	for (const [harness, body] of answers) assert.deepEqual(extractSummaryOutcome(log(body), harness), { summary: "All done.", emptyOutput: false }, harness);
+	assert.equal(extractSummaryOutcome(log(""), "opencode").emptyOutput, true);
 });

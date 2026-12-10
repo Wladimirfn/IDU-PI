@@ -17,7 +17,7 @@ import {
 	ensureIduDirectories,
 	loadIduConfig,
 } from "./config.js";
-import { listFleets, resolveAgentProfile, resolveEffectiveFleet } from "./fleets.js";
+import { listFleets, resolveDelegationSlot, resolveEffectiveFleet, ROLE_NAMES } from "./fleets.js";
 import { routeFleetByTier } from "./tier-routing.js";
 import { ATTACK_NOTICE, buildLabTask, isOwnProject, LAB_NOTICE, labSlotRefusal, prepareLabRequest } from "./lab.js";
 import { checkActiveSddAttempt } from "./sdd-guard.js";
@@ -33,7 +33,7 @@ import {
 	shouldCountTurn,
 } from "./session-policy.js";
 import { aliasToUuid, findOwnerSessionEntry, getSessionKey, isUuid } from "./session-ids.js";
-import { extractCleanSummary, extractSummaryOutcome } from "./summary.js";
+import { describeOutcome, extractCleanSummary, extractSummaryOutcome } from "./summary.js";
 import { buildWorkerArgs, checkCliAvailable, unwrapCmdExecutable } from "./cmdline.js";
 import { extractUsage } from "./usage.js";
 import { redactSecretsInText } from "./security-scan.js";
@@ -44,6 +44,7 @@ import {
 	WORKER_ENGRAM_READONLY_DIRECTIVE,
 } from "./worker-memory.js";
 import { readQuotaSnapshots } from "./quota.js";
+import { fitOpenCodeEffort } from "./opencode-efforts.js";
 import { chooseAvailableSlot, slotProblem } from "./slot-availability.js";
 import { evaluateDelegationAdmission } from "./ecosystem/admission.js";
 import { captureCliFingerprint } from "./cli-fingerprint.js";
@@ -281,6 +282,9 @@ export class CrossCliProcessManager {
 			throw new Error("Esa sesión vivió en el laboratorio aislado y sus contenedores ya se borraron. Empieza una nueva con repo.");
 		}
 
+		// A session resumed by role stays with the slot that holds it.
+		const role = request.profile.trim().toLowerCase();
+		if (ROLE_NAMES.includes(role) && ownerEntry?.profile.startsWith(`${role}-`)) request = { ...request, profile: ownerEntry.profile };
 		let profileName = request.profile;
 		const resolution = resolveSessionProfile(request.profile, ownerEntry, {
 			profileExplicit: request.profileExplicit,
@@ -305,14 +309,14 @@ export class CrossCliProcessManager {
 		if (routing.tier) {
 			console.error(`[info] nivel de datos "${routing.tier}": ${routing.reason}.`);
 		}
-		const resolvedAgent = resolveAgentProfile(effectiveFleet.config.profiles, profileName);
+		const resolvedAgent = resolveDelegationSlot(effectiveFleet.config.profiles, profileName);
 		if (!resolvedAgent) {
 			const loc =
 				effectiveFleet.fleetName === "default"
 					? "~/.idu/profiles.json"
 					: `fleet "${effectiveFleet.fleetName}" (${effectiveFleet.filePath})`;
 			throw new Error(
-				`Profile "${profileName}" not found in ${loc}. Available profiles: ${Object.keys(effectiveFleet.config.profiles).join(", ")}`,
+				`Profile "${profileName}" not found in ${loc}. Available profiles: ${Object.keys(effectiveFleet.config.profiles).join(", ")}. A role alone also works: ${ROLE_NAMES.join(", ")}.`,
 			);
 		}
 		if (resolvedAgent.aliasedFrom) {
@@ -356,6 +360,11 @@ export class CrossCliProcessManager {
 				console.error(`[info] cambio de agente ${fallback}.`);
 			}
 		}
+
+		// 3d. EFFORT: an effort the model lacks ends the run at once, so it is fitted first.
+		const fitted = await fitOpenCodeEffort(profile, { command: config.clis.opencode?.command ?? "opencode" });
+		profile = fitted.profile;
+		if (fitted.note) console.error(`[info] ${fitted.note}.`);
 
 		// 4. SDD WORK UNIT IMPLEMENTATION GUARD: Enforce local implementation ownership
 		if (profile.permissions === "workspace") {
@@ -526,6 +535,7 @@ export class CrossCliProcessManager {
 			},
 			...(routing.tier ? { tier: routing.tier, tierReason: routing.reason } : {}),
 			...(fallback ? { fallback } : {}),
+			...(fitted.note ? { effortNote: fitted.note } : {}),
 			...(lab ? { notice: ownProject ? ATTACK_NOTICE : LAB_NOTICE } : {}),
 			profile,
 			command,
@@ -862,7 +872,8 @@ export class CrossCliProcessManager {
 						record.resultSummary = emptyMsg;
 					} else {
 						record.status = recoveredCode === 0 ? "completed" : "failed";
-						record.resultSummary = clean || `Process exited with code ${recoveredCode}`;
+						record.resultSummary = redactSecretsInText(describeOutcome(recoveredOutcome)) || `Process exited with code ${recoveredCode}`;
+						if (recoveredOutcome.incomplete) record.incomplete = true;
 					}
 					// Persist usage here too, not only in buildResult. This is the
 					// recovery path for a worker that died before the normal
@@ -1088,7 +1099,7 @@ export class CrossCliProcessManager {
 		const cleanSummary = redactSecretsInText(rawSummary);
 		const safeError = record.error ? redactSecretsInText(record.error) : undefined;
 		const interrupted = record.status === "timeout" || record.status === "failed";
-		const isPartial = interrupted && Boolean(cleanSummary);
+		const isPartial = (interrupted || record.incomplete === true) && Boolean(cleanSummary);
 
 		let summaryText = cleanSummary || safeError || `Worker status: ${record.status}`;
 		if (interrupted && safeError && cleanSummary) {
@@ -1107,6 +1118,7 @@ export class CrossCliProcessManager {
 			...(record.request.fleet ? { fleet: record.request.fleet } : {}),
 			...(record.tier ? { tier: record.tier, tierReason: record.tierReason } : {}),
 			...(record.fallback ? { fallback: record.fallback } : {}),
+			...(record.effortNote ? { effortNote: record.effortNote } : {}),
 			...(record.request.repo ? { repo: record.request.repo, notice: record.notice ?? LAB_NOTICE } : {}),
 			profile: record.request.profile,
 			harness: record.profile.harness,
@@ -1120,7 +1132,7 @@ export class CrossCliProcessManager {
 			logPath: record.logPath,
 			error: safeError,
 			partial: isPartial,
-			resumeHint: interrupted ? record.sessionId : undefined,
+			resumeHint: (interrupted || record.incomplete) && !record.request.repo ? record.sessionId : undefined,
 			lastActivityAt: record.lastActivityAt,
 			bytesEmitted: record.bytesEmitted,
 			...(record.health ? { health: record.health } : {}),

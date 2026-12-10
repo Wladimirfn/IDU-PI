@@ -271,6 +271,14 @@ definido, el arnés hereda la configuración por defecto del CLI o el sufijo del
 
 ---
 
+### Qué te dice un resultado
+
+- `completed`: hay una respuesta final. Si el resumen empieza por `[INCOMPLETE: ...]`, el agente se detuvo tras usar una
+  herramienta o el modelo llegó a su límite de longitud: revisa el trabajo o reanuda la sesión.
+- `failed`: `error` dice por qué. Una respuesta vacía también es `failed`.
+- `effortNote`: el modelo de OpenCode no admite el esfuerzo del agente y se usó el más cercano. idu-pi lo consulta al
+  servidor local de OpenCode, sin llamar a ningún modelo.
+
 ## Herramientas MCP
 
 El servidor de `dist/src/mcp-server.js` expone **7 herramientas canónicas** agrupadas por dominio y frontera de permisos (`alwaysAllow` separado entre lectura, leases, ejecución y reap destructivo) con esquemas planos y descripciones telegráficas para mínimo consumo de contexto (los 18 nombres históricos siguen funcionando en silencio vía `LEGACY_TOOL_ALIASES` sin gastar tokens en `tools/list`):
@@ -683,7 +691,7 @@ idu-pi deliver <ruta> --to idupi    # envía un artefacto terminado al teléfono
 pnpm run cli capabilities           # perfiles en JSON
 pnpm run cli capabilities --quota   # añade la cuota de cada cuenta
 pnpm run cli preflight "tarea" --cwd "C:/ruta/proyecto"
-pnpm run cli delegate "auditar X" --profile audit-2 [--fleet perfil-1]
+pnpm run cli delegate "auditar X" --profile audit    # basta el rol; audit-2 elige un agente exacto
 pnpm run cli arbitrate --option "a:desc" --option "b:desc" --state "contexto"
 node dist/src/cli.js wait <run_id> --timeout 540000
 pnpm run mcp                        # servidor MCP por stdio

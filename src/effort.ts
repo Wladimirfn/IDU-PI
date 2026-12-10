@@ -165,7 +165,7 @@ export interface ResolveHarnessEffortOptions {
 	adjustable?: boolean;
 }
 
-function findNearestSupportedEffort(
+export function findNearestSupportedEffort(
 	effort: ReasoningEffort,
 	levels: readonly ReasoningEffort[],
 ): ReasoningEffort | undefined {

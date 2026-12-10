@@ -8,6 +8,43 @@ export interface SummaryOutcome {
 	failureOrigin?: FailureOrigin;
 	reportedModel?: string;
 	emptyOutput: boolean;
+	/** Set when the run ended well for its CLI but the summary is not a finished answer. */
+	incomplete?: string;
+}
+
+/** The summary as a caller must read it: an unfinished one says so before its text. */
+export const describeOutcome = (outcome: SummaryOutcome): string =>
+	outcome.incomplete ? `[INCOMPLETE: ${outcome.incomplete}]\n\n${outcome.summary}` : outcome.summary;
+
+/**
+ * Why the last thing the model did is not a final answer. A warning and not a
+ * failure: some workers finish the job and then close with one more command.
+ */
+function unfinishedReason(lines: string[]): string | undefined {
+	const noFinal = "the worker stopped after using a tool, without a final message. The text below was written before that: check the work itself";
+	const cut = "the model hit its length limit, so the text below is cut";
+	const ended = (reason: unknown): string | undefined => (reason === "length" || reason === "max_tokens" ? cut : undefined);
+	let stepReason: unknown;
+	for (let i = lines.length - 1; i >= 0; i--) {
+		if (!lines[i].startsWith("{")) continue;
+		let event: any;
+		try {
+			event = JSON.parse(lines[i]);
+		} catch {
+			continue;
+		}
+		// Claude and the CLIs that copy its format close with one `result`.
+		if (event?.type === "result") return ended(event.stop_reason);
+		// Pi writes whole messages.
+		if (event?.type === "message_end" && event.message?.role === "assistant") {
+			return event.message.stopReason === "toolUse" ? noFinal : ended(event.message.stopReason);
+		}
+		// OpenCode closes each step after its texts and tools.
+		if (event?.type === "step_finish") stepReason ??= event.part?.reason;
+		else if (event?.type === "tool_use" && event.part) return noFinal;
+		else if (event?.type === "text" && event.part) return ended(stepReason);
+	}
+	return undefined;
 }
 
 interface EnvelopeErrorSignal {
@@ -209,7 +246,11 @@ export function extractSummaryOutcome(
 		};
 	}
 
-	const trimmed = sanitizedStdout.trim();
+	// The log header carries the whole prompt, which can be long and can quote a worker's events.
+	const trimmed = sanitizedStdout
+		.trim()
+		.replace(/^=== IDU RUN START:[\s\S]*?\nRunner PID: [^\r\n]*\r?\n={20,}(?:[\r\n]+|$)/, "")
+		.replace(/^=== IDU RUN START:[^=]+===\s*[\r\n]+(?:[^\r\n]+[\r\n]+){1,6}={20,}[\r\n]+/i, "");
 
 	// Try parsing NDJSON lines (OpenCode / Claude stream-json / Command Code json / Pi json / mcode stream-json / kimi stream-json)
 	const lines = trimmed.split("\n");
@@ -427,11 +468,8 @@ export function extractSummaryOutcome(
 			summary = withPriorStructuredDeliverable(lastMeaningful, nonEmpty, sawExitPlanDenial);
 		}
 	} else {
-		// Plain-text fallback: strip wrapper header and footer markers
-		// The header carries the whole prompt, which can be long; "Runner PID" is its last line.
+		// Plain-text fallback: strip the footer marker
 		const cleaned = trimmed
-			.replace(/^=== IDU RUN START:[\s\S]*?\nRunner PID: [^\r\n]*\r?\n={20,}(?:[\r\n]+|$)/, "")
-			.replace(/^=== IDU RUN START:[^=]+===\s*[\r\n]+(?:[^\r\n]+[\r\n]+){1,6}={20,}[\r\n]+/i, "")
 			.replace(/(?:^|[\r\n]+)=== PROCESS (?:CLOSED|EXITED|ERROR)[^\r\n]*===[\r\n]*$/i, "")
 			.trim();
 
@@ -478,10 +516,12 @@ export function extractSummaryOutcome(
 			emptyOutput: true,
 		};
 	}
+	const incomplete = unfinishedReason(lines);
 	return {
 		summary,
 		...(reportedModel ? { reportedModel } : {}),
 		emptyOutput: false,
+		...(incomplete ? { incomplete } : {}),
 	};
 }
 

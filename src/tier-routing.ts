@@ -1,6 +1,6 @@
 import { dirname, resolve } from "node:path";
 import { detectDataFloor, higherTier, isBelowTier, isDataTier, tierModelRefusal } from "./data-tiers.js";
-import { listDeclaredTiers, projectFleet, readDeclaredTier, resolveAgentProfile, resolveEffectiveFleet, type EffectiveFleetResolution } from "./fleets.js";
+import { listDeclaredTiers, projectFleet, readDeclaredTier, resolveDelegationSlot, resolveEffectiveFleet, type EffectiveFleetResolution } from "./fleets.js";
 import type { DataTier } from "./types.js";
 
 export interface TierRouting {
@@ -61,7 +61,7 @@ export function routeFleetByTier(request: {
 
 	const floor = detectDataFloor({ ...request, sessionTier: request.sessionTier?.() });
 	const slotRefusal = (resolution: EffectiveFleetResolution, tier: DataTier): string | null => {
-		const slot = resolveAgentProfile(resolution.config.profiles, request.profileName);
+		const slot = resolveDelegationSlot(resolution.config.profiles, request.profileName);
 		return slot ? tierModelRefusal(slot.profile, tier) : null;
 	};
 	const belowFloor = ownTier ? isBelowTier(ownTier, floor.tier) : slotRefusal(effective, floor.tier) !== null;

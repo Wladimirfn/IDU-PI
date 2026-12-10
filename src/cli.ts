@@ -1662,7 +1662,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi setup profiles-init [--force | --merge] [--dry-run] Seed ~/.idu/profiles.json with the default fleet");
 	out("  idu-pi setup compatibility [--check|--full] [--video|--music|--voice] [--dry-run] [--json]  Video/music/voice readiness; --full starts the local engines");
 	out("                                                     --merge adds only missing default slots, keeping yours");
-	out("  idu-pi delegate <task> --profile <p>       Directly delegate to a worker");
+	out("  idu-pi delegate <task> --profile <p>       Delegate to a role (explore, consult, arch, audit, work, design...) or an exact slot (audit-2)");
 	out("  idu-pi delegate <task> --session <id>      Resume an existing session");
 	out("  idu-pi delegate <task> --session <id> --fork Branch a child session");
 	out("  idu-pi delegate <task> --session <id> --force Resume across harnesses (drops native continuity)");
@@ -1688,6 +1688,8 @@ function printUsage(out: (line: string) => void = console.log): void {
 }
 
 main().catch((err) => {
-	console.error("Fatal error:", err);
+	// A refusal explains itself; the stack only helps when the program broke.
+	if (err instanceof Error && err.constructor === Error && !("code" in err)) console.error(`Error: ${err.message}`);
+	else console.error("Fatal error:", err);
 	process.exit(1);
 });

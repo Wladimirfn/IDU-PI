@@ -27,7 +27,7 @@ import { killProcessTree, sampleProcessRssBytes } from "./process-utils.js";
 import { shouldCountTurn, canonicalHarnessName } from "./session-policy.js";
 import { higherTier } from "./data-tiers.js";
 import { getSessionKey, extractNativeSessionId } from "./session-ids.js";
-import { extractSummaryOutcome } from "./summary.js";
+import { describeOutcome, extractSummaryOutcome } from "./summary.js";
 import { extractUsage } from "./usage.js";
 import { redactSecretsInText } from "./security-scan.js";
 import { errorMessage } from "./errors.js";
@@ -495,7 +495,8 @@ async function runDaemon(): Promise<void> {
 					record.errorClass = "NONZERO_EXIT";
 					record.failureOrigin = "worker_exit";
 				}
-				record.resultSummary = cleanSummary || `Process exited with code ${exitCode}`;
+				record.resultSummary = redactSecretsInText(describeOutcome(summaryOutcome)) || `Process exited with code ${exitCode}`;
+				if (summaryOutcome.incomplete) record.incomplete = true;
 			}
 		}
 

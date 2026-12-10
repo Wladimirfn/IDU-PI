@@ -32,6 +32,8 @@ import {
 	parseModelSpec,
 	renameFleet,
 	resolveAgentProfile,
+	resolveDelegationSlot,
+	slotsNamed,
 	resolveEffectiveFleet,
 	unbindProjectFleet,
 	upsertFleetAgent,
@@ -757,6 +759,13 @@ test("CLI `idu-pi fleet set-agent <slot> --effort` updates and clears effort wit
 			"utf8",
 		);
 
+		// A fresh answer, so the test never asks the OpenCode of this PC.
+		mkdirSync(join(iduHome, "cache"), { recursive: true });
+		writeFileSync(
+			join(iduHome, "cache", "opencode-efforts.json"),
+			JSON.stringify({ checkedAt: new Date().toISOString(), models: { "opencode-go/deepseek-v4.1-flash": ["low", "high", "max"] } }),
+		);
+
 		const runCli = (args: string[]) =>
 			spawnSync(process.execPath, [CLI_PATH, ...args], {
 				encoding: "utf8",
@@ -770,6 +779,11 @@ test("CLI `idu-pi fleet set-agent <slot> --effort` updates and clears effort wit
 		};
 		assert.equal(afterMax.profiles["work-1"].effort, "max");
 		assert.match(afterMax.profiles["work-1"].description ?? "", /effort: max/);
+
+		const setXhigh = runCli(["fleet", "set-agent", "work-1", "--effort", "xhigh", "--json"]);
+		assert.equal(setXhigh.status, 0, setXhigh.stderr);
+		assert.match(setXhigh.stderr, /no admite el esfuerzo "xhigh".*se usa "high"/);
+		assert.equal(JSON.parse(readFileSync(join(iduHome, "profiles.json"), "utf8")).profiles["work-1"].effort, "high");
 
 		const clearRes = runCli(["fleet", "set-agent", "work-1", "--effort", "default", "--json"]);
 		assert.equal(clearRes.status, 0, clearRes.stderr);
@@ -992,4 +1006,16 @@ test("a name every JavaScript object carries is not an agent slot", () => {
 	const profiles = { "work-1": { harness: "opencode" } };
 	for (const name of ["__proto__", "constructor", "toString", "hasOwnProperty"]) assert.equal(resolveAgentProfile(profiles, name), null, name);
 	assert.equal(resolveAgentProfile(profiles, "work-1")?.resolvedName, "work-1");
+});
+
+test("a role name is enough to delegate, and never hides a real slot or edits one", () => {
+	const profiles = { "audit-10": 10, "audit-2": 2, "audit-x": 0, "explore-1": 1, "work-mimo": 3 };
+	assert.deepEqual(resolveDelegationSlot(profiles, "audit"), { resolvedName: "audit-2", profile: 2, aliasedFrom: "audit" });
+	assert.equal(resolveDelegationSlot(profiles, " Explore ")?.resolvedName, "explore-1");
+	assert.equal(resolveDelegationSlot(profiles, "audit-10")?.resolvedName, "audit-10");
+	assert.equal(resolveDelegationSlot({ ...profiles, audit: 7 }, "audit")?.resolvedName, "audit", "a slot with that exact name wins");
+	for (const name of ["arch", "audit-", "aud", "constructor", "audit-3", ""]) assert.equal(resolveDelegationSlot(profiles, name), null, name);
+	assert.deepEqual(slotsNamed(profiles, "audit"), ["audit-2", "audit-10"], "an audit can try the next one");
+	assert.deepEqual([slotsNamed(profiles, "work-3"), slotsNamed(profiles, "nobody")], [["work-mimo"], []]);
+	assert.equal(resolveAgentProfile(profiles, "audit"), null, "set-agent still needs the exact slot");
 });
