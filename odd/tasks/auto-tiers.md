@@ -16,10 +16,10 @@ Branch: `feat/auto-tiers`. Delivery: ask-on-risk. Tests: `node scripts/run-tests
 
 ## Tasks
 
-- T1 S1,S3,S4 `src/data-tiers.ts`: model data policy, floor detection, fleet selection, with tests. Route: inline. Status: done, commits a2ac51f + 88073b2.
-- T2 S2,S4,S5,S6 `delegate()` gate, run/session record, set-agent guard, with tests. Route: inline. Status: done, commits a2ac51f + 88073b2.
-- T3 S1,S7 `fleet tier` command, `fleet create --tier`, help, README, protocol skill. Route: inline. Status: done, commits a2ac51f + 88073b2.
-- T4 Independent verification (Risk: item 2, guard deciding which model sees user data; item 3, shared delegate). Route: idu_delegate, non-Claude slot. Status: second run found two blockers, fixed; recheck limited to them in progress.
+- T1 S1,S3,S4 `src/data-tiers.ts`: model data policy, floor detection, fleet selection, with tests. Route: inline. Status: done, commits a2ac51f + 88073b2 + 7e352e7.
+- T2 S2,S4,S5,S6 `delegate()` gate, run/session record, set-agent guard, with tests. Route: inline. Status: done, commits a2ac51f + 88073b2 + 7e352e7.
+- T3 S1,S7 `fleet tier` command, `fleet create --tier`, help, README, protocol skill. Route: inline. Status: done, commits a2ac51f + 88073b2 + 7e352e7.
+- T4 Independent verification (Risk: item 2, guard deciding which model sees user data; item 3, shared delegate). Route: idu_delegate, non-Claude slot. Status: done. Second run found two blockers, fixed in 7e352e7; recheck: all fixed.
 - T5 Create the user's real `critico` and `libre` fleets and mark `default` as `normal`. Status: pending.
 
 ## Log
@@ -32,3 +32,4 @@ Branch: `feat/auto-tiers`. Delivery: ask-on-risk. Tests: `node scripts/run-tests
 - L6 Decision: no known price means `unverified`, whatever the gateway. This also refuses local models in `normal` and `critico` until one is needed and reviewed.
 - L7 (2026-12-10) Second verifier run (audit-5): S1, S2, S3, S6, S8 met; S4, S5, S7 not met. Blockers: an active critical parent lost its tier on fork and child, because the session tree only learns of a run when it ends; `profiles-init --merge` added slots the tier forbids. Root fixes: the session tier now comes from every tree entry and run record of that session (also another folder, a crashed run, or the native id); `profiles-init` skips forbidden slots and `--force` keeps the tier; `fleet --help` says when each tier applies. The tests run the CLI with an empty PATH, because a RED run had reached a real free model with a bare "sigue" in an empty temp folder.
 - L8 (2026-12-10) User: "sí, abre el PR y mergea cuando termine el auditor y esto este ok, repecto al deseñador con modelos gratis aprovado". `design-3` created on opencode/hy4-flash-free.
+- L9 (2026-12-10) Recheck limited to the blockers (audit-5): session tier, profiles-init and help text FIXED, no tier hole left open.
