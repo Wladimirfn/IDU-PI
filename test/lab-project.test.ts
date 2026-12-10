@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { encodeProject, heldBack, readProject, RECEIVE_SCRIPT, type ProjectFile } from "../src/lab-project.js";
-import { buildLabTask, DOWNLOAD_SCRIPT, LAB_IMAGE, labSlotRefusal, prepareLabRequest, runLab, type Docker } from "../src/lab.js";
+import { buildLabTask, DOWNLOAD_SCRIPT, LAB_IMAGE, labSlotRefusal, maskedLines, prepareLabRequest, runLab, type Docker } from "../src/lab.js";
 import { createFleet, setFleetTier, bindProjectFleet } from "../src/fleets.js";
 import { routeFleetByTier } from "../src/tier-routing.js";
 
@@ -176,12 +176,55 @@ test("the attacker gets a copy instead of a clone, inside the same order of isol
 	});
 });
 
-test("only a free model that does not train on prompts may attack the user's project", () => {
+test("Command Code gets its key through stdin, and only its own server is reachable", async () => {
+	await withProject(async (project) => {
+		const calls: Array<{ args: string[]; opts?: Parameters<Docker>[1] }> = [];
+		const docker: Docker = async (args, opts) => {
+			calls.push({ args, opts });
+			if (args[0] === "wait") return new Promise(() => {});
+			if (args.at(-1)?.includes("host.docker.internal")) return { code: 0, out: "isolated" };
+			if (args.at(-1) === RECEIVE_SCRIPT) return { code: 0, out: "received" };
+			if (args[0] === "start" && args.at(-1)!.endsWith("-agent")) return { code: 3, out: `bad key ${SECRET}` };
+			return { code: 0, out: args[0] === "image" ? LAB_IMAGE : "" };
+		};
+		const SECRET = "user_0123456789abcdef";
+		const log: string[] = [];
+		const plan = { runId: "IDU-ATK-3", repo: project, harness: "commandcode", agentArgs: ["-m", "x/y", "--yolo", "-p", "task"] };
+		assert.equal(await runLab({ ...plan, key: SECRET }, docker, (line) => log.push(line)), 3);
+		const agent = calls.find((c) => c.args[0] === "create" && c.args.includes("cmdc"))!.args;
+		assert.ok(agent.includes("-i") && agent.includes("--max-turns") && agent.includes("NODE_USE_ENV_PROXY=1"));
+		assert.match(agent.at(-1)!, /^task/);
+		const start = calls.find((c) => c.args[0] === "start" && c.args.at(-1)!.endsWith("-agent"))!;
+		assert.deepEqual([start.opts?.input, start.opts?.mask], [`${SECRET}\n`, SECRET]);
+		assert.ok(!JSON.stringify([calls.map((c) => c.args), log]).includes(SECRET), "no argument, container setting or log line holds the key");
+		const exits = calls.filter((c) => c.args[0] === "create" && c.args.some((a) => a.startsWith("ALLOW="))).map((c) => c.args.find((a) => a.startsWith("ALLOW=")));
+		assert.equal(exits.at(-1), "ALLOW=api.commandcode.ai");
+
+		const before = calls.length;
+		await assert.rejects(runLab(plan, docker, () => {}), /cmd login/);
+		await assert.rejects(runLab({ ...plan, repo: "https://github.com/a/b", key: SECRET }, docker, () => {}), /repositorio ajeno/);
+		assert.equal(calls.length, before, "refused before anything is created");
+	});
+});
+
+test("a key the agent prints never leaves the lab, however the output is cut", () => {
+	const mask = maskedLines("user_0123456789abcdef");
+	assert.equal(mask.push('{"a":"user_0123'), "");
+	assert.equal(mask.push('456789abcdef"}\nnext user_01'), '{"a":"[REDACTED]"}\n');
+	assert.equal(mask.push("23456789abcdef"), "");
+	assert.equal(mask.end(), "next [REDACTED]");
+});
+
+test("only a free model that does not train on prompts, or a paid one of Command Code, may attack the user's project", () => {
 	const slot = (model: string) => ({ harness: "opencode", model });
 	assert.equal(labSlotRefusal(slot("opencode/hy4-flash-free"), true), null);
 	assert.match(labSlotRefusal(slot("opencode/iceman-free"), true) ?? "", /entrenar/);
 	assert.equal(labSlotRefusal(slot("opencode/iceman-free")), null, "a public repo has nothing to hide");
-	assert.match(labSlotRefusal(slot("opencode-go/kimi-k3.1-pro"), true) ?? "", /credenciales/);
+	assert.match(labSlotRefusal(slot("opencode-go/kimi-k3.1-pro"), true) ?? "", /Command Code/);
+	const paid = { harness: "cmdc", model: "deepseek/deepseek-v4.1-flash" };
+	assert.equal(labSlotRefusal(paid, true), null);
+	assert.match(labSlotRefusal(paid) ?? "", /repositorio ajeno/, "its key never shares a lab with someone else's repo");
+	assert.match(labSlotRefusal({ harness: "commandcode", model: "reflection/beam:free" }, true) ?? "", /entrenar/);
 	const task = buildLabTask(".", "El login");
 	assert.match(task, /You are the attacker[\s\S]*Report ONLY what you reproduced[\s\S]*El login$/);
 	assert.doesNotMatch(buildLabTask("https://github.com/a/b", "x"), /attacker/);
@@ -205,16 +248,16 @@ test("the copy needs a git project, and one pinned to critico is refused", async
 			createFleet({ name: "critico", empty: true });
 			setFleetTier("critico", "critico");
 			bindProjectFleet("critico", project);
-			assert.throws(route, /solo acepta modelos de pago/);
+			assert.throws(route, /no entra al laboratorio/);
 			// Naming another fleet, or starting from a subfolder, does not unpin the project.
 			const other = (extra: object) => () => routeFleetByTier({ task: "x", profileName: "explore-1", workingDir: project, isolated: "project", ...extra });
-			assert.throws(other({ fleet: "libre" }), /solo acepta modelos de pago/);
-			assert.throws(other({ workingDir: join(project, "src") }), /solo acepta modelos de pago/);
+			assert.throws(other({ fleet: "libre" }), /no entra al laboratorio/);
+			assert.throws(other({ workingDir: join(project, "src") }), /no entra al laboratorio/);
 			mkdirSync(join(project, "nested", "deep"), { recursive: true });
 			git(join(project, "nested"), "init", "-q");
-			assert.throws(other({ workingDir: join(project, "nested", "deep") }), /solo acepta modelos de pago/, "another repository inside it is still inside it");
+			assert.throws(other({ workingDir: join(project, "nested", "deep") }), /no entra al laboratorio/, "another repository inside it is still inside it");
 			process.env.IDU_FLEET = "libre";
-			assert.throws(route, /solo acepta modelos de pago/);
+			assert.throws(route, /no entra al laboratorio/);
 			delete process.env.IDU_FLEET;
 			assert.equal(other({ isolated: "public" })().tier, "libre", "a public repo shows nothing of the project");
 		} finally {
