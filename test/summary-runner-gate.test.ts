@@ -207,3 +207,14 @@ test("extractSummaryOutcome derives closed errorClass subtypes and reportedModel
 	assert.equal(classifySpawnError({ code: "EPERM" }).errorClass, "HOST_WINDOWS_FS_OR_DEFENDER");
 	assert.equal(classifySpawnError({ code: "EPERM" }).failureOrigin, "host_os");
 });
+
+test("a short final answer is the result; only a bare acknowledgement yields to the message before it", () => {
+	const run = (...texts: string[]) =>
+		extractSummaryOutcome(texts.map((text) => JSON.stringify({ type: "text", part: { type: "text", text } })).join("\n"), "opencode").summary;
+	const preamble = "Running the test suite on the lab machine, will report the counts.";
+	for (const answer of ["31 passed, 0 failed", "No.", "42", "FIXED", "Sí", "src/lab.ts:12"]) assert.equal(run(preamble, answer), answer);
+	const report = "The parser fails on empty input because the buffer is never read.";
+	for (const ack of ["Done.", "done", "OK", "Listo!", "¡Listo!", "Hecho.", "Task complete.", "All done!"]) assert.equal(run(report, ack), report, ack);
+	assert.equal(run("OK"), "OK");
+	assert.equal(run("Done.", "OK"), "OK");
+});
