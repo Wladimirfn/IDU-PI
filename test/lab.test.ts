@@ -6,7 +6,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { buildLabTask, DEPS_READER, DOWNLOAD_SCRIPT, INSTALL_SCRIPT, LAB_NOTICE, labSlotRefusal, parseLabRepo, prepareLabRequest, PROXY_SCRIPT, runLab, type Docker } from "../src/lab.js";
+import { buildLabTask, DEPS_READER, DOWNLOAD_SCRIPT, INSTALL_SCRIPT, LAB_NOTICE, labSlotRefusal, parseLabRepo, PNPM_READER, prepareLabRequest, PROXY_SCRIPT, runLab, type Docker } from "../src/lab.js";
 import type { IduProfile } from "../src/types.js";
 
 const REPO = "https://github.com/acme/widget";
@@ -162,6 +162,32 @@ test("the download step sets .npmrc aside and gives pip only plain names and rea
 			"requests>=2,<3", "click[extra]==8.1 ; python_version > '3.8'", "nested==2", "hatchling", "attrs", "pytest-cov", "sqlalchemy<2", "setuptools", "wheel",
 		]);
 		assert.equal(existsSync(join(root, "ran")), false, "setup.py is read, never run");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a pnpm repo hands the download step only plain package names that fit the lab", () => {
+	// pnpm's settings can load a program from the repo, so pnpm never runs in /work while the exit is open.
+	const open = DOWNLOAD_SCRIPT.slice(DOWNLOAD_SCRIPT.indexOf("pnpm-lock.yaml ]"), DOWNLOAD_SCRIPT.indexOf("elif"));
+	assert.ok(open.indexOf("cd /home/node/empty") < open.indexOf("pnpm store add"));
+	assert.doesNotMatch(DOWNLOAD_SCRIPT, /pnpm (?:install|fetch)/);
+	assert.match(INSTALL_SCRIPT, /pnpm install --offline --frozen-lockfile --ignore-scripts/);
+
+	const root = mkdtempSync(join(tmpdir(), "idu-lab-pnpm-"));
+	try {
+		writeFileSync(join(root, "list.mjs"), PNPM_READER);
+		const other = process.arch === "x64" ? "arm64" : "x64";
+		writeFileSync(join(root, "pnpm-lock.yaml"), [
+			"lockfileVersion: '9.0'", "packages:", "  pnpm@12.1.0:", "    resolution: {integrity: x}", "---", "overrides:", "  evil@1.0.0: 2", "packages:", "",
+			"  '@scope/a@1.2.3-beta.1':", "    resolution: {integrity: x}", "  plain@2.0.0:", "    engines: {node: '>=8'}",
+			"  linux-bin@1.0.0:", `    cpu: [${process.arch}]`, "    os: [linux]", "    libc: [glibc]",
+			"  mac-bin@1.0.0:", "    os: [darwin]", "  other-cpu@1.0.0:", `    cpu: [${other}]`, "  musl-bin@1.0.0:", "    libc: [musl]",
+			"  not-windows@1.0.0:", "    os: ['!win32']", "  not-linux@1.0.0:", "    os: ['!linux']",
+			"  git@https://codeload.github.com/a/b/tar.gz/x:", "  local@file:../x:", "  '--reporter=x@1.0.0':", "snapshots:", "  late@1.0.0:",
+		].join("\n"));
+		const run = spawnSync(process.execPath, [join(root, "list.mjs"), join(root, "pnpm-lock.yaml")], { encoding: "utf8", windowsHide: true });
+		assert.deepEqual(run.stdout.trim().split("\n"), ["pnpm@12.1.0", "@scope/a@1.2.3-beta.1", "plain@2.0.0", "linux-bin@1.0.0", "not-windows@1.0.0"], run.stderr);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

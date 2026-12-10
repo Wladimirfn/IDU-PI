@@ -158,12 +158,40 @@ print("\n".join(found))
 `;
 
 /**
+ * Lists the npm packages a pnpm lock file names for this machine. pnpm itself
+ * must not read the repo while the exit is open: its settings can load a
+ * program (`pnpmfile`), so it only gets plain `name@version` words.
+ */
+export const PNPM_READER = String.raw`import { readFileSync } from "node:fs";
+const found = new Set();
+let inside = false, name = null;
+const keep = () => { if (name) found.add(name); name = null; };
+for (const line of readFileSync(process.argv[2], "utf8").split(/\r?\n/)) {
+  if (/^\S/.test(line)) { keep(); inside = line === "packages:"; continue; }
+  if (!inside) continue;
+  if (/^  \S/.test(line)) { keep(); name = /^  '?((?:@[\w.-]+\/)?\w[\w.-]*@\d[\w.+-]*)'?:$/.exec(line)?.[1] ?? null; continue; }
+  const only = /^    (os|cpu|libc): \[(.*)\]$/.exec(line);
+  if (!only) continue;
+  const here = { os: "linux", cpu: process.arch, libc: "glibc" }[only[1]];
+  const values = only[2].split(",").map((v) => v.trim().replace(/'/g, ""));
+  const fits = values.every((v) => v.startsWith("!")) ? !values.includes("!" + here) : values.includes(here);
+  if (!fits) name = null;
+}
+keep();
+console.log([...found].join("\n"));
+`;
+
+/**
  * Runs while the download exit is open, so it must never execute anything from
  * the repo. `.npmrc` can name the program npm uses as `git`, and pip runs the
  * build of any source package, so one is set aside and the other only gets wheels.
  */
 export const DOWNLOAD_SCRIPT = `cd /work
-if [ -f package.json ]; then
+if [ -f pnpm-lock.yaml ]; then
+  mkdir /home/node/empty && cd /home/node/empty
+  node /opt/lab/pnpm-list.mjs /work/pnpm-lock.yaml > ../pnpm.txt
+  xargs -r -n 150 pnpm store add < ../pnpm.txt || echo "[lab] pnpm no pudo descargar todas las dependencias"
+elif [ -f package.json ]; then
   if [ -e .npmrc ] || [ -L .npmrc ]; then mv .npmrc /home/node/repo-npmrc; fi
   npm install --ignore-scripts --no-audit --no-fund || npm install --ignore-scripts --no-audit --no-fund --legacy-peer-deps || echo "[lab] npm no pudo instalar las dependencias"
   if [ -e /home/node/repo-npmrc ] || [ -L /home/node/repo-npmrc ]; then mv /home/node/repo-npmrc .npmrc; fi
@@ -182,7 +210,11 @@ fi
 true`;
 
 /** Runs the repo's own Python build, so only after its way out is closed. */
-export const INSTALL_SCRIPT = `cd /home/node
+export const INSTALL_SCRIPT = `if [ -f /work/pnpm-lock.yaml ]; then
+  cd /work
+  pnpm install --offline --frozen-lockfile --ignore-scripts --store-dir "$(cd /home/node/empty && pnpm store path)" --config.minimum-release-age=0 --config.trust-policy=off || echo "[lab] pnpm no pudo instalar las dependencias"
+fi
+cd /home/node
 offline() { pip install -q --no-index --find-links /home/node/wheels "$@"; }
 if [ -s ready.txt ]; then offline -r ready.txt || echo "[lab] pip no pudo instalar las dependencias"; fi
 if [ -f /work/pyproject.toml ] || [ -f /work/setup.py ]; then offline -e /work || echo "[lab] pip no pudo instalar el proyecto"; fi
@@ -193,10 +225,15 @@ LABEL ${IMAGE_LABEL}=1
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl git procps python3-dev python3-pip python3-venv && rm -rf /var/lib/apt/lists/*
 # The package keeps spare copies of its binary in node_modules; the installed one is enough.
 RUN npm install -g @opencode/cli@2.5.1 && rm -rf /usr/local/lib/node_modules/@opencode/cli/node_modules /root/.npm && opencode --version
+RUN npm install -g pnpm@12.28.0 && rm -rf /root/.npm
+# A repo may ask for another pnpm version, which the lab could not download.
+ENV npm_config_manage_package_manager_versions=false pnpm_config_manage_package_manager_versions=false pnpm_config_pm_on_fail=ignore
 COPY <<'IDU_EOF' /opt/lab/proxy.mjs
 ${PROXY_SCRIPT}IDU_EOF
 COPY <<'IDU_EOF' /opt/lab/exec.mjs
 ${EXEC_SCRIPT}IDU_EOF
+COPY <<'IDU_EOF' /opt/lab/pnpm-list.mjs
+${PNPM_READER}IDU_EOF
 COPY <<'IDU_EOF' /opt/lab/deps.py
 ${DEPS_READER}IDU_EOF
 COPY --chmod=755 <<'IDU_EOF' /usr/local/bin/lab

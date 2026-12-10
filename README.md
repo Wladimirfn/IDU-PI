@@ -436,7 +436,7 @@ tarda unos minutos.
 - **Se limpia solo.** Borra lo que creó, también si falla o lo matas. Nunca toca tus otros contenedores.
 - **Qué acepta:** repos públicos de GitHub, GitLab y Codeberg. No recibe archivos tuyos, no retoma
   sesiones y devuelve solo texto.
-- **Dependencias de Node y Python:** mientras hay salida para descargar no se ejecuta nada del repo; su código corre
+- **Dependencias de Node (npm y pnpm) y Python:** mientras hay salida para descargar no se ejecuta nada del repo; su código corre
   recién cuando esa salida se cerró. Por eso no se instalan paquetes de Python que haya que compilar ni se ejecutan
   los scripts de instalación de npm.
 - **El resultado no es confiable:** un repo malicioso puede influir en lo que el agente escribe. Viene con un aviso
