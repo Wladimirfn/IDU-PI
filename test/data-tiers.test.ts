@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -107,6 +107,23 @@ test("model data policy separates paid, private free, data-capturing and unverif
 		assert.equal(policy("kilo", "kilo/never-seen"), "unverified");
 		assert.equal(policy("pi", "bare-model"), "unverified");
 		assert.equal(policy("opencode", "opencode-go/paid #max"), "paid");
+	});
+});
+
+test("a price catalog past its daily refresh still proves a model is paid", async () => {
+	await withHome(({ iduHome }) => {
+		const days = (n: number) => new Date(Date.now() - n * 24 * 60 * 60 * 1000);
+		const catalog = join(iduHome, "cache", "models-dev.json");
+		// OpenCode keeps its own, often older, copy that may not know the model yet.
+		const openCode = join(iduHome, "..", ".cache", "opencode");
+		mkdirSync(openCode, { recursive: true });
+		writeFileSync(join(openCode, "models.json"), JSON.stringify({ "opencode-go": { models: { old: { id: "old", cost: { input: 1, output: 1 } } } } }));
+		utimesSync(catalog, days(5), days(5));
+		assert.equal(classifyModelDataPolicy(PAID), "paid");
+		assert.equal(classifyModelDataPolicy({ ...PAID, model: "opencode/hidden" }), "open");
+		assert.equal(classifyModelDataPolicy({ ...PAID, model: "opencode-go/never-seen" }), "unverified");
+		rmSync(catalog);
+		assert.equal(classifyModelDataPolicy({ ...PAID, model: "opencode-go/old" }), "paid", "OpenCode's copy is the fallback");
 	});
 });
 

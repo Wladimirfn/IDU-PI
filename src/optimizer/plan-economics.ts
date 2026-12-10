@@ -107,13 +107,13 @@ function toModelPrice(cost: Record<string, unknown>, source: ModelPrice["source"
  * injected JSON (tests), fresh `<iduHome>/cache/models-dev.json`, the OpenCode
  * cache at `<homeDir>/.cache/opencode/models.json`.
  */
-function selectModelsDevJson(injected: unknown, iduHome: string, homeDir: string, now: () => number): ModelsDevJson | null {
+function selectModelsDevJson(injected: unknown, iduHome: string, homeDir: string, now: () => number, allowStale = false): ModelsDevJson | null {
 	if (injected !== undefined) {
 		return isObject(injected) ? (injected as ModelsDevJson) : null;
 	}
 	const iduCachePath = join(iduHome, "cache", "models-dev.json");
 	const iduStat = safeStat(iduCachePath);
-	if (iduStat && now() - iduStat.mtimeMs < MODELS_DEV_CACHE_TTL_MS) {
+	if (iduStat && (allowStale || now() - iduStat.mtimeMs < MODELS_DEV_CACHE_TTL_MS)) {
 		const fresh = readJsonFile<unknown>(iduCachePath);
 		if (isObject(fresh)) return fresh as ModelsDevJson;
 	}
@@ -261,7 +261,8 @@ function findCommandCodePrice(modelId: string, homeDir: string): ModelPrice | nu
  * - `commandcode/<vendor>/<id>` and `command-code/<vendor>/<id>` read the
  *   newest Command Code model catalog.
  * - `<provider>/<id>` reads models.dev: injected JSON when supplied, else a
- *   fresh `<iduHome>/cache/models-dev.json`, else OpenCode's own cache.
+ *   fresh `<iduHome>/cache/models-dev.json`, else OpenCode's own cache. With
+ *   `allowStale` the IDU cache is used whatever its age.
  * - Unknown models resolve to null.
  */
 /**
@@ -275,7 +276,7 @@ export function loadModelsDevJson(opts: { homeDir?: string; iduHome?: string; no
 
 export function lookupModelPrice(
 	profileModel: string,
-	opts: { homeDir?: string; iduHome?: string; modelsDevJson?: unknown; now?: () => number } = {},
+	opts: { homeDir?: string; iduHome?: string; modelsDevJson?: unknown; now?: () => number; allowStale?: boolean } = {},
 ): ModelPrice | null {
 	const homeDir = opts.homeDir ?? homedir();
 	const iduHome = opts.iduHome ?? getIduHome();
@@ -291,7 +292,7 @@ export function lookupModelPrice(
 	const provider = profileModel.slice(0, slash);
 	const modelId = profileModel.slice(slash + 1);
 
-	const data = selectModelsDevJson(opts.modelsDevJson, iduHome, homeDir, now);
+	const data = selectModelsDevJson(opts.modelsDevJson, iduHome, homeDir, now, opts.allowStale);
 	if (!data) return null;
 	return findModelsDevPrice(data, provider, modelId);
 }
