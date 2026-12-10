@@ -1,5 +1,7 @@
+import { existsSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { detectDataFloor, higherTier, isBelowTier, isDataTier, tierModelRefusal } from "./data-tiers.js";
-import { listDeclaredTiers, readDeclaredTier, resolveAgentProfile, resolveEffectiveFleet, type EffectiveFleetResolution } from "./fleets.js";
+import { listDeclaredTiers, projectFleet, readDeclaredTier, resolveAgentProfile, resolveEffectiveFleet, type EffectiveFleetResolution } from "./fleets.js";
 import type { DataTier } from "./types.js";
 
 export interface TierRouting {
@@ -43,8 +45,9 @@ export function routeFleetByTier(request: {
 	}
 	if (request.isolated) {
 		const ownProject = request.isolated === "project";
-		if (ownProject && declared[0].tier === "critico") {
-			throw new Error(`La flota "${effective.fleetName}" es de nivel "critico" y solo acepta modelos de pago; el atacante del laboratorio usa modelos gratis, así que no puede ver este proyecto.`);
+		const critical = !ownProject ? undefined : declared[0].tier === "critico" ? effective.fleetName : criticalPin(request.workingDir || process.cwd());
+		if (critical) {
+			throw new Error(`La flota "${critical}" es de nivel "critico" y solo acepta modelos de pago; el atacante del laboratorio usa modelos gratis, así que no puede ver este proyecto.`);
 		}
 		const libre = effective.source === "explicit" ? undefined : fleets.find((f) => f.tier === "libre");
 		return {
@@ -100,6 +103,18 @@ export function routeFleetByTier(request: {
 	const refusal = slotRefusal(raised, tier);
 	if (refusal) throw refused(refusal, raised.fleetName, request.profileName);
 	return { effective: raised, tier, reason: `${floor.reason}; flota "${effective.fleetName}" → "${raised.fleetName}"` };
+}
+
+/** The `critico` fleet this project is pinned to, also when the run starts in one of its subfolders. */
+function criticalPin(workingDir: string): string | undefined {
+	for (let dir = resolve(workingDir); ; dir = dirname(dir)) {
+		const pinned = projectFleet(dir);
+		if (pinned) {
+			const { tier, damaged } = readDeclaredTier(pinned.filePath);
+			if (tier === "critico" || damaged) return pinned.fleetName;
+		}
+		if (existsSync(join(dir, ".git")) || dirname(dir) === dir) return undefined;
+	}
 }
 
 function refused(refusal: string, fleet: string, slot: string): Error {

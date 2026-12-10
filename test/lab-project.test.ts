@@ -44,11 +44,11 @@ function withProject(fn: (project: string, root: string) => void | Promise<void>
 }
 
 test("key files and databases stay home by name; source code about them does not", () => {
-	for (const path of [".env", "a/.env.production", "prod.env", "k.pem", "id_ed25519", "id_rsa.pub", ".npmrc", "x/credentials.json", "client_secret_1.json", "passwords.txt", "SERVICE-ACCOUNT.json", "api_keys.yaml", "secrets"]) {
+	for (const path of [".env", "a/.env.production", "prod.env", "k.pem", "id_ed25519", "id_rsa.pub", ".npmrc", "x/credentials.json", "client_secret_1.json", "passwords.txt", "SERVICE-ACCOUNT.json", "api_keys.yaml", "secrets", "cred.json", "gcp-creds.json", ".envrc", "AuthKey_A1.p8", "a.jwk", "a.ovpn", "a.mobileprovision", "terraform.tfvars", "kubeconfig", "a.der", ".env.example.local"]) {
 		assert.equal(heldBack(path), "key", path);
 	}
 	for (const path of ["app.db", "data/users.sqlite3", "app.db-wal", "prod.dump", "terraform.tfstate"]) assert.equal(heldBack(path), "data", path);
-	for (const path of [".env.example", "src/credentials.ts", "lib/password_reset.py", "docs/secrets.md", "package.json", "src/keys.ts", "schema.sql"]) assert.equal(heldBack(path), null, path);
+	for (const path of [".env.example", "src/credentials.ts", "lib/password_reset.py", "docs/secrets.md", "package.json", "src/keys.ts", "schema.sql", "credentials.example.json", "src/credit.json", "sacred.txt"]) assert.equal(heldBack(path), null, path);
 });
 
 test("the copy holds what git knows with today's edits, masks keys and reports what it left out", async () => {
@@ -63,6 +63,52 @@ test("the copy holds what git knows with today's edits, masks keys and reports w
 		assert.ok(!String(files.get("src/config.js")!.data).includes(KEY));
 		assert.deepEqual([copy.left.sort(), copy.masked], [["server.pem", "users.sqlite"], ["src/config.js"]]);
 		assert.equal(git(project, "status", "--porcelain"), before);
+	});
+});
+
+test("a key cannot hide behind the encoding or the size of a file", async () => {
+	await withProject((project) => {
+		const secret = `token = "${KEY}"\r\nname = ñandú\r\n`;
+		const utf16 = Buffer.from(secret, "utf16le");
+		const cases: Record<string, Buffer> = {
+			"le.ini": Buffer.concat([Buffer.from([0xff, 0xfe]), utf16]),
+			"be.ini": Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(utf16).swap16()]),
+			"no-bom.ini": utf16,
+			"late.ini": Buffer.from(`${"\u4e2d".repeat(5000)}${secret}`, "utf16le"),
+			"early-nul.dat": Buffer.concat([Buffer.from([1, 0, 2]), Buffer.from(secret)]),
+			"huge.bin": Buffer.alloc(5_000_001),
+		};
+		for (const [path, data] of Object.entries(cases)) writeFileSync(join(project, path), data);
+		const copy = readProject(project);
+		const files = new Map([...copy.files].map((f) => [f.path, f.data]));
+		for (const path of ["no-bom.ini", "late.ini", "early-nul.dat", "huge.bin"]) {
+			assert.ok(!files.has(path) && copy.left.includes(path), path);
+		}
+		const le = files.get("le.ini")!;
+		const be = Buffer.from(files.get("be.ini")!).swap16();
+		for (const text of [le.toString("utf16le"), be.toString("utf16le")]) {
+			assert.ok(!text.includes(KEY), "masked");
+			assert.ok(text.startsWith("\ufeff") && text.includes("name = ñandú\r\n"), "still the same file");
+		}
+		assert.ok(copy.masked.includes("le.ini") && copy.masked.includes("be.ini"));
+		assert.ok(files.has("logo.png"));
+	});
+});
+
+test("a project inside the project stays home and is reported", async () => {
+	await withProject((project) => {
+		mkdirSync(join(project, "nested"));
+		git(join(project, "nested"), "init", "-q");
+		writeFileSync(join(project, "nested", "b.txt"), "b");
+		git(join(project, "nested"), "add", "-A");
+		git(join(project, "nested"), "commit", "-q", "-m", "x");
+		const untracked = readProject(project);
+		assert.ok(![...untracked.files].some((f) => f.path.startsWith("nested")));
+		assert.deepEqual(untracked.outside, ["nested/"]);
+		git(project, "add", "nested");
+		const submodule = readProject(project);
+		assert.ok(![...submodule.files].some((f) => f.path.startsWith("nested")));
+		assert.deepEqual(submodule.outside, ["nested"]);
 	});
 });
 
@@ -122,7 +168,7 @@ test("the attacker gets a copy instead of a clone, inside the same order of isol
 		assert.ok(!calls.flat().some((a) => a.includes(project)), "no container learns the user's folder");
 		assert.ok(sent.includes('"src/app.js"') && !sent.includes(KEY) && !sent.includes(Buffer.from(KEY).toString("base64").slice(0, 40)));
 		const prompt = calls[order[3]].at(-1)!;
-		assert.match(prompt, /- no copié 2 archivos con claves o datos: "server\.pem", "users\.sqlite"\n- oculté claves dentro de 1 archivos: "src\/config\.js"/);
+		assert.match(prompt, /- no copié 2 archivos \(claves, datos, muy grandes o ilegibles\): "server\.pem", "users\.sqlite"\n- oculté claves dentro de 1 archivos: "src\/config\.js"/);
 		assert.ok(log.some((line) => line.includes("server.pem")));
 
 		const broken: Docker = async (args, opts) => (args.at(-1) === RECEIVE_SCRIPT ? { code: 0, out: "" } : docker(args, opts));
@@ -160,6 +206,14 @@ test("the copy needs a git project, and one pinned to critico is refused", async
 			setFleetTier("critico", "critico");
 			bindProjectFleet("critico", project);
 			assert.throws(route, /solo acepta modelos de pago/);
+			// Naming another fleet, or starting from a subfolder, does not unpin the project.
+			const other = (extra: object) => () => routeFleetByTier({ task: "x", profileName: "explore-1", workingDir: project, isolated: "project", ...extra });
+			assert.throws(other({ fleet: "libre" }), /solo acepta modelos de pago/);
+			assert.throws(other({ workingDir: join(project, "src") }), /solo acepta modelos de pago/);
+			process.env.IDU_FLEET = "libre";
+			assert.throws(route, /solo acepta modelos de pago/);
+			delete process.env.IDU_FLEET;
+			assert.equal(other({ isolated: "public" })().tier, "libre", "a public repo shows nothing of the project");
 		} finally {
 			if (home === undefined) delete process.env.IDU_HOME;
 			else process.env.IDU_HOME = home;

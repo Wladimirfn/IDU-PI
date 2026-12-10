@@ -11,15 +11,15 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { redactSecretsInText } from "./security-scan.js";
 
 /** Files whose purpose is to hold a key, whatever their content looks like. */
-const KEY_FILE_RE = /^(?:\.env(?:\..+)?|.*\.(?:env|pem|key|pfx|p12|jks|keystore|kdbx|ppk|asc|gpg)|id_(?:rsa|dsa|ecdsa|ed25519)(?:\..+)?|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.htpasswd|auth\.json)$/i;
+const KEY_FILE_RE = /^(?:\.env(?:rc|\..+)?|.*\.(?:env|pem|der|key|p8|pfx|p12|jwks?|jks|keystore|kdbx|ppk|asc|gpg|ovpn|mobileprovision|tfvars)|kubeconfig|id_(?:rsa|dsa|ecdsa|ed25519)(?:\..+)?|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.htpasswd|auth\.json)$/i;
 /** `credentials.ts` is source code; `credentials.json` is somebody's key. */
-const SECRET_NAME_RE = /credential|secret|passw(?:or)?d|service[-_]?account|api[-_]?keys?/i;
+const SECRET_NAME_RE = /credential|(?:^|[-_.])creds?(?:[-_.]|$)|secret|passw(?:or)?d|service[-_]?account|api[-_]?keys?/i;
 const SOURCE_RE = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|cs|php|rb|swift|c|cc|cpp|h|hpp|vue|svelte|sh|ps1|md|html|css|sql)$/i;
 /** The content of these is the user's data, not the project. */
 const DATABASE_RE = /\.(?:db|sqlite3?|mdb|accdb|dump|bak|tfstate)(?:-(?:wal|shm|journal))?$/i;
-const SAMPLE_RE = /\.(?:example|sample|template|dist)$/i;
-/** Larger text cannot be searched for secrets in reasonable time, so it stays out. */
-const MAX_TEXT_BYTES = 5_000_000;
+const SAMPLE_RE = /\.(?:example|sample|template|dist)(?:\.(?:json|ya?ml|toml|ini|txt))?$/i;
+/** A larger file cannot be searched for secrets in reasonable time, so it stays out. */
+const MAX_BYTES = 5_000_000;
 
 /** Why a file may not leave the PC, judged by its name, or null. */
 export function heldBack(path: string): "key" | "data" | null {
@@ -32,6 +32,26 @@ export function heldBack(path: string): "key" | "data" | null {
 function git(root: string, args: string[]): string | null {
 	const run = spawnSync("git", ["-C", root, "-c", "core.fsmonitor=false", ...args], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, windowsHide: true });
 	return run.status === 0 ? run.stdout : null;
+}
+
+/**
+ * The file without its secrets, the same bytes when it has none, or null when
+ * it has one that cannot be masked without breaking the file.
+ */
+function withoutSecrets(data: Buffer): Buffer | null {
+	const mask = (text: string, encode: (clean: string) => Buffer): Buffer => {
+		const clean = redactSecretsInText(text);
+		return clean === text ? data : encode(clean);
+	};
+	if (data.length % 2 === 0) {
+		// Windows tools write UTF-16, where every other byte of a key is zero.
+		if (data[0] === 0xff && data[1] === 0xfe) return mask(data.toString("utf16le"), (clean) => Buffer.from(clean, "utf16le"));
+		if (data[0] === 0xfe && data[1] === 0xff) return mask(Buffer.from(data).swap16().toString("utf16le"), (clean) => Buffer.from(clean, "utf16le").swap16());
+	}
+	if (!data.includes(0)) return mask(data.toString("utf8"), (clean) => Buffer.from(clean));
+	const raw = data.toString("latin1");
+	const hidden = [raw, raw.replaceAll("\0", "")].some((text) => redactSecretsInText(text) !== text);
+	return hidden ? null : data;
 }
 
 /** The folder to copy; throws when git cannot tell which of its files belong to a project. */
@@ -49,13 +69,14 @@ export interface ProjectFile {
 	link?: string;
 	executable?: boolean;
 	data?: Buffer;
-	masked?: boolean;
 }
 
 export interface ProjectCopy {
 	files: Generator<ProjectFile>;
-	/** Files that stayed home. Complete only after `files` ends, like `masked`. */
+	/** Files that stayed home. Complete only after `files` ends, like the other lists. */
 	left: string[];
+	/** Other projects inside this one, and folders that lead out of it. */
+	outside: string[];
 	masked: string[];
 }
 
@@ -67,6 +88,7 @@ export function readProject(root: string): ProjectCopy {
 	const home = realpathSync(root);
 	const left: string[] = [];
 	const masked: string[] = [];
+	const outside: string[] = [];
 
 	function* files(): Generator<ProjectFile> {
 		for (const path of new Set(listed!.split("\0").filter(Boolean))) {
@@ -76,16 +98,22 @@ export function readProject(root: string): ProjectCopy {
 				stat = lstatSync(full);
 				// A folder that is itself a link could lead out of the project.
 				const folder = realpathSync(dirname(full));
-				if (folder !== home && !folder.startsWith(home + sep)) throw new Error("outside");
+				if (folder !== home && !folder.startsWith(home + sep)) {
+					outside.push(path);
+					continue;
+				}
 			} catch {
-				continue; // Deleted but not committed, or not really inside.
+				continue; // Deleted but not committed.
 			}
 			if (stat.isSymbolicLink()) {
 				yield { path, link: readlinkSync(full) };
 				continue;
 			}
-			if (!stat.isFile()) continue;
-			if (heldBack(path)) {
+			if (!stat.isFile()) {
+				outside.push(path);
+				continue;
+			}
+			if (heldBack(path) || stat.size > MAX_BYTES) {
 				left.push(path);
 				continue;
 			}
@@ -96,19 +124,16 @@ export function readProject(root: string): ProjectCopy {
 				left.push(path);
 				continue;
 			}
-			const binary = data.subarray(0, 8000).includes(0);
-			if (!binary && data.length > MAX_TEXT_BYTES) {
+			const clean = withoutSecrets(data);
+			if (!clean) {
 				left.push(path);
 				continue;
 			}
-			const text = binary ? "" : data.toString("utf8");
-			const clean = redactSecretsInText(text);
-			const changed = clean !== text;
-			if (changed) masked.push(path);
-			yield { path, executable: executable.has(path), data: changed ? Buffer.from(clean) : data, masked: changed };
+			if (clean !== data) masked.push(path);
+			yield { path, executable: executable.has(path), data: clean };
 		}
 	}
-	return { files: files(), left, masked };
+	return { files: files(), left, masked, outside };
 }
 
 /** One JSON line per file, the format RECEIVE_SCRIPT reads. */

@@ -603,7 +603,8 @@ export async function runLab(plan: LabPlan, docker: Docker = runDocker, log: (li
 				const received = await must("No pude copiar el proyecto", ["exec", "-i", name("repo"), "node", "-e", RECEIVE_SCRIPT], { input: encodeProject(copy.files) });
 				if (!received.includes("received")) throw new Error("No pude copiar el proyecto: la copia quedó incompleta.");
 				kept = [
-					...(copy.left.length > 0 ? [`no copié ${copy.left.length} archivos con claves o datos: ${brief(copy.left)}`] : []),
+					...(copy.left.length > 0 ? [`no copié ${copy.left.length} archivos (claves, datos, muy grandes o ilegibles): ${brief(copy.left)}`] : []),
+					...(copy.outside.length > 0 ? [`no copié ${copy.outside.length} rutas que son otro proyecto (por ejemplo un submódulo) o llevan fuera de este: ${brief(copy.outside)}`] : []),
 					...(copy.masked.length > 0 ? [`oculté claves dentro de ${copy.masked.length} archivos: ${brief(copy.masked)}`] : []),
 				];
 				return;
