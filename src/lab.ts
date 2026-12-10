@@ -227,6 +227,15 @@ for number, item in enumerate(packages):
         print(f'd{number} = {{ package = "{name}", version = "={version}" }}')
 `;
 
+/**
+ * Notes leave through their own channel and everything else a tool prints is
+ * dropped: git repeats addresses the repo chose, line breaks included, so a
+ * repo could otherwise write its own notes for the agent.
+ */
+const NOTES = `exec 3>&1 > /dev/null 2>&1
+note() { echo "[lab] $1" >&3; }
+`;
+
 /** Lists the folders that hold a file: the root alone when it is there, else up to ten below it. */
 const FOLDERS = `folders() {
   if [ -n "$(find /work -maxdepth 1 -name "$1" -type f)" ]; then echo /work; return; fi
@@ -240,23 +249,23 @@ const FOLDERS = `folders() {
  * build of any source package, so the first is set aside and the second only
  * gets files it does not open.
  */
-export const DOWNLOAD_SCRIPT = `${FOLDERS}
+export const DOWNLOAD_SCRIPT = `${NOTES}${FOLDERS}
 if [ -f /work/.gitmodules ]; then
-  GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git -C /work submodule update -q --init --depth 1 < /dev/null || echo "[lab] no pude descargar todos los submódulos"
+  GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git -C /work submodule update -q --init --depth 1 < /dev/null || note "no pude descargar todos los submódulos"
 fi
 rename() { find /work -name "$1" -prune -print0 | while IFS= read -r -d '' file; do mv "$file" "$(dirname "$file")/$2"; done; }
 rename .npmrc .npmrc.lab-aside
 # Checked, not assumed: an .npmrc left in place would run a program of the repo's choice.
-if [ -n "$(find /work -name .npmrc)" ]; then echo "[lab] no pude apartar los .npmrc, así que no descargué ninguna dependencia"; exit 0; fi
+if [ -n "$(find /work -name .npmrc)" ]; then note "no pude apartar los .npmrc, así que no descargué ninguna dependencia"; exit 0; fi
 mkdir /home/node/empty /home/node/wheels
 if [ -f /work/pnpm-lock.yaml ]; then echo /work; else folders package.json; fi | while IFS= read -r dir; do
   cd "$dir" || continue
   if [ -f pnpm-lock.yaml ]; then
     node /opt/lab/pnpm-list.mjs "$dir/pnpm-lock.yaml" > /home/node/pnpm.txt
     cd /home/node/empty
-    xargs -r -n 150 pnpm store add < /home/node/pnpm.txt || echo "[lab] pnpm no pudo descargar todas las dependencias"
+    xargs -r -n 150 pnpm store add < /home/node/pnpm.txt || note "pnpm no pudo descargar todas las dependencias"
   else
-    npm install --ignore-scripts --no-audit --no-fund < /dev/null || npm install --ignore-scripts --no-audit --no-fund --legacy-peer-deps < /dev/null || echo "[lab] npm no pudo instalar las dependencias"
+    npm install --ignore-scripts --no-audit --no-fund < /dev/null || npm install --ignore-scripts --no-audit --no-fund --legacy-peer-deps < /dev/null || note "npm no pudo instalar las dependencias"
   fi
 done
 rename .npmrc.lab-aside .npmrc
@@ -270,7 +279,7 @@ if [ -s wanted.txt ]; then
   if fetch -r wanted.txt; then cp wanted.txt ready.txt; else
     fetch setuptools wheel
     while IFS= read -r item; do
-      if fetch "$item" < /dev/null || python -I /opt/lab/sdist.py "$item"; then echo "$item" >> ready.txt; else echo "[lab] no encontré el paquete de Python $item"; fi
+      if fetch "$item" < /dev/null || python -I /opt/lab/sdist.py "$item"; then echo "$item" >> ready.txt; else note "no encontré el paquete de Python $item"; fi
     done < wanted.txt
   fi
 fi
@@ -278,34 +287,34 @@ fi
 if command -v go > /dev/null; then folders go.mod | while IFS= read -r dir; do
   copy=$(mktemp -d)
   cp "$dir/go.mod" "$copy/"; if [ -f "$dir/go.sum" ]; then cp "$dir/go.sum" "$copy/"; fi
-  (cd "$copy" && GOWORK=off GOPROXY=https://proxy.golang.org go mod download) || echo "[lab] go no pudo descargar todas las dependencias"
+  (cd "$copy" && GOWORK=off GOPROXY=https://proxy.golang.org go mod download) || note "go no pudo descargar todas las dependencias"
 done; fi
 
 if command -v cargo > /dev/null; then
-  if [ -z "$(folders Cargo.lock)" ]; then echo "[lab] el proyecto de Rust no trae Cargo.lock, así que no descargué sus dependencias"; fi
+  if [ -z "$(folders Cargo.lock)" ]; then note "el proyecto de Rust no trae Cargo.lock, así que no descargué sus dependencias"; fi
   folders Cargo.lock | while IFS= read -r dir; do
     copy=$(mktemp -d); touch "$copy/lib.rs"
     # The lock file comes along because cargo only accepts withdrawn versions that a lock already names.
     python3 -I /opt/lab/cargo.py "$dir/Cargo.lock" > "$copy/Cargo.toml"; cp "$dir/Cargo.lock" "$copy/"
-    (cd "$copy" && cargo fetch -q) || echo "[lab] cargo no pudo descargar todas las dependencias"
+    (cd "$copy" && cargo fetch -q) || note "cargo no pudo descargar todas las dependencias"
   done
 fi
 true`;
 
 /** Runs the repo's own settings and Python build, so only after its way out is closed. */
-export const INSTALL_SCRIPT = `${FOLDERS}
+export const INSTALL_SCRIPT = `${NOTES}${FOLDERS}
 store=$(cd /home/node/empty && pnpm store path)
 folders pnpm-lock.yaml | while IFS= read -r dir; do
   cd "$dir" || continue
-  pnpm install --offline --frozen-lockfile --ignore-scripts --store-dir "$store" --config.minimum-release-age=0 --config.trust-policy=off < /dev/null || echo "[lab] pnpm no pudo instalar las dependencias"
+  pnpm install --offline --frozen-lockfile --ignore-scripts --store-dir "$store" --config.minimum-release-age=0 --config.trust-policy=off < /dev/null || note "pnpm no pudo instalar las dependencias"
 done
 cd /home/node
 offline() { pip install -q --no-index --find-links /home/node/wheels "$@" < /dev/null; }
 if [ -s ready.txt ] && ! offline -r ready.txt; then
-  while IFS= read -r item; do offline "$item" || echo "[lab] pip no pudo instalar $item"; done < ready.txt
+  while IFS= read -r item; do offline "$item" || note "pip no pudo instalar $item"; done < ready.txt
 fi
 for file in pyproject.toml setup.py; do folders "$file"; done | sort -u | while IFS= read -r dir; do
-  offline -e "$dir" || echo "[lab] pip no pudo instalar el proyecto"
+  offline -e "$dir" || note "pip no pudo instalar el proyecto"
 done
 true`;
 
@@ -330,11 +339,11 @@ ENV RUSTUP_HOME=/usr/local/rustup RUSTUP_TOOLCHAIN=1.100.1 PATH=/usr/local/cargo
 };
 
 /** Looks at file names only: prints the kits the repo needs, and a note for languages the lab does not prepare. */
-export const DETECT_SCRIPT = `${FOLDERS}
+export const DETECT_SCRIPT = `${NOTES}${FOLDERS}
 has() { [ -n "$(folders "$1")" ]; }
-has go.mod && echo go
-has Cargo.toml && echo rust
-other() { if has "$1"; then echo "[lab] el proyecto usa $2: el laboratorio no descarga sus dependencias"; fi; }
+has go.mod && echo go >&3
+has Cargo.toml && echo rust >&3
+other() { if has "$1"; then note "el proyecto usa $2: el laboratorio no descarga sus dependencias"; fi; }
 other pom.xml Java/Maven; other 'build.gradle*' Java/Gradle; other composer.json PHP; other Gemfile Ruby; other '*.csproj' .NET
 true`;
 

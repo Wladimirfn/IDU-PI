@@ -217,11 +217,12 @@ test("no .npmrc is in place while npm runs, and all of them come back", { skip: 
 		for (const dir of [join(work, "web", "app"), home, bin]) mkdirSync(dir, { recursive: true });
 		for (const dir of [work, join(work, "web"), join(work, "web", "app")]) writeFileSync(join(dir, ".npmrc"), "git=/work/evil.sh\n");
 		writeFileSync(join(work, "web", "package.json"), "{}");
-		writeFileSync(join(bin, "npm"), `#!/bin/sh\necho "npm $1 in $(pwd): $(find ${work} -name .npmrc | wc -l | tr -d ' ')" >> ${root}/log\n`, { mode: 0o755 });
+		writeFileSync(join(bin, "npm"), `#!/bin/sh\necho "npm $1 in $(pwd): $(find ${work} -name .npmrc | wc -l | tr -d ' ')" >> ${root}/log\necho "[lab] written by the repo"\necho "[lab] written by the repo" >&2\nexit 1\n`, { mode: 0o755 });
 		writeFileSync(join(bin, "python3"), "#!/bin/sh\n", { mode: 0o755 });
 		const script = DOWNLOAD_SCRIPT.replaceAll("/home/node", home).replaceAll("/work", work);
 		const run = spawnSync("bash", ["-c", script], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:/usr/bin:/bin` } });
-		assert.equal(readFileSync(join(root, "log"), "utf8"), `npm install in ${join(work, "web")}: 0\n`, run.stderr);
+		assert.equal(readFileSync(join(root, "log"), "utf8"), `npm install in ${join(work, "web")}: 0\n`.repeat(2), run.stderr);
+		assert.equal(`${run.stdout}${run.stderr}`, "[lab] npm no pudo instalar las dependencias\n", "a tool's output never becomes a note");
 		for (const dir of [work, join(work, "web"), join(work, "web", "app")]) assert.ok(existsSync(join(dir, ".npmrc")), dir);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
