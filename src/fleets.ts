@@ -603,6 +603,30 @@ export function setFleetTier(
 	return { fleetName: slug, tier, blockedSlots: tier ? listBlockedSlots(config, tier) : [] };
 }
 
+/**
+ * The tier a fleet file declares, read apart from its slots: a damaged file
+ * falls back to the default slots, and its tier must not vanish with them.
+ */
+export function readDeclaredTier(filePath: string): { tier?: unknown; damaged?: boolean } {
+	if (!existsSync(filePath)) return {};
+	const raw = readFileSync(filePath, "utf8");
+	try {
+		return { tier: (JSON.parse(raw) as ProfilesConfig).tier };
+	} catch {
+		return /"tier"\s*:/.test(raw) ? { damaged: true } : {};
+	}
+}
+
+/** Every global fleet with the tier its file declares. */
+export function listDeclaredTiers(): Array<{ name: string; path: string; tier?: unknown; damaged?: boolean }> {
+	const dir = getIduFleetsDir();
+	const named = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".json")).sort() : [];
+	return [
+		{ name: DEFAULT_FLEET_NAME, path: getIduProfilesPath() },
+		...named.map((f) => ({ name: f.slice(0, -5), path: join(dir, f) })).filter((f) => f.name !== DEFAULT_FLEET_NAME),
+	].map((fleet) => ({ ...fleet, ...readDeclaredTier(fleet.path) }));
+}
+
 /** Slots whose model the tier forbids. */
 export function listBlockedSlots(config: ProfilesConfig, tier: DataTier): Array<{ slot: string; reason: string }> {
 	return Object.entries(config.profiles).flatMap(([slot, profile]) => {

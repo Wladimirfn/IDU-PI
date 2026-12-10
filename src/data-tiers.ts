@@ -28,7 +28,7 @@ export function higherTier(a: DataTier | undefined, b: DataTier): DataTier {
 	return a !== undefined && isBelowTier(b, a) ? a : b;
 }
 
-/** `open`: the provider may train on the data. `unverified`: nobody checked. */
+/** `open`: the provider may train on the data. `unverified`: no known price, so nothing proves it is paid. */
 export type ModelDataPolicy = "paid" | "free-private" | "open" | "unverified";
 
 /**
@@ -47,11 +47,9 @@ const PRIVATE_FREE_MODELS = new Set([
 const OPEN_NAME_RE = /(?:^|[/:_-])(?:free|contributor|stealth|big-pickle)(?=$|[/:_-])/;
 /** CLIs that only run on the account's own paid plan. */
 const PAID_PLAN_HARNESSES = new Set(["claude", "codex", "antigravity"]);
-/** Gateways that mix paid and free models, where a missing price proves nothing. */
-const MIXED_GATEWAYS = new Set(["opencode", "opencode-go", "openrouter", "nvidia"]);
 
 function modelRoute(profile: Pick<IduProfile, "provider" | "model">): string {
-	const model = (profile.model ?? "").trim().toLowerCase().replace(/#[^#]*$/, "");
+	const model = (profile.model ?? "").trim().toLowerCase().replace(/#[^#]*$/, "").replace(/^custom_provider:/, "");
 	const provider = profile.provider?.trim().toLowerCase();
 	return provider && model && !model.startsWith(`${provider}/`) ? `${provider}/${model}` : model;
 }
@@ -64,8 +62,10 @@ export function classifyModelDataPolicy(profile: Pick<IduProfile, "harness" | "p
 	if (OPEN_NAME_RE.test(route)) return "open";
 	if (onPaidPlan) return "paid";
 	const gateway = route.slice(0, Math.max(0, route.indexOf("/")));
-	const price = lookupModelPrice(route);
-	if (!price) return MIXED_GATEWAYS.has(gateway) ? "unverified" : "paid";
+	// Command Code names models without its own prefix; its catalog holds their price.
+	const ownCatalog = canonicalHarnessName(profile.harness) === "commandcode" && !/^command-?code$/.test(gateway);
+	const price = lookupModelPrice(ownCatalog ? `commandcode/${route}` : route);
+	if (!price) return "unverified";
 	// Subscription plans are listed at 0 because the plan is what costs money.
 	const free = price.inputPer1M === 0 && price.outputPer1M === 0 && !/plan/.test(gateway);
 	return free ? "open" : "paid";
@@ -98,15 +98,16 @@ export function tierModelRefusal(profile: IduProfile, tier: DataTier): string | 
 const CRITICAL_TEXT_RE = new RegExp(
 	[
 		String.raw`\b(?:credencial(?:es)?|credentials?|secretos?|secrets?|contrasenas?|passwords?|passphrases?)\b`,
-		String.raw`\b(?:api|private|secret|access|ssh|encryption)[ _-]?keys?\b`,
-		String.raw`\b(?:clave|llave)s? (?:de (?:api|acceso|cifrado)|privadas?|secretas?|api|ssh)\b`,
+		String.raw`\b(?:api|private|secret|access|ssh|encryption|service)[ _-]?keys?\b`,
+		String.raw`(?<!\b(?:palabra|punto|idea|concepto|aspecto|dato|momento|factor|pieza)(?:e?s)? )\bclaves?\b`,
+		String.raw`\bllaves? (?:de (?:api|acceso|cifrado)|privadas?|secretas?|api|ssh)\b`,
 		String.raw`\b(?:access|auth|bearer|refresh|session)[ _-]tokens?\b|\btokens? de (?:acceso|sesion)\b`,
 		String.raw`(?:^|[\s"'\x60(/\\])\.env\b|\bid_rsa\b|\bkeystore\b|\bseed phrase\b`,
-		String.raw`\b(?:log-?in|sign-?in|oauth2?|jwt|sso|2fa|mfa)\b|\bautentica\w*|\bauthenti\w*|\bauthoriz\w*|\bautoriza\w*|\biniciar? (?:de )?sesion\b`,
-		String.raw`\b(?:pagos|payments?|billing|facturacion|stripe|paypal|mercado ?pago|webpay|credit cards?)\b|\bpasarela de pago\b|\btarjetas? de (?:credito|debito)\b`,
-		String.raw`\b(?:datos|informacion) (?:de (?:los |mis |las )?(?:clientes?|usuarios?|pacientes?)|personal(?:es)?|medic[oa]s?|bancari[oa]s?|sensibles?|confidencial(?:es)?)\b`,
+		String.raw`\b(?:log-?in|sign-?in|oauth2?|jwt|sso|2fa|mfa)\b|\bautentica\w*|\bauthenti\w*|\bauthoriz\w*|\bautoriza\w*|\binici(?:ar?|os?) (?:de )?sesion\b`,
+		String.raw`\b(?:pagos?|cobros?|payments?|billing|facturacion|stripe|paypal|mercado ?pago|webpay|credit cards?)\b|\btarjetas? de (?:credito|debito)\b`,
+		String.raw`\b(?:datos|informacion) (?:del? (?:los |mis |las |un |una |cada )?(?:clientes?|usuarios?|pacientes?)|personal(?:es)?|medic[oa]s?|bancari[oa]s?|sensibles?|confidencial(?:es)?)\b`,
 		String.raw`\b(?:customer|user|personal|patient|sensitive|confidential) (?:data|information|records)\b|\bpii\b|\bgdpr\b`,
-		String.raw`\b(?:seguridad|security|vulnerab\w*|exploit\w*|pentest\w*|hacke\w*|hacking|malware|ransomware)\b`,
+		String.raw`\b(?:(?:ciber)?seguridad|(?:cyber)?security|vulnerab\w*|exploit\w*|pentest\w*|hacke\w*|hacking|malware|ransomware)\b`,
 	].join("|"),
 );
 const CRITICAL_FILE_RE = /^(?:\.env(?:\..+)?|.*\.(?:pem|key|pfx|p12|jks|kdbx)|id_(?:rsa|dsa|ecdsa|ed25519)|.*(?:credential|secret|password).*|\.netrc|\.npmrc)$/;

@@ -1,5 +1,5 @@
 import { detectDataFloor, higherTier, isBelowTier, isDataTier, tierModelRefusal } from "./data-tiers.js";
-import { listFleets, resolveAgentProfile, resolveEffectiveFleet, type EffectiveFleetResolution } from "./fleets.js";
+import { listDeclaredTiers, readDeclaredTier, resolveAgentProfile, resolveEffectiveFleet, type EffectiveFleetResolution } from "./fleets.js";
 import type { DataTier } from "./types.js";
 
 export interface TierRouting {
@@ -26,14 +26,19 @@ export function routeFleetByTier(request: {
 	sessionTier?: DataTier;
 }): TierRouting {
 	const effective = resolveEffectiveFleet({ fleet: request.fleet, workingDir: request.workingDir });
-	const fleets = listFleets();
-	const ownTier = effective.config.tier;
-	const declared = [ownTier, ...fleets.map((f) => f.tier)].filter((tier) => tier !== undefined);
-	if (declared.length === 0) return { effective };
-	const invalid = declared.find((tier) => !isDataTier(tier));
-	if (invalid !== undefined) {
-		throw new Error(`Nivel de datos inválido "${invalid}" en una flota. Corrígelo con: idu-pi fleet tier <flota> <critico|normal|libre>`);
+	const fleets = listDeclaredTiers();
+	const declared = [{ path: effective.filePath, ...readDeclaredTier(effective.filePath) }, ...fleets];
+	const damaged = declared.find((f) => f.damaged);
+	if (damaged) {
+		throw new Error(`El archivo de flota ${damaged.path} está dañado y declara un nivel de datos. Repáralo o restaura su copia .bak antes de delegar.`);
 	}
+	const tiered = declared.filter((f) => f.tier !== undefined);
+	if (tiered.length === 0) return { effective };
+	const invalid = tiered.find((f) => !isDataTier(f.tier));
+	if (invalid) {
+		throw new Error(`Nivel de datos inválido "${invalid.tier}" en ${invalid.path}. Corrígelo con: idu-pi fleet tier <flota> <critico|normal|libre>`);
+	}
+	const ownTier = declared[0].tier as DataTier | undefined;
 
 	const floor = detectDataFloor(request);
 	const slotRefusal = (resolution: EffectiveFleetResolution, tier: DataTier): string | null => {
@@ -62,7 +67,7 @@ export function routeFleetByTier(request: {
 		);
 	}
 
-	const candidates = fleets.filter((f) => f.tier && !isBelowTier(f.tier, floor.tier));
+	const candidates = fleets.flatMap((f) => (isDataTier(f.tier) && !isBelowTier(f.tier, floor.tier) ? [{ name: f.name, tier: f.tier }] : []));
 	const target =
 		candidates.find((f) => f.name === floor.tier) ??
 		candidates.find((f) => f.tier === floor.tier) ??

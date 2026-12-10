@@ -380,12 +380,18 @@ export async function handleDelegateParallel(args: HandlerArgs): Promise<unknown
 			true,
 		),
 	);
-	const results = await Promise.all(promises);
-	for (const r of results) {
-		if (r.status === "running" && r.runId) {
-			watchRunCompletion(r.runId);
+	// One refused task must not hide the run ids of the ones already launched.
+	const settled = await Promise.allSettled(promises);
+	const firstFailure = settled.find((s) => s.status === "rejected");
+	if (firstFailure && !settled.some((s) => s.status === "fulfilled")) throw firstFailure.reason;
+	const results = settled.map((s, i) => {
+		if (s.status === "rejected") {
+			const error = s.reason instanceof Error ? s.reason.message : String(s.reason);
+			return { profile: String(tasks[i].profile || ""), status: "failed", error };
 		}
-	}
+		if (s.value.status === "running" && s.value.runId) watchRunCompletion(s.value.runId);
+		return s.value;
+	});
 	return {
 		content: [{ type: "text", text: JSON.stringify(results, null, 2) }],
 	};

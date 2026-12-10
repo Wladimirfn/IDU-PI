@@ -8,12 +8,22 @@ import { classifyModelDataPolicy, detectDataFloor, higherTier, isPolicyAllowed }
 import { createFleet, listFleets, resolveEffectiveFleet, setFleetTier, upsertFleetAgent } from "../src/fleets.js";
 import { routeFleetByTier } from "../src/tier-routing.js";
 import { CrossCliProcessManager } from "../src/process-manager.js";
+import { applyOptimization } from "../src/optimizer/runner.js";
+import { handleDelegateParallel } from "../src/mcp-handlers.js";
 import type { IduProfile } from "../src/types.js";
 
 const CATALOG = {
 	"opencode-go": { models: { paid: { id: "paid", cost: { input: 1, output: 2 } } } },
 	opencode: { models: { hidden: { id: "hidden", cost: { input: 0, output: 0 } } } },
 	"acme-coding-plan": { models: { x: { id: "x", cost: { input: 0, output: 0 } } } },
+};
+const COMMANDCODE_CATALOG = {
+	body: {
+		data: [
+			{ id: "deepseek/deepseek-v4.1-flash", pricing: { inputCost: 0.15, outputCost: 0.6 } },
+			{ id: "acme/gift", pricing: { inputCost: 0, outputCost: 0 } },
+		],
+	},
 };
 const PAID: IduProfile = { harness: "opencode", model: "opencode-go/paid", permissions: "read-only" };
 const PRIVATE_FREE: IduProfile = { harness: "opencode", model: "opencode-go/muse-ember-1.1-free", permissions: "read-only" };
@@ -27,7 +37,13 @@ async function withHome(fn: (ctx: { iduHome: string; project: string }) => void 
 	mkdirSync(join(iduHome, "cache"), { recursive: true });
 	mkdirSync(project);
 	writeFileSync(join(iduHome, "cache", "models-dev.json"), JSON.stringify(CATALOG));
+	const catalogDir = join(root, ".commandcode", "cache", "model-catalog", "v1");
+	mkdirSync(catalogDir, { recursive: true });
+	writeFileSync(join(catalogDir, "catalog.json"), JSON.stringify(COMMANDCODE_CATALOG));
 	const prev = { home: process.env.IDU_HOME, fleet: process.env.IDU_FLEET };
+	// os.homedir() reads these, and Command Code keeps its price catalog there.
+	const prevUser = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+	process.env.HOME = process.env.USERPROFILE = root;
 	process.env.IDU_HOME = iduHome;
 	delete process.env.IDU_FLEET;
 	try {
@@ -36,6 +52,10 @@ async function withHome(fn: (ctx: { iduHome: string; project: string }) => void 
 		if (prev.home === undefined) delete process.env.IDU_HOME;
 		else process.env.IDU_HOME = prev.home;
 		if (prev.fleet !== undefined) process.env.IDU_FLEET = prev.fleet;
+		for (const key of ["HOME", "USERPROFILE"] as const) {
+			if (prevUser[key] === undefined) delete process.env[key];
+			else process.env[key] = prevUser[key];
+		}
 		rmSync(root, { recursive: true, force: true });
 	}
 }
@@ -75,6 +95,15 @@ test("model data policy separates paid, private free, data-capturing and unverif
 		assert.equal(policy("opencode", "opencode-go/muse-spark-1.3-contributor"), "open", "paid but trains on the data");
 		assert.equal(policy("opencode", "opencode-go/never-seen"), "unverified");
 		assert.equal(policy("opencode"), "unverified");
+		// Without a known price nothing proves a model is paid, whatever the gateway.
+		assert.equal(policy("pi", "deepseek/deepseek-v4.1-flash", "commandcode"), "paid");
+		assert.equal(policy("commandcode", "command-code/deepseek/deepseek-v4.1-flash"), "paid");
+		assert.equal(policy("mcode", "custom_provider:opencode-go/paid"), "paid");
+		assert.equal(policy("commandcode", "acme/gift"), "open");
+		assert.equal(policy("commandcode", "acme/never-seen"), "unverified");
+		assert.equal(policy("opencode", "groq/never-seen"), "unverified");
+		assert.equal(policy("kilo", "kilo/never-seen"), "unverified");
+		assert.equal(policy("pi", "bare-model"), "unverified");
 	});
 });
 
@@ -100,12 +129,23 @@ test("keys, login, payments, customer data and security raise the floor to criti
 		"Audita la seguridad del servidor",
 		"Find vulnerabilities in the upload handler",
 		"Lee el archivo .env y dime qué falta",
+		"Revisa el inicio de sesión",
+		"Exporta datos del cliente",
+		"Gestiona los cobros",
+		"Arregla el pago con tarjeta",
+		"Rota las claves del servicio",
+		"Audita la ciberseguridad",
+		"Rotate the service keys",
 	]) assert.equal(floor(task), "critico", task);
 	for (const task of [
 		"Escanea el computador y ordena las descargas",
 		"Haz git checkout de main y cuenta los tokens usados",
 		"Crea una interfaz con animación 3D",
 		"Review the author field in the table",
+		"Resume los puntos clave del proyecto",
+		"Busca la palabra clave del párrafo",
+		"Mueve las tarjetas del dashboard",
+		"Resume esta sesión de trabajo",
 	]) assert.equal(floor(task), "normal", task);
 	assert.equal(floor("Resume este archivo", ["config/.env.local"]), "critico");
 	assert.equal(floor("Resume este archivo", ["C:\\proj\\certs\\server.pem"]), "critico");
@@ -187,6 +227,18 @@ test("a missing critico fleet or a misspelled tier stops the run instead of lowe
 		assert.throws(() => routeFleetByTier(request), /critico.*fleet create/is);
 		writeFleet(iduHome, "critico", { "work-1": OPEN_FREE }, "critcio");
 		assert.throws(() => routeFleetByTier(request), /critcio/);
+	});
+});
+
+test("a damaged fleet file that declared a tier stops the run; one without a tier changes nothing", async () => {
+	await withHome(({ iduHome, project }) => {
+		writeFleet(iduHome, "default", { "work-1": OPEN_FREE });
+		const request = { task: "Revisa las contraseñas", profileName: "work-1", workingDir: project };
+		const path = join(iduHome, "fleets", "critico.json");
+		writeFileSync(path, '{"profiles": {}, roto');
+		assert.equal(routeFleetByTier(request).tier, undefined);
+		writeFileSync(path, '{"tier": "critico", roto');
+		assert.throws(() => routeFleetByTier(request), /critico\.json.*dañado/s);
 	});
 });
 
@@ -322,5 +374,55 @@ test("fleet tier shows, sets and clears tiers; create --tier makes the fleet and
 		assert.notEqual(bad.status, 0);
 		assert.equal(listFleets().some((f) => f.name === "otra"), false, "an invalid tier creates nothing");
 		assert.match(cli(iduHome, ["fleet", "list"]).out, /default/);
+	});
+});
+
+test("optimize --apply skips a model the fleet's tier forbids and leaves the file untouched", async () => {
+	await withHome(({ iduHome }) => {
+		writeThreeTiers(iduHome);
+		const recommend = (model: string) => ({
+			runId: "run-1",
+			fleetName: "critico",
+			userConfigUntouched: true,
+			recommendations: [{
+				profileName: "work-1",
+				action: "update",
+				applyAllowed: true,
+				reason: "better",
+				current: { harness: PAID.harness, model: PAID.model },
+				recommended: { harness: "opencode", model, description: "new" },
+			}],
+		}) as unknown as NonNullable<Parameters<typeof applyOptimization>[0]>["runResult"];
+		const path = join(iduHome, "fleets", "critico.json");
+		const before = readFileSync(path, "utf8");
+		const options = { fleet: "critico", optimizeDir: join(iduHome, "opt"), ignoreCooldown: true };
+		const refused = applyOptimization({ ...options, runResult: recommend(PRIVATE_FREE.model!) });
+		assert.deepEqual(refused.updatedProfiles, []);
+		assert.match(refused.skippedProfiles[0].reason, /muse-ember-1\.1-free.*critico/);
+		assert.equal(refused.backupPath, null);
+		assert.equal(readFileSync(path, "utf8"), before);
+		const applied = applyOptimization({ ...options, runResult: recommend("opencode-go/paid#max") });
+		assert.equal(applied.updatedProfiles.length, 1, "an allowed model still applies");
+	});
+});
+
+test("a refused task in a parallel batch does not hide the runs already launched", async () => {
+	await withHome(async () => {
+		const manager = CrossCliProcessManager.getInstance();
+		const original = manager.delegate;
+		manager.delegate = (async (req: { task: string; profile: string }) => {
+			if (req.task === "refused") throw new Error("Delegación bloqueada");
+			return { runId: "IDU-OK", profile: req.profile, status: "completed" };
+		}) as unknown as typeof manager.delegate;
+		try {
+			const call = async (tasks: string[]) =>
+				(await handleDelegateParallel({ tasks: tasks.map((task) => ({ task, profile: "work-1" })) })) as { content: Array<{ text: string }> };
+			const results = JSON.parse((await call(["ok", "refused"])).content[0].text);
+			assert.equal(results[0].runId, "IDU-OK");
+			assert.deepEqual(results[1], { profile: "work-1", status: "failed", error: "Delegación bloqueada" });
+			await assert.rejects(call(["refused"]), /bloqueada/, "with nothing launched the call still fails");
+		} finally {
+			manager.delegate = original;
+		}
 	});
 });

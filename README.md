@@ -413,8 +413,9 @@ idupi fleet tier                           # nivel de cada flota y agentes bloqu
 - **Es opcional.** Sin ninguna flota con nivel, todo funciona como antes.
 - **Límite:** lo crítico se detecta por palabras de la tarea y nombres de archivo, no por el contenido del proyecto. Si un
   proyecto entero es sensible, fíjalo con `idupi fleet bind critico`.
-- Los gratis permitidos en `normal` están en `src/data-tiers.ts`, revisados uno por uno. Un gratis que no está ahí se trata
-  como `libre`.
+- Los gratis permitidos en `normal` están en `src/data-tiers.ts`, revisados uno por uno. Un gratis que no está ahí, o un
+  modelo sin precio conocido, se trata como `libre`.
+- Si un archivo de flota con nivel se daña, idu-pi no delega hasta que lo repares.
 
 ### Comparar un modelo contra el que ya tiene el slot
 
