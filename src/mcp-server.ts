@@ -143,7 +143,7 @@ export const TOOLS = [
 					},
 				},
 				fleet: { type: "string", description: "Fleet; omit=auto tier." },
-				repo: { type: "string", description: "Public repo URL to run in the isolated lab." },
+				repo: { type: "string", description: "Lab: public repo URL, or '.' to attack yours." },
 				tools: { type: "string", description: "Debian packages for the lab (a,b)." },
 				working_dir: { type: "string", description: "Worker cwd." },
 				cwd: { type: "string", description: "Alias for working_dir." },

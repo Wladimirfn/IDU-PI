@@ -432,55 +432,10 @@ export function resolveEffectiveFleet(options: ResolveProfilesOptions = {}): Eff
 	}
 
 	const workingDir = options.workingDir?.trim();
-	if (workingDir) {
-		// Never treat the user's global IDU_HOME (for example `~\\.idu` when CWD is `~`)
-		// as a project-local fleet override.
-		const localIduDir = join(workingDir, ".idu");
-		const isGlobalIduHome = normalizeProjectPathKey(localIduDir) === normalizeProjectPathKey(getIduHome());
-		const localProfilesPath = join(localIduDir, "profiles.json");
-		if (!isGlobalIduHome && existsSync(localProfilesPath)) {
-			return {
-				fleetName: `local:${basename(resolve(workingDir))}`,
-				source: "project-local",
-				filePath: localProfilesPath,
-				config: parseProfilesConfigFile(localProfilesPath),
-			};
-		}
-		const localFleetMarker = join(localIduDir, "fleet");
-		if (!isGlobalIduHome && existsSync(localFleetMarker)) {
-			const markerName = readFileSync(localFleetMarker, "utf8").trim();
-			if (markerName) {
-				const slug = normalizeFleetSlug(markerName);
-				const filePath = getFleetFilePath(slug);
-				if (slug === DEFAULT_FLEET_NAME || existsSync(filePath)) {
-					return {
-						fleetName: slug,
-						source: "project-local",
-						filePath,
-						config: parseProfilesConfigFile(filePath),
-					};
-				}
-			}
-		}
-	}
+	const pinned = workingDir ? projectFleet(workingDir) : null;
+	if (pinned) return pinned;
 
 	const registry = readFleetRegistry();
-	if (workingDir && registry.projectBindings) {
-		const boundName = registry.projectBindings[normalizeProjectPathKey(workingDir)];
-		if (boundName) {
-			const slug = normalizeFleetSlug(boundName);
-			const filePath = getFleetFilePath(slug);
-			if (slug === DEFAULT_FLEET_NAME || existsSync(filePath)) {
-				return {
-					fleetName: slug,
-					source: "project-binding",
-					filePath,
-					config: parseProfilesConfigFile(filePath),
-				};
-			}
-		}
-	}
-
 	if (registry.activeFleet) {
 		const slug = normalizeFleetSlug(registry.activeFleet);
 		const filePath = getFleetFilePath(slug);
@@ -503,19 +458,71 @@ export function resolveEffectiveFleet(options: ResolveProfilesOptions = {}): Eff
 	};
 }
 
+/** The fleet a folder is pinned to, by a file in it or by a binding, whatever the caller or the environment ask for. */
+export function projectFleet(workingDir: string): EffectiveFleetResolution | null {
+	// Never treat the user's global IDU_HOME (for example `~\\.idu` when CWD is `~`)
+	// as a project-local fleet override.
+	const localIduDir = join(workingDir, ".idu");
+	const isGlobalIduHome = normalizeProjectPathKey(localIduDir) === normalizeProjectPathKey(getIduHome());
+	const localProfilesPath = join(localIduDir, "profiles.json");
+	if (!isGlobalIduHome && existsSync(localProfilesPath)) {
+		return {
+			fleetName: `local:${basename(resolve(workingDir))}`,
+			source: "project-local",
+			filePath: localProfilesPath,
+			config: parseProfilesConfigFile(localProfilesPath),
+		};
+	}
+	const localFleetMarker = join(localIduDir, "fleet");
+	if (!isGlobalIduHome && existsSync(localFleetMarker)) {
+		const markerName = readFileSync(localFleetMarker, "utf8").trim();
+		if (markerName) {
+			const slug = normalizeFleetSlug(markerName);
+			const filePath = getFleetFilePath(slug);
+			if (slug === DEFAULT_FLEET_NAME || existsSync(filePath)) {
+				return {
+					fleetName: slug,
+					source: "project-local",
+					filePath,
+					config: parseProfilesConfigFile(filePath),
+				};
+			}
+		}
+	}
+
+	const registry = readFleetRegistry();
+	if (registry.projectBindings) {
+		const boundName = registry.projectBindings[normalizeProjectPathKey(workingDir)];
+		if (boundName) {
+			const slug = normalizeFleetSlug(boundName);
+			const filePath = getFleetFilePath(slug);
+			if (slug === DEFAULT_FLEET_NAME || existsSync(filePath)) {
+				return {
+					fleetName: slug,
+					source: "project-binding",
+					filePath,
+					config: parseProfilesConfigFile(filePath),
+				};
+			}
+		}
+	}
+	return null;
+}
+
 /** Looks up an agent slot in a fleet, falling back to legacy/canonical aliases when needed. */
 export function resolveAgentProfile<T>(
 	profiles: Record<string, T>,
 	requestedName: string,
 ): { resolvedName: string; profile: T; aliasedFrom?: string } | null {
-	if (profiles[requestedName]) {
+	// `constructor` and the like exist on every object, but they are not slots.
+	if (Object.hasOwn(profiles, requestedName) && profiles[requestedName]) {
 		return { resolvedName: requestedName, profile: profiles[requestedName] };
 	}
-	const canonical = LEGACY_AGENT_ALIASES[requestedName];
+	const canonical = Object.hasOwn(LEGACY_AGENT_ALIASES, requestedName) ? LEGACY_AGENT_ALIASES[requestedName] : undefined;
 	if (canonical && profiles[canonical]) {
 		return { resolvedName: canonical, profile: profiles[canonical], aliasedFrom: requestedName };
 	}
-	const reverseCandidates = REVERSE_AGENT_ALIASES[requestedName] ?? [];
+	const reverseCandidates = Object.hasOwn(REVERSE_AGENT_ALIASES, requestedName) ? REVERSE_AGENT_ALIASES[requestedName] : [];
 	for (const legacyKey of reverseCandidates) {
 		if (profiles[legacyKey]) {
 			return { resolvedName: legacyKey, profile: profiles[legacyKey], aliasedFrom: requestedName };

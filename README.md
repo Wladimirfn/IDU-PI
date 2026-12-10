@@ -398,7 +398,7 @@ Una flota puede declarar un nivel, e idu-pi elige el que necesita cada delegaci�
 |---|---|---|
 | `critico` | Solo de pago | Claves, login, pagos, datos de clientes, seguridad |
 | `normal` | De pago, más los gratis que no entrenan con tus datos | Tus proyectos y tu computador |
-| `libre` | Cualquiera, aunque guarde o entrene con lo que ve | Solo repos públicos, en el laboratorio aislado (`--repo`) |
+| `libre` | Cualquiera, aunque guarde o entrene con lo que ve | Solo repos públicos, en el laboratorio aislado (`--repo <url>`) |
 
 ```bash
 idupi fleet tier default normal            # tu flota actual
@@ -430,6 +430,23 @@ permite. Con 5 % o menos también cambia, si hay otro mejor. El resultado lo dic
 - OpenCode no informa su cuota: idu-pi la aprende del primer fallo. Un límite semanal o mensual se
   recuerda 6 horas.
 - Las sesiones retomadas y el laboratorio no cambian de agente. `--no-rules` lo desactiva.
+
+### Atacante: prueba a romper tu proyecto
+
+```bash
+idu-pi delegate "Concéntrate en el login y en la subida de archivos" --repo . --profile audit-1
+```
+
+Un modelo gratis ataca una copia desechable de tu proyecto en el laboratorio aislado: la compila, la corre y le
+envía entradas hostiles. Solo informa lo que logró reproducir, con el comando, la salida y un arreglo sugerido.
+
+- **Qué se copia:** los archivos que git conoce, con tus cambios sin guardar. Lo que git ignora no sale de tu PC.
+- **Qué se queda:** claves (`.env`, `.pem`, `credentials.json`...), bases de datos, submódulos y archivos de más de 5 MB.
+  Las claves escritas dentro de otros archivos se tapan. El resultado dice cuáles fueron. Detecta formatos conocidos, no
+  cualquier secreto, y no mira dentro de archivos comprimidos.
+- **Quién lo ve:** solo modelos gratis que no entrenan con tus datos. Un proyecto fijado en `critico` se rechaza siempre.
+- Tu carpeta solo se lee. Al terminar se borra todo. No tiene límite de tiempo.
+- Un modelo gratis también se equivoca: comprueba cada hallazgo antes de corregir.
 
 ### Laboratorio aislado: descargar y correr un repo público
 

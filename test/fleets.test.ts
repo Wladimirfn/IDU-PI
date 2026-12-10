@@ -986,3 +986,10 @@ test("buildWorkerSpawnEnv disables Gentle-Pi interactive overlays for both gentl
 	assert.equal(gsEnv.GENTLE_PI_AGENTS_CHILD, "1");
 	assert.equal(gsEnv.GENTLE_PI_AUTONOMOUS_MODE, "1");
 });
+
+// Found by the lab attacker: `delegate --profile __proto__` crashed instead of saying the slot does not exist.
+test("a name every JavaScript object carries is not an agent slot", () => {
+	const profiles = { "work-1": { harness: "opencode" } };
+	for (const name of ["__proto__", "constructor", "toString", "hasOwnProperty"]) assert.equal(resolveAgentProfile(profiles, name), null, name);
+	assert.equal(resolveAgentProfile(profiles, "work-1")?.resolvedName, "work-1");
+});

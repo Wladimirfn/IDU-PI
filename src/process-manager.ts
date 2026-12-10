@@ -19,7 +19,7 @@ import {
 } from "./config.js";
 import { listFleets, resolveAgentProfile, resolveEffectiveFleet } from "./fleets.js";
 import { routeFleetByTier } from "./tier-routing.js";
-import { buildLabTask, LAB_NOTICE, labSlotRefusal, prepareLabRequest } from "./lab.js";
+import { ATTACK_NOTICE, buildLabTask, isOwnProject, LAB_NOTICE, labSlotRefusal, prepareLabRequest } from "./lab.js";
 import { checkActiveSddAttempt } from "./sdd-guard.js";
 import { getRunnerScriptPath, isProcessAlive, killProcessTree } from "./process-utils.js";
 import { acquireSessionLock } from "./session-lock.js";
@@ -262,6 +262,7 @@ export class CrossCliProcessManager {
 		}
 
 		const lab = request.repo !== undefined;
+		const ownProject = isOwnProject(request.repo);
 		if (lab) request = prepareLabRequest(request);
 		else if (request.tools !== undefined) throw new Error("tools solo sirve en el laboratorio: úsalo junto con repo.");
 
@@ -276,7 +277,7 @@ export class CrossCliProcessManager {
 		// the raw alias alone silently misses the session and drops profile
 		// inheritance. Accept both spellings.
 		const ownerEntry = findOwnerSessionEntry(tree, workingDir, request.sessionId);
-		if (ownerEntry?.tier === "libre") {
+		if (ownerEntry?.tier === "libre" || ownerEntry?.lab) {
 			throw new Error("Esa sesión vivió en el laboratorio aislado y sus contenedores ya se borraron. Empieza una nueva con repo.");
 		}
 
@@ -298,7 +299,7 @@ export class CrossCliProcessManager {
 			workingDir,
 			contextFiles: request.contextFiles,
 			sessionTier: () => findSessionTier(tree, [request.sessionId, request.parentSessionId]),
-			isolated: lab,
+			isolated: lab ? (ownProject ? "project" : "public") : undefined,
 		});
 		const effectiveFleet = routing.effective;
 		if (routing.tier) {
@@ -324,7 +325,7 @@ export class CrossCliProcessManager {
 		let profile: IduProfile = lab
 			? { ...resolvedAgent.profile, permissions: "read-only", streams: false, timeoutMs: 0, idleTimeoutMs: 0, hardCapMs: 0 }
 			: resolvedAgent.profile;
-		const labRefusal = lab ? labSlotRefusal(profile) : null;
+		const labRefusal = lab ? labSlotRefusal(profile, ownProject) : null;
 		if (labRefusal) {
 			throw new Error(`Delegación bloqueada: ${labRefusal} (flota "${effectiveFleet.fleetName}", agente "${profileName}").`);
 		}
@@ -502,7 +503,7 @@ export class CrossCliProcessManager {
 			},
 		);
 		const { command, args } = lab
-			? { command: process.execPath, args: [join(dirname(getRunnerScriptPath()), "lab-runner.js"), runId, request.repo!, request.tools ?? "", ...rawArgs] }
+			? { command: process.execPath, args: [join(dirname(getRunnerScriptPath()), "lab-runner.js"), runId, ownProject ? workingDir : request.repo!, request.tools ?? "", ...rawArgs] }
 			: unwrapCmdExecutable(rawCommand, rawArgs);
 
 		const startedAt = new Date().toISOString();
@@ -525,7 +526,7 @@ export class CrossCliProcessManager {
 			},
 			...(routing.tier ? { tier: routing.tier, tierReason: routing.reason } : {}),
 			...(fallback ? { fallback } : {}),
-			...(lab ? { notice: LAB_NOTICE } : {}),
+			...(lab ? { notice: ownProject ? ATTACK_NOTICE : LAB_NOTICE } : {}),
 			profile,
 			command,
 			args,
@@ -1106,7 +1107,7 @@ export class CrossCliProcessManager {
 			...(record.request.fleet ? { fleet: record.request.fleet } : {}),
 			...(record.tier ? { tier: record.tier, tierReason: record.tierReason } : {}),
 			...(record.fallback ? { fallback: record.fallback } : {}),
-			...(record.request.repo ? { repo: record.request.repo, notice: LAB_NOTICE } : {}),
+			...(record.request.repo ? { repo: record.request.repo, notice: record.notice ?? LAB_NOTICE } : {}),
 			profile: record.request.profile,
 			harness: record.profile.harness,
 			model: record.profile.model,

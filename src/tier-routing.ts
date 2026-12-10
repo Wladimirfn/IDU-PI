@@ -1,5 +1,6 @@
+import { dirname, resolve } from "node:path";
 import { detectDataFloor, higherTier, isBelowTier, isDataTier, tierModelRefusal } from "./data-tiers.js";
-import { listDeclaredTiers, readDeclaredTier, resolveAgentProfile, resolveEffectiveFleet, type EffectiveFleetResolution } from "./fleets.js";
+import { listDeclaredTiers, projectFleet, readDeclaredTier, resolveAgentProfile, resolveEffectiveFleet, type EffectiveFleetResolution } from "./fleets.js";
 import type { DataTier } from "./types.js";
 
 export interface TierRouting {
@@ -25,8 +26,8 @@ export function routeFleetByTier(request: {
 	contextFiles?: string[];
 	/** Tier of the session being resumed, forked or extended; only read when some fleet is tiered. */
 	sessionTier?: () => DataTier | undefined;
-	/** The run sees only a public repo in the isolated lab, so `libre` is enough. */
-	isolated?: boolean;
+	/** The run lives in the isolated lab and sees only a public repo, or a copy of the user's project. */
+	isolated?: "public" | "project";
 }): TierRouting {
 	const effective = resolveEffectiveFleet({ fleet: request.fleet, workingDir: request.workingDir });
 	const fleets = listDeclaredTiers();
@@ -42,11 +43,18 @@ export function routeFleetByTier(request: {
 		throw new Error(`Nivel de datos inválido "${invalid.tier}" en ${invalid.path}. Corrígelo con: idu-pi fleet tier <flota> <critico|normal|libre>`);
 	}
 	if (request.isolated) {
+		const ownProject = request.isolated === "project";
+		const critical = !ownProject ? undefined : declared[0].tier === "critico" ? effective.fleetName : criticalPin(request.workingDir || process.cwd());
+		if (critical) {
+			throw new Error(`La flota "${critical}" es de nivel "critico" y solo acepta modelos de pago; el atacante del laboratorio usa modelos gratis, así que no puede ver este proyecto.`);
+		}
 		const libre = effective.source === "explicit" ? undefined : fleets.find((f) => f.tier === "libre");
 		return {
 			effective: libre ? resolveEffectiveFleet({ fleet: libre.name }) : effective,
-			tier: "libre",
-			reason: "solo ve un repositorio público, en contenedores aislados",
+			tier: ownProject ? "normal" : "libre",
+			reason: ownProject
+				? "ataca una copia de tu proyecto en contenedores aislados, con un modelo gratis que no entrena con tus datos"
+				: "solo ve un repositorio público, en contenedores aislados",
 		};
 	}
 	const ownTier = declared[0].tier as DataTier | undefined;
@@ -94,6 +102,18 @@ export function routeFleetByTier(request: {
 	const refusal = slotRefusal(raised, tier);
 	if (refusal) throw refused(refusal, raised.fleetName, request.profileName);
 	return { effective: raised, tier, reason: `${floor.reason}; flota "${effective.fleetName}" → "${raised.fleetName}"` };
+}
+
+/** The `critico` fleet this folder or any folder above it is pinned to. */
+function criticalPin(workingDir: string): string | undefined {
+	for (let dir = resolve(workingDir); ; dir = dirname(dir)) {
+		const pinned = projectFleet(dir);
+		if (pinned) {
+			const { tier, damaged } = readDeclaredTier(pinned.filePath);
+			if (tier === "critico" || damaged) return pinned.fleetName;
+		}
+		if (dirname(dir) === dir) return undefined;
+	}
 }
 
 function refused(refusal: string, fleet: string, slot: string): Error {
