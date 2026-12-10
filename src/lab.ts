@@ -328,12 +328,13 @@ true`;
 function readNotes(script: string, out: string): string[] {
 	const texts = [...script.matchAll(/note "([^"]+)"/g)].map(([, text]) => text.split(/\$\w+/));
 	const found = lines(out).map((line) => {
+		// Whole texts first: "instalar el proyecto" also starts like "instalar <package>".
+		const whole = texts.find(([before, after]) => after === undefined && line === `[lab] ${before}`);
+		if (whole) return whole[0];
 		for (const [before, after] of texts) {
-			if (after === undefined ? line === `[lab] ${before}` : line.startsWith(`[lab] ${before}`)) {
-				if (after === undefined) return before;
-				const name = /^[\w./-]{1,60}/.exec(line.slice(6 + before.length));
-				if (name) return `${before}${name[0]}${after}`;
-			}
+			if (after === undefined || !line.startsWith(`[lab] ${before}`)) continue;
+			const name = /^[\w./-]{1,60}/.exec(line.slice(6 + before.length));
+			if (name) return `${before}${name[0]}${after}`;
 		}
 		return "";
 	});
