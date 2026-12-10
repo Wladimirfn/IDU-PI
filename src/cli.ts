@@ -673,9 +673,12 @@ async function main(): Promise<void> {
 
 			const repoIndex = args.indexOf("--repo");
 			const repo = repoIndex !== -1 ? (args[repoIndex + 1] ?? "") : undefined;
+			const toolsIndex = args.indexOf("--tools");
+			const tools = toolsIndex !== -1 ? (args[toolsIndex + 1] ?? "") : undefined;
 
 			const flagsToFilter = new Set([
 				repoIndex, repoIndex !== -1 ? repoIndex + 1 : -1,
+				toolsIndex, toolsIndex !== -1 ? toolsIndex + 1 : -1,
 				profileIndex, profileIndex !== -1 ? profileIndex + 1 : -1,
 				fleetIndex, fleetIndex !== -1 ? fleetIndex + 1 : -1,
 				sessionIndex, sessionIndex !== -1 ? sessionIndex + 1 : -1,
@@ -707,6 +710,7 @@ async function main(): Promise<void> {
 				verbose,
 				allowEngramWrite,
 				...(repo !== undefined ? { repo } : {}),
+				...(tools !== undefined ? { tools } : {}),
 			});
 			console.log(JSON.stringify(result, null, 2));
 			break;
@@ -1665,6 +1669,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi delegate <task> --working-dir <dir> Set target working directory");
 	out("  idu-pi delegate <task> --timeout <ms>      Set timeout in milliseconds");
 	out("  idu-pi delegate <task> --repo <url>        Download a public repo and run it in isolated Docker containers (free models, no access to your PC)");
+	out("  idu-pi delegate <task> --repo <url> --tools <a,b>   Add Debian packages to that lab (e.g. ffmpeg,chromium)");
 	out("  idu-pi lab [status | clean [--image]]      Isolated lab: labs in use; clean removes leftovers of finished runs");
 	out("  idu-pi video studio [--project <dir>]      Open engine Studio (HyperFrames, Remotion, Blender)");
 	out("  idu-pi video probe [--project <dir>]       Inspect multi-engine toolchain (ffmpeg, blender, remotion, manim)");

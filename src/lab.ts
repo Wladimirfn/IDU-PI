@@ -29,7 +29,10 @@ const IMAGE_LABEL = "idu-lab-image";
 
 const REPO_HOSTS = ["github.com", "gitlab.com", "codeberg.org"];
 /** Reachable while the repo downloads; gone before any of its code runs. */
-const DOWNLOAD_HOSTS = [...REPO_HOSTS, "registry.npmjs.org", "pypi.org", "files.pythonhosted.org"];
+const DOWNLOAD_HOSTS = [
+	...REPO_HOSTS, "registry.npmjs.org", "pypi.org", "files.pythonhosted.org",
+	"proxy.golang.org", "sum.golang.org", "index.crates.io", "static.crates.io",
+];
 const MODEL_HOSTS = ["opencode.ai", "models.opencode.ai"];
 
 /** Tunnels HTTPS to the hosts in ALLOW. A refused or broken tunnel must never take the proxy down. */
@@ -61,11 +64,13 @@ server.listen(Number(process.env.PORT ?? 8080), () => console.log("listening " +
 export const EXEC_SCRIPT = `import http from "node:http";
 import { spawn } from "node:child_process";
 const KEEP = 30000;
+// Nothing can be downloaded here; without this a package manager retries for minutes.
+const env = { ...process.env, npm_config_offline: "true", pnpm_config_offline: "true", npm_config_verify_deps_before_run: "false", pnpm_config_verify_deps_before_run: "false", PIP_NO_INDEX: "1", PIP_FIND_LINKS: "/home/node/wheels", GOPROXY: "off", CARGO_NET_OFFLINE: "true" };
 http.createServer((req, res) => {
   let command = "";
   req.on("data", (d) => (command += d));
   req.on("end", () => {
-    const child = spawn("bash", ["-c", command], { cwd: "/work", stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn("bash", ["-c", command], { cwd: "/work", env, stdio: ["ignore", "pipe", "pipe"] });
     let out = "", cut = false;
     const add = (d) => { out += d; if (out.length > KEEP) { out = out.slice(-KEEP); cut = true; } };
     child.stdout.on("data", add);
@@ -121,6 +126,9 @@ def pyproject():
     project = data.get("project", {})
     add(data.get("build-system", {}).get("requires"))
     add(project.get("dependencies"))
+    poetry = data.get("tool", {}).get("poetry", {})
+    for table in (poetry, *(poetry.get("group", {}).get(name, {}) for name in GROUPS)):
+        add([name for name in table.get("dependencies", {}) if name != "python"])
     for groups in (project.get("optional-dependencies", {}), data.get("dependency-groups", {})):
         for name in GROUPS:
             add(groups.get(name))
@@ -147,58 +155,253 @@ def setup_py():
                 add([item.value for item in value.elts if isinstance(item, ast.Constant)])
 
 
+failed = False
 for step in (lambda: requirements("requirements.txt", set()), pyproject, setup_cfg, setup_py):
     try:
         step()
-    except Exception as error:
-        print("[lab] " + type(error).__name__ + " al leer las dependencias de Python", file=sys.stderr)
+    except Exception:
+        failed = True
 if read("pyproject.toml") or read("setup.py"):
     add(["setuptools", "wheel"])
 print("\n".join(found))
+sys.exit(failed)
+`;
+
+/**
+ * Lists the npm packages a pnpm lock file names for this machine. pnpm itself
+ * must not read the repo while the exit is open: its settings can load a
+ * program (`pnpmfile`), so it only gets plain `name@version` words.
+ */
+export const PNPM_READER = String.raw`import { readFileSync } from "node:fs";
+const found = new Set();
+let inside = false, name = null;
+const keep = () => { if (name) found.add(name); name = null; };
+for (const line of readFileSync(process.argv[2], "utf8").split(/\r?\n/)) {
+  if (/^\S/.test(line)) { keep(); inside = line === "packages:"; continue; }
+  if (!inside) continue;
+  if (/^  \S/.test(line)) { keep(); name = /^  '?((?:@[\w.-]+\/)?\w[\w.-]*@\d[\w.+-]*)'?:$/.exec(line)?.[1] ?? null; continue; }
+  const only = /^    (os|cpu|libc): \[(.*)\]$/.exec(line);
+  if (!only) continue;
+  const here = { os: "linux", cpu: process.arch, libc: "glibc" }[only[1]];
+  const values = only[2].split(",").map((v) => v.trim().replace(/'/g, ""));
+  const fits = values.every((v) => v.startsWith("!")) ? !values.includes("!" + here) : values.includes(here);
+  if (!fits) name = null;
+}
+keep();
+console.log([...found].join("\n"));
+`;
+
+/** Fetches the source package of a requirement that has no wheel, without building it. */
+export const SDIST_FETCHER = String.raw`import json, re, sys, urllib.request
+from pip._vendor.packaging.requirements import Requirement
+from pip._vendor.packaging.version import InvalidVersion, Version
+
+need = Requirement(sys.argv[1])
+with urllib.request.urlopen("https://pypi.org/pypi/" + need.name + "/json") as answer:
+    releases = json.load(answer)["releases"]
+best = None
+for text, files in releases.items():
+    try:
+        version = Version(text)
+    except InvalidVersion:
+        continue
+    source = next((f for f in files if f["packagetype"] == "sdist" and not f["yanked"]), None)
+    if source and need.specifier.contains(version) and (best is None or version > best[0]):
+        best = (version, source)
+if best is None or not re.fullmatch(r"[\w.+-]+", best[1]["filename"]):
+    sys.exit(1)
+urllib.request.urlretrieve(best[1]["url"], "/home/node/wheels/" + best[1]["filename"])
+`;
+
+/**
+ * Turns a `Cargo.lock` into a manifest that names the same crates. Cargo reads
+ * a repo's `.cargo/config.toml`, which can name programs to run, so it only
+ * ever sees this copy while the exit is open.
+ */
+export const CARGO_READER = String.raw`import sys, tomllib
+
+with open(sys.argv[1], "rb") as handle:
+    packages = tomllib.load(handle).get("package", [])
+print('[package]\nname = "lab"\nversion = "0.0.0"\nedition = "2021"\n[lib]\npath = "lib.rs"\n[dependencies]')
+for number, item in enumerate(packages):
+    name, version = str(item.get("name")), str(item.get("version"))
+    if item.get("source", "").endswith("github.com/rust-lang/crates.io-index") and all(c.isalnum() or c in "-_.+" for c in name + version):
+        print(f'd{number} = {{ package = "{name}", version = "={version}" }}')
+`;
+
+/**
+ * Notes leave through their own channel and everything else a tool prints is
+ * dropped. The channel only avoids noise: repo code that runs while installing
+ * can still write to it, so `readNotes` decides what reaches the agent.
+ */
+const NOTES = `exec 3>&1 > /dev/null 2>&1
+note() { echo "[lab] $1" >&3; }
+`;
+
+/** Lists the folders that hold a file: the root alone when it is there, else up to ten below it. */
+const FOLDERS = `folders() {
+  if [ -n "$(find /work -maxdepth 1 -name "$1" -type f)" ]; then echo /work; return; fi
+  find /work -mindepth 2 -maxdepth 3 -name "$1" -type f -not -path '*/node_modules/*' -printf '%h\\n' | sort | head -n 10
+}
 `;
 
 /**
  * Runs while the download exit is open, so it must never execute anything from
  * the repo. `.npmrc` can name the program npm uses as `git`, and pip runs the
- * build of any source package, so one is set aside and the other only gets wheels.
+ * build of any source package, so the first is set aside and the second only
+ * gets files it does not open.
  */
-export const DOWNLOAD_SCRIPT = `cd /work
-if [ -f package.json ]; then
-  if [ -e .npmrc ] || [ -L .npmrc ]; then mv .npmrc /home/node/repo-npmrc; fi
-  npm install --ignore-scripts --no-audit --no-fund || npm install --ignore-scripts --no-audit --no-fund --legacy-peer-deps || echo "[lab] npm no pudo instalar las dependencias"
-  if [ -e /home/node/repo-npmrc ] || [ -L /home/node/repo-npmrc ]; then mv /home/node/repo-npmrc .npmrc; fi
+export const DOWNLOAD_SCRIPT = `${NOTES}${FOLDERS}
+if [ -f /work/.gitmodules ]; then
+  GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 git -C /work submodule update -q --init --depth 1 < /dev/null || note "no pude descargar todos los submódulos"
 fi
+rename() { find /work -name "$1" -prune -print0 | while IFS= read -r -d '' file; do mv "$file" "$(dirname "$file")/$2"; done; }
+rename .npmrc .npmrc.lab-aside
+# Checked, not assumed: an .npmrc left in place would run a program of the repo's choice.
+if [ -n "$(find /work -name .npmrc)" ]; then note "no pude apartar los .npmrc, así que no descargué ninguna dependencia"; exit 0; fi
+mkdir /home/node/empty /home/node/wheels
+if [ -f /work/pnpm-lock.yaml ]; then echo /work; else folders package.json; fi | while IFS= read -r dir; do
+  cd "$dir" || continue
+  if [ -f pnpm-lock.yaml ]; then
+    node /opt/lab/pnpm-list.mjs "$dir/pnpm-lock.yaml" > /home/node/pnpm.txt
+    cd /home/node/empty
+    xargs -r -n 150 pnpm store add < /home/node/pnpm.txt || note "pnpm no pudo descargar todas las dependencias"
+  else
+    npm install --ignore-scripts --no-audit --no-fund < /dev/null || npm install --ignore-scripts --no-audit --no-fund --legacy-peer-deps < /dev/null || note "npm no pudo instalar las dependencias"
+  fi
+done
+rename .npmrc.lab-aside .npmrc
+
 cd /home/node
-mkdir wheels
-python3 -I /opt/lab/deps.py /work > wanted.txt
+for file in requirements.txt pyproject.toml setup.py; do folders "$file"; done | sort -u | while IFS= read -r dir; do
+  python3 -I /opt/lab/deps.py "$dir" || note "no pude leer todas las dependencias de Python"
+done | sort -u > wanted.txt
 fetch() { pip download -q --only-binary :all: -d wheels "$@"; }
 if [ -s wanted.txt ]; then
   if fetch -r wanted.txt; then cp wanted.txt ready.txt; else
+    fetch setuptools wheel
     while IFS= read -r item; do
-      if fetch "$item" < /dev/null; then echo "$item" >> ready.txt; else echo "[lab] sin paquete listo para $item"; fi
+      if fetch "$item" < /dev/null || python -I /opt/lab/sdist.py "$item"; then echo "$item" >> ready.txt; else note "no encontré el paquete de Python $item"; fi
     done < wanted.txt
   fi
 fi
+
+if command -v go > /dev/null; then folders go.mod | while IFS= read -r dir; do
+  copy=$(mktemp -d)
+  cp "$dir/go.mod" "$copy/"; if [ -f "$dir/go.sum" ]; then cp "$dir/go.sum" "$copy/"; fi
+  (cd "$copy" && GOWORK=off GOPROXY=https://proxy.golang.org go mod download) || note "go no pudo descargar todas las dependencias"
+done; fi
+
+if command -v cargo > /dev/null; then
+  if [ -z "$(folders Cargo.lock)" ]; then note "el proyecto de Rust no trae Cargo.lock, así que no descargué sus dependencias"; fi
+  folders Cargo.lock | while IFS= read -r dir; do
+    copy=$(mktemp -d); touch "$copy/lib.rs"
+    # The lock file comes along because cargo only accepts withdrawn versions that a lock already names.
+    python3 -I /opt/lab/cargo.py "$dir/Cargo.lock" > "$copy/Cargo.toml"; cp "$dir/Cargo.lock" "$copy/"
+    (cd "$copy" && cargo fetch -q) || note "cargo no pudo descargar todas las dependencias"
+  done
+fi
 true`;
 
-/** Runs the repo's own Python build, so only after its way out is closed. */
-export const INSTALL_SCRIPT = `cd /home/node
-offline() { pip install -q --no-index --find-links /home/node/wheels "$@"; }
-if [ -s ready.txt ]; then offline -r ready.txt || echo "[lab] pip no pudo instalar las dependencias"; fi
-if [ -f /work/pyproject.toml ] || [ -f /work/setup.py ]; then offline -e /work || echo "[lab] pip no pudo instalar el proyecto"; fi
+/** Runs the repo's own settings and Python build, so only after its way out is closed. */
+export const INSTALL_SCRIPT = `${NOTES}${FOLDERS}
+store=$(cd /home/node/empty && pnpm store path)
+folders pnpm-lock.yaml | while IFS= read -r dir; do
+  cd "$dir" || continue
+  pnpm install --offline --frozen-lockfile --ignore-scripts --store-dir "$store" --config.minimum-release-age=0 --config.trust-policy=off < /dev/null || note "pnpm no pudo instalar las dependencias"
+done
+cd /home/node
+offline() { pip install -q --no-index --find-links /home/node/wheels "$@" < /dev/null; }
+if [ -s ready.txt ] && ! offline -r ready.txt; then
+  while IFS= read -r item; do offline "$item" || note "pip no pudo instalar $item"; done < ready.txt
+fi
+for file in pyproject.toml setup.py; do folders "$file"; done | sort -u | while IFS= read -r dir; do
+  offline -e "$dir" || note "pip no pudo instalar el proyecto"
+done
 true`;
+
+/**
+ * The notes in a script's output, rebuilt from the texts of that same script.
+ * A repo can at most repeat one of them; its own words never reach the agent.
+ * The only variable part is a plain name: a package or a language.
+ */
+function readNotes(script: string, out: string): string[] {
+	const texts = [...script.matchAll(/note "([^"]+)"/g)].map(([, text]) => text.split(/\$\w+/));
+	const found = lines(out).map((line) => {
+		// Whole texts first: "instalar el proyecto" also starts like "instalar <package>".
+		const whole = texts.find(([before, after]) => after === undefined && line === `[lab] ${before}`);
+		if (whole) return whole[0];
+		for (const [before, after] of texts) {
+			if (after === undefined || !line.startsWith(`[lab] ${before}`)) continue;
+			const name = /^[\w./-]{1,60}/.exec(line.slice(6 + before.length));
+			if (name) return `${before}${name[0]}${after}`;
+		}
+		return "";
+	});
+	return [...new Set(found)].filter(Boolean).slice(0, 30);
+}
+
+/* ---------- tools ---------- */
+
+/** Languages the base image leaves out, added when the repo uses them. */
+const KITS: Record<string, { label: string; dockerfile: string }> = {
+	go: {
+		label: "Go 1.27",
+		dockerfile: `COPY --from=golang:1.27.5 /usr/local/go /usr/local/go
+ENV GOTOOLCHAIN=local PATH=/home/node/go/bin:/usr/local/go/bin:$PATH
+`,
+	},
+	rust: {
+		label: "Rust 1.100 with cargo",
+		dockerfile: `COPY --from=rust:1.100.1-slim-bookworm /usr/local/rustup /usr/local/rustup
+COPY --from=rust:1.100.1-slim-bookworm /usr/local/cargo /usr/local/cargo
+RUN apt-get update && apt-get install -y --no-install-recommends libssl-dev pkg-config && rm -rf /var/lib/apt/lists/*
+ENV RUSTUP_HOME=/usr/local/rustup RUSTUP_TOOLCHAIN=1.100.1 PATH=/usr/local/cargo/bin:$PATH
+`,
+	},
+};
+
+/** Looks at file names only: prints the kits the repo needs, and a note for languages the lab does not prepare. */
+export const DETECT_SCRIPT = `${NOTES}${FOLDERS}
+has() { [ -n "$(folders "$1")" ]; }
+has go.mod && echo go >&3
+has Cargo.toml && echo rust >&3
+other() { if has "$1"; then note "el proyecto usa $2: el laboratorio no descarga sus dependencias"; fi; }
+other pom.xml Java/Maven; other 'build.gradle*' Java/Gradle; other composer.json PHP; other Gemfile Ruby; other '*.csproj' .NET
+true`;
+
+/** Debian package names the caller asked for; anything else could reach the image build as a command. */
+export function parseLabTools(value: string): string[] {
+	const tools = [...new Set(value.split(/[\s,]+/).filter(Boolean))].sort();
+	const bad = tools.find((tool) => !/^[a-z0-9][a-z0-9+.-]{1,60}$/.test(tool));
+	if (bad !== undefined || tools.length === 0 || tools.length > 30) {
+		throw new Error(`Herramientas inválidas${bad ? ` ("${bad}")` : ""}. Usa nombres de paquetes de Debian separados por comas, por ejemplo: ffmpeg,chromium,postgresql`);
+	}
+	return tools;
+}
 
 const DOCKERFILE = `FROM node:24-slim
 LABEL ${IMAGE_LABEL}=1
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl git procps python3-dev python3-pip python3-venv && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl git jq procps python3-dev python3-pip python3-venv sqlite3 unzip && rm -rf /var/lib/apt/lists/*
 # The package keeps spare copies of its binary in node_modules; the installed one is enough.
 RUN npm install -g @opencode/cli@2.5.1 && rm -rf /usr/local/lib/node_modules/@opencode/cli/node_modules /root/.npm && opencode --version
+RUN npm install -g pnpm@12.28.0 bun@1.4.4 && rm -rf /root/.npm && bun --version
+# A repo may ask for another pnpm version, which the lab could not download.
+ENV npm_config_manage_package_manager_versions=false pnpm_config_manage_package_manager_versions=false pnpm_config_pm_on_fail=ignore
+# Native modules compile against these headers instead of downloading them.
+ENV npm_config_nodedir=/usr/local
 COPY <<'IDU_EOF' /opt/lab/proxy.mjs
 ${PROXY_SCRIPT}IDU_EOF
 COPY <<'IDU_EOF' /opt/lab/exec.mjs
 ${EXEC_SCRIPT}IDU_EOF
+COPY <<'IDU_EOF' /opt/lab/pnpm-list.mjs
+${PNPM_READER}IDU_EOF
 COPY <<'IDU_EOF' /opt/lab/deps.py
 ${DEPS_READER}IDU_EOF
+COPY <<'IDU_EOF' /opt/lab/sdist.py
+${SDIST_FETCHER}IDU_EOF
+COPY <<'IDU_EOF' /opt/lab/cargo.py
+${CARGO_READER}IDU_EOF
 COPY --chmod=755 <<'IDU_EOF' /usr/local/bin/lab
 #!/bin/sh
 printf '%s' "$*" | curl -sS --data-binary @- http://code:7000
@@ -245,7 +448,8 @@ export function prepareLabRequest(request: DelegateRequest): DelegateRequest {
 		throw new Error("La tarea contiene una clave o credencial y el laboratorio puede usar modelos que guardan lo que ven. Quítala del texto.");
 	}
 	// 0 disables the caps: a model may work in silence for an hour.
-	return { ...request, repo, timeoutMs: 0, noRules: true, allowEngramWrite: false };
+	const tools = request.tools === undefined ? undefined : parseLabTools(request.tools).join(",");
+	return { ...request, repo, ...(tools ? { tools } : {}), timeoutMs: 0, noRules: true, allowEngramWrite: false };
 }
 
 /** Why a slot cannot run in the lab, or null. Only OpenCode's free models answer without a credential. */
@@ -305,7 +509,9 @@ export const runDocker: Docker = (args, opts = {}) =>
 export interface LabPlan {
 	runId: string;
 	repo: string;
-	/** OpenCode arguments, the prompt included. */
+	/** Extra Debian packages the caller asked for. */
+	tools?: string[];
+	/** OpenCode arguments; the prompt is the last one. */
 	agentArgs: string[];
 }
 
@@ -321,7 +527,8 @@ export async function runLab(plan: LabPlan, docker: Docker = runDocker, log: (li
 		throw new Error("Docker no está corriendo. Abre Docker Desktop y vuelve a intentar; sin Docker el laboratorio no existe.");
 	}
 	await sweepDeadLabs(docker);
-	await ensureImage(docker, log);
+	const tools = plan.tools ?? [];
+	let image = await ensureImage(docker, log, [], tools);
 
 	const name = (part: string): string => `idu-lab-${plan.runId}-${part}`;
 	const labels = ["--label", `${LAB_LABEL}=${plan.runId}`, "--label", `${HOME_LABEL}=${homeId()}`];
@@ -344,17 +551,34 @@ export async function runLab(plan: LabPlan, docker: Docker = runDocker, log: (li
 
 	try {
 		await network("code");
-		await must("No pude crear el contenedor del código", [
-			"run", "-d", "--init", "--name", name("repo"), ...locked, "--network", name("code"), "--network-alias", "code", LAB_IMAGE, "node", "/opt/lab/exec.mjs",
-		]);
+		await proxy("download", "code", DOWNLOAD_HOSTS);
+		const download = async (): Promise<void> => {
+			await must("No pude crear el contenedor del código", [
+				"run", "-d", "--init", "--name", name("repo"), ...locked, "--network", name("code"), "--network-alias", "code", image, "node", "/opt/lab/exec.mjs",
+			]);
+			await must("No pude descargar el repositorio (¿existe y es público?)", [
+				"exec", ...viaProxy, "-e", "GIT_TERMINAL_PROMPT=0", name("repo"), "git", "clone", "-q", "--depth", "1", "--", plan.repo, "/work",
+			]);
+		};
+		const problems: string[] = [];
+		const notes = (script: string, out: string): void => {
+			for (const note of readNotes(script, out)) {
+				problems.push(note);
+				log(`[lab] ${note}`);
+			}
+		};
 
 		log(`[lab] descargando ${plan.repo}`);
-		await proxy("download", "code", DOWNLOAD_HOSTS);
-		await must("No pude descargar el repositorio (¿existe y es público?)", [
-			"exec", ...viaProxy, "-e", "GIT_TERMINAL_PROMPT=0", name("repo"), "git", "clone", "-q", "--depth", "1", "--", plan.repo, "/work",
-		]);
-		const notes = (out: string): void => lines(out).filter((l) => l.startsWith("[lab]")).forEach(log);
-		notes((await docker(["exec", ...viaProxy, name("repo"), "bash", "-c", DOWNLOAD_SCRIPT])).out);
+		await download();
+		const detected = (await docker(["exec", name("repo"), "bash", "-c", DETECT_SCRIPT])).out;
+		notes(DETECT_SCRIPT, detected);
+		const kits = lines(detected).filter((line) => Object.hasOwn(KITS, line));
+		if (kits.length > 0) {
+			image = await ensureImage(docker, log, kits, tools);
+			await must("No pude cambiar el contenedor del código", ["rm", "-f", "-v", name("repo")]);
+			await download();
+		}
+		notes(DOWNLOAD_SCRIPT, (await docker(["exec", ...viaProxy, name("repo"), "bash", "-c", DOWNLOAD_SCRIPT])).out);
 
 		// From here on the repo's code may run, so its way out must be gone.
 		await must("No pude cerrar la salida de la descarga", ["rm", "-f", "-v", name("download")]);
@@ -362,12 +586,12 @@ export async function runLab(plan: LabPlan, docker: Docker = runDocker, log: (li
 		if (probe.code !== 0 || !probe.out.includes("isolated")) {
 			throw new Error(`El contenedor del código no quedó aislado, así que no ejecuté nada del repositorio: ${probe.out.slice(-300)}`);
 		}
-		notes((await docker(["exec", name("repo"), "bash", "-c", INSTALL_SCRIPT])).out);
+		notes(INSTALL_SCRIPT, (await docker(["exec", name("repo"), "bash", "-c", INSTALL_SCRIPT])).out);
 
 		await network("model");
 		await proxy("exit", "model", MODEL_HOSTS);
 		await must("No pude crear el contenedor del agente", [
-			"create", "--init", "--name", name("agent"), ...locked, "--network", name("model"), ...viaProxy, LAB_IMAGE, "opencode", ...plan.agentArgs,
+			"create", "--init", "--name", name("agent"), ...locked, "--network", name("model"), ...viaProxy, LAB_IMAGE, "opencode", ...plan.agentArgs.slice(0, -1), `${plan.agentArgs.at(-1)}${describeTools(kits, tools, problems)}`,
 		]);
 		await must("No pude unir al agente con el código", ["network", "connect", name("code"), name("agent")]);
 
@@ -398,8 +622,39 @@ const NO_EXIT_PROBE = `const net=require("net");
 const t=(h,p)=>new Promise(r=>{const s=net.connect(p,h);s.setTimeout(4000,()=>{s.destroy();r(false)});s.on("connect",()=>{s.destroy();r(true)});s.on("error",()=>r(false))});
 Promise.all([t("1.1.1.1",443),t("github.com",443),t("host.docker.internal",445),t("proxy",8080)]).then(a=>{console.log(a.some(Boolean)?"open "+a:"isolated");process.exit(a.some(Boolean)?1:0)});`;
 
-async function ensureImage(docker: Docker, log: (line: string) => void): Promise<void> {
-	if ((await docker(["image", "inspect", "--format", "ok", LAB_IMAGE])).code === 0) return;
+/** What the agent can count on, so it neither guesses nor gives up in silence. */
+function describeTools(kits: string[], tools: string[], problems: string[]): string {
+	const has = ["Node 24 with npm, pnpm, yarn and bun", "Python 3.11 with pip and pytest", "gcc, make, cmake, git, curl, jq, sqlite3", ...kits.map((kit) => KITS[kit].label), ...tools];
+	return [
+		"",
+		"",
+		`Installed on the project's machine: ${has.join("; ")}.`,
+		"Native npm modules are not compiled yet: run 'npm rebuild' or 'pnpm rebuild' in /work if something needs them.",
+		...(problems.length > 0 ? ["Problems while preparing the project:", ...problems.map((line) => `- ${line}`)] : []),
+		"If a missing program stops you, do what you can without it and end your answer with one line: MISSING TOOLS: followed by the Debian 12 package names, separated by commas. The lab can then run again with them.",
+	].join("\n");
+}
+
+/** Builds what is missing and returns the tag to use. Tools come only from Debian and the official language images. */
+async function ensureImage(docker: Docker, log: (line: string) => void, kits: string[], tools: string[]): Promise<string> {
+	const exists = async (tag: string): Promise<boolean> => (await docker(["image", "inspect", "--format", "ok", tag])).code === 0;
+	if (!(await exists(LAB_IMAGE))) await buildBaseImage(docker, log);
+	if (kits.length === 0 && tools.length === 0) return LAB_IMAGE;
+
+	const apt = tools.length > 0 ? `RUN apt-get update && apt-get install -y --no-install-recommends ${tools.join(" ")} && rm -rf /var/lib/apt/lists/*\n` : "";
+	const dockerfile = `FROM ${LAB_IMAGE}\nUSER root\n${kits.map((kit) => KITS[kit].dockerfile).join("")}${apt}USER node\n`;
+	const tag = `${LAB_IMAGE}-${createHash("sha256").update(dockerfile).digest("hex").slice(0, 12)}`;
+	if (await exists(tag)) return tag;
+	log(`[lab] agregando herramientas: ${[...kits, ...tools].join(", ")}`);
+	const built = await docker(["build", "--progress", "plain", "-t", tag, "-"], { input: dockerfile });
+	if (built.code !== 0) {
+		const unknown = [...built.out.matchAll(/Unable to locate package (\S+)/g)].map((m) => m[1]);
+		throw new Error(`No pude agregar las herramientas (${[...kits, ...tools].join(", ")}): ${unknown.length > 0 ? `Debian 12 no tiene ${[...new Set(unknown)].join(", ")}` : built.out.slice(-600)}`);
+	}
+	return tag;
+}
+
+async function buildBaseImage(docker: Docker, log: (line: string) => void): Promise<void> {
 	log("[lab] preparando la imagen del laboratorio (solo la primera vez, tarda unos minutos)");
 	const built = await docker(["build", "-q", "-t", LAB_IMAGE, "-"], { input: DOCKERFILE });
 	if (built.code !== 0) throw new Error(`No pude preparar la imagen del laboratorio: ${built.out.slice(-800)}`);
