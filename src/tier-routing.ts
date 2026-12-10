@@ -1,5 +1,4 @@
-import { existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { detectDataFloor, higherTier, isBelowTier, isDataTier, tierModelRefusal } from "./data-tiers.js";
 import { listDeclaredTiers, projectFleet, readDeclaredTier, resolveAgentProfile, resolveEffectiveFleet, type EffectiveFleetResolution } from "./fleets.js";
 import type { DataTier } from "./types.js";
@@ -105,7 +104,7 @@ export function routeFleetByTier(request: {
 	return { effective: raised, tier, reason: `${floor.reason}; flota "${effective.fleetName}" → "${raised.fleetName}"` };
 }
 
-/** The `critico` fleet this project is pinned to, also when the run starts in one of its subfolders. */
+/** The `critico` fleet this folder or any folder above it is pinned to. */
 function criticalPin(workingDir: string): string | undefined {
 	for (let dir = resolve(workingDir); ; dir = dirname(dir)) {
 		const pinned = projectFleet(dir);
@@ -113,7 +112,7 @@ function criticalPin(workingDir: string): string | undefined {
 			const { tier, damaged } = readDeclaredTier(pinned.filePath);
 			if (tier === "critico" || damaged) return pinned.fleetName;
 		}
-		if (existsSync(join(dir, ".git")) || dirname(dir) === dir) return undefined;
+		if (dirname(dir) === dir) return undefined;
 	}
 }
 

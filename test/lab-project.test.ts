@@ -44,7 +44,7 @@ function withProject(fn: (project: string, root: string) => void | Promise<void>
 }
 
 test("key files and databases stay home by name; source code about them does not", () => {
-	for (const path of [".env", "a/.env.production", "prod.env", "k.pem", "id_ed25519", "id_rsa.pub", ".npmrc", "x/credentials.json", "client_secret_1.json", "passwords.txt", "SERVICE-ACCOUNT.json", "api_keys.yaml", "secrets", "cred.json", "gcp-creds.json", ".envrc", "AuthKey_A1.p8", "a.jwk", "a.ovpn", "a.mobileprovision", "terraform.tfvars", "kubeconfig", "a.der", ".env.example.local"]) {
+	for (const path of [".env", "a/.env.production", "prod.env", "k.pem", "id_ed25519", "id_rsa.pub", ".npmrc", "x/credentials.json", "client_secret_1.json", "passwords.txt", "SERVICE-ACCOUNT.json", "api_keys.yaml", "secrets", "cred.json", "gcp-creds.json", ".envrc", "AuthKey_A1.p8", "a.jwk", "a.ovpn", "a.mobileprovision", "terraform.tfvars", "kubeconfig", "a.der", ".yarnrc.yml", ".env.example.local"]) {
 		assert.equal(heldBack(path), "key", path);
 	}
 	for (const path of ["app.db", "data/users.sqlite3", "app.db-wal", "prod.dump", "terraform.tfstate"]) assert.equal(heldBack(path), "data", path);
@@ -210,6 +210,9 @@ test("the copy needs a git project, and one pinned to critico is refused", async
 			const other = (extra: object) => () => routeFleetByTier({ task: "x", profileName: "explore-1", workingDir: project, isolated: "project", ...extra });
 			assert.throws(other({ fleet: "libre" }), /solo acepta modelos de pago/);
 			assert.throws(other({ workingDir: join(project, "src") }), /solo acepta modelos de pago/);
+			mkdirSync(join(project, "nested", "deep"), { recursive: true });
+			git(join(project, "nested"), "init", "-q");
+			assert.throws(other({ workingDir: join(project, "nested", "deep") }), /solo acepta modelos de pago/, "another repository inside it is still inside it");
 			process.env.IDU_FLEET = "libre";
 			assert.throws(route, /solo acepta modelos de pago/);
 			delete process.env.IDU_FLEET;

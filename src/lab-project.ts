@@ -11,7 +11,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { redactSecretsInText } from "./security-scan.js";
 
 /** Files whose purpose is to hold a key, whatever their content looks like. */
-const KEY_FILE_RE = /^(?:\.env(?:rc|\..+)?|.*\.(?:env|pem|der|key|p8|pfx|p12|jwks?|jks|keystore|kdbx|ppk|asc|gpg|ovpn|mobileprovision|tfvars)|kubeconfig|id_(?:rsa|dsa|ecdsa|ed25519)(?:\..+)?|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.htpasswd|auth\.json)$/i;
+const KEY_FILE_RE = /^(?:\.env(?:rc|\..+)?|.*\.(?:env|pem|der|key|p8|pfx|p12|jwks?|jks|keystore|kdbx|ppk|asc|gpg|ovpn|mobileprovision|tfvars)|kubeconfig|id_(?:rsa|dsa|ecdsa|ed25519)(?:\..+)?|\.netrc|\.npmrc|\.yarnrc(?:\.yml)?|\.pypirc|\.git-credentials|\.htpasswd|auth\.json)$/i;
 /** `credentials.ts` is source code; `credentials.json` is somebody's key. */
 const SECRET_NAME_RE = /credential|(?:^|[-_.])creds?(?:[-_.]|$)|secret|passw(?:or)?d|service[-_]?account|api[-_]?keys?/i;
 const SOURCE_RE = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|cs|php|rb|swift|c|cc|cpp|h|hpp|vue|svelte|sh|ps1|md|html|css|sql)$/i;
