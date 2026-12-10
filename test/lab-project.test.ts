@@ -192,7 +192,7 @@ test("Command Code gets its key through stdin, and only its own server is reacha
 		const plan = { runId: "IDU-ATK-3", repo: project, harness: "commandcode", agentArgs: ["-m", "x/y", "--yolo", "-p", "task"] };
 		assert.equal(await runLab({ ...plan, key: SECRET }, docker, (line) => log.push(line)), 3);
 		const agent = calls.find((c) => c.args[0] === "create" && c.args.includes("cmdc"))!.args;
-		assert.ok(agent.includes("-i") && agent.includes("--max-turns") && agent.includes("NODE_USE_ENV_PROXY=1"));
+		assert.ok(agent.includes("-i") && agent.includes("none") && agent.includes("--max-turns") && agent.includes("NODE_USE_ENV_PROXY=1"));
 		assert.match(agent.at(-1)!, /^task/);
 		const start = calls.find((c) => c.args[0] === "start" && c.args.at(-1)!.endsWith("-agent"))!;
 		assert.deepEqual([start.opts?.input, start.opts?.mask], [`${SECRET}\n`, SECRET]);

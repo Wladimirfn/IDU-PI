@@ -693,7 +693,7 @@ export async function runLab(plan: LabPlan, docker: Docker = runDocker, log: (li
 		const prompt = `${plan.agentArgs.at(-1)}${describeTools(kits, tools, problems)}`;
 		const agentArgs = [...plan.agentArgs.slice(0, -1), prompt];
 		await must("No pude crear el contenedor del agente", [
-			"create", "--init", ...(commandCode ? ["-i"] : []), "--name", name("agent"), ...locked, "--network", name("model"), ...viaProxy,
+			"create", "--init", ...(commandCode ? ["-i", "--log-driver", "none"] : []), "--name", name("agent"), ...locked, "--network", name("model"), ...viaProxy,
 			...(commandCode
 				? // Node ignores the proxy, and the CLI stops at 100 turns, unless told otherwise.
 					["-e", "NODE_USE_ENV_PROXY=1", LAB_IMAGE, "sh", "-c", READ_KEY, "cmdc", "--max-turns", "1000000", ...agentArgs]
