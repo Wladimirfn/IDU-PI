@@ -467,7 +467,7 @@ idu-pi lab                  # laboratorios en uso
 idu-pi lab clean            # borra restos de ejecuciones cortadas; --image borra también la imagen
 ```
 
-Necesita Docker corriendo (los contenedores son Linux). La primera vez prepara una imagen de unos 1,4 GB y
+Necesita Docker corriendo (los contenedores son Linux). La primera vez prepara una imagen de unos 2,1 GB y
 tarda unos minutos.
 
 - **El código y el agente van separados.** El repo corre en un contenedor sin internet, sin tu red y sin carpetas
