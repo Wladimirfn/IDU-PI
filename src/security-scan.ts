@@ -1,3 +1,4 @@
+import { safeGitEnv } from "./git-safe.js";
 import { spawnSync } from "node:child_process";
 import {
 	existsSync,
@@ -63,7 +64,7 @@ export interface CommandResult {
 export type CommandRunner = (
 	command: string,
 	args: string[],
-	options: { cwd: string; timeoutMs: number },
+	options: { cwd: string; timeoutMs: number; env?: NodeJS.ProcessEnv },
 ) => CommandResult;
 
 export interface SecurityScanOptions {
@@ -197,7 +198,7 @@ const BUILTIN_SECRET_RULES: BuiltinSecretRule[] = [
 		ruleId: "secret/ai-api-key",
 		severity: "high",
 		message: "Potential OpenAI or Anthropic API key",
-		pattern: /\b(?:sk-ant-api03-[A-Za-z0-9_-]{20,120}|sk-proj-[A-Za-z0-9_-]{20,160}|sk-[A-Za-z0-9]{32,64})\b/g,
+		pattern: /\b(?:sk-ant-api03-[A-Za-z0-9_-]{20,120}|sk-proj-[A-Za-z0-9_-]{20,160}|sk-(?=[a-z_-]*[0-9A-Z])[A-Za-z0-9_-]{20,200})\b/g,
 	},
 	{
 		ruleId: "secret/google-api-key",
@@ -214,8 +215,8 @@ const BUILTIN_SECRET_RULES: BuiltinSecretRule[] = [
 	{
 		ruleId: "secret/stripe-live-key",
 		severity: "high",
-		message: "Potential Stripe live secret or restricted key",
-		pattern: /\b(?:sk|rk)_live_[0-9A-Za-z]{20,64}\b/g,
+		message: "Potential Stripe secret or restricted key",
+		pattern: /\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{20,120}\b/g,
 	},
 	{
 		ruleId: "secret/db-url-credentials",
@@ -308,10 +309,11 @@ const TOOL_PRIORITY: Record<ScannerName, number> = {
 export function defaultCommandRunner(
 	command: string,
 	args: string[],
-	options: { cwd: string; timeoutMs: number },
+	options: { cwd: string; timeoutMs: number; env?: NodeJS.ProcessEnv },
 ): CommandResult {
 	const res = spawnSync(command, args, {
 		cwd: options.cwd,
+		env: options.env,
 		encoding: "utf8",
 		shell: false,
 		timeout: options.timeoutMs,
@@ -529,7 +531,7 @@ function collectGitDiffFiles(
 
 	const collected = new Set<string>();
 	const gitCommands: string[][] = [
-		["diff", "--name-only", "--diff-filter=ACMR"],
+		["diff", "--name-only", "--ignore-submodules=dirty", "--diff-filter=ACMR"],
 		["diff", "--cached", "--name-only", "--diff-filter=ACMR"],
 		["ls-files", "--others", "--exclude-standard"],
 	];
@@ -540,8 +542,9 @@ function collectGitDiffFiles(
 		gitCommands.push(["diff", "--name-only", "--diff-filter=ACMR", `${baseRef}...HEAD`, "--"]);
 	}
 
+	const env = safeGitEnv(cwd);
 	for (const args of gitCommands) {
-		const res = runner("git", args, { cwd, timeoutMs: PROBE_TIMEOUT_MS });
+		const res = runner("git", args, { cwd, timeoutMs: PROBE_TIMEOUT_MS, env });
 		if (res.status !== 0) continue;
 		for (const rawLine of res.stdout.split(/\r?\n/)) {
 			const rel = rawLine.trim().replace(/\\/g, "/");
@@ -876,8 +879,15 @@ function runAstGrep(
 			findings: [],
 		};
 	}
-	const hasConfig = existsSync(join(cwd, "sgconfig.yml")) || existsSync(join(cwd, "sgconfig.yaml"));
-	if (!hasConfig) {
+	const configs = ["sgconfig.yml", "sgconfig.yaml"].map((name) => join(cwd, name)).filter((path) => existsSync(path));
+	// A custom language is a native library that ast-grep loads, and here the project would choose it.
+	if (configs.some((path) => /customLanguages|libraryPath|\\[xuU]/i.test(readFileSync(path, "utf8")))) {
+		return {
+			status: { name: "ast-grep", available: true, executed: false, findingsCount: 0, note: "sgconfig.yml loads a native library from the project" },
+			findings: [],
+		};
+	}
+	if (configs.length === 0) {
 		return {
 			status: {
 				name: "ast-grep",

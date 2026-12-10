@@ -102,6 +102,25 @@ depend on, and not more than that.
 - **Job Objects.** Not isolation. Microsoft documents that processes created
   through `Win32_Process.Create` do not inherit the requesting job.
 
+## Working inside a project you do not trust
+
+idu-pi reads the project it is pointed at, so the project must not decide what
+runs or where a key goes.
+
+- `.idu/profiles.json` may choose among known CLIs, never name a program. Only
+  `clis` in `~/.idu/config.json` adds one.
+- idu-pi's own git commands ignore the file monitor, hooks, filters, signature
+  program and downloads set in the project. The user's global filters, such as
+  Git LFS, still work. Uncommitted changes inside a submodule are not listed.
+- On Windows a program in the project's folder never replaces one of the PATH.
+- A project's `.env` may point arbitration at a local server only. Set a remote
+  one in `~/.idu/.env`, `~/.idu/config.json` or the environment.
+- ast-grep is skipped when `sgconfig.yml` would load a native library.
+
+This covers what idu-pi runs by itself. **A worker is another program:** it reads
+the project's instructions and may run its git, scripts and tools. For code you do
+not know, use the lab: `idu-pi delegate "..." --repo <url>`.
+
 ## Retired config keys
 
 `oneOrchestratorRule` is no longer read. Both keys were switches that disabled
@@ -144,3 +163,4 @@ with a loud failure mode, and this file is the honest description of it.
   a future "fix" has to confront it instead of quietly re-closing the door.
 - `src/process-manager.ts` — the CLI guard.
 - `src/mcp-server.ts` — the MCP catalogue filter. Same predicate, same limits.
+- `src/git-safe.ts`, `test/untrusted-project.test.ts` — the rules for untrusted projects.

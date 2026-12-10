@@ -1,3 +1,4 @@
+import { matchGlob } from "./glob.js";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -41,39 +42,13 @@ export interface ProjectChecksEvaluation {
 
 const SAFE_SCRIPT_KEY_RE = /^[a-zA-Z0-9:._-]+$/;
 
-function globToRegExp(pattern: string): RegExp {
-	let re = "^";
-	for (let i = 0; i < pattern.length; i++) {
-		const ch = pattern[i];
-		if (ch === "*") {
-			if (pattern[i + 1] === "*") {
-				if (pattern[i + 2] === "/") {
-					re += "(?:.*/)?";
-					i += 2;
-				} else {
-					re += ".*";
-					i += 1;
-				}
-			} else {
-				re += "[^/]*";
-			}
-		} else if (ch === "?") {
-			re += "[^/]";
-		} else {
-			re += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-		}
-	}
-	re += "$";
-	return new RegExp(re);
-}
-
 function matchesPattern(filePath: string, pattern: string): boolean {
 	const normFile = filePath.replace(/\\/g, "/").replace(/^\.\//, "");
 	const normPattern = pattern.replace(/\\/g, "/").replace(/^\.\//, "");
 	if (!normFile || !normPattern) return false;
 	if (normFile === normPattern) return true;
 	if (normPattern.includes("*") || normPattern.includes("?")) {
-		return globToRegExp(normPattern).test(normFile);
+		return matchGlob(normFile, normPattern);
 	}
 	const dirPrefix = normPattern.endsWith("/") ? normPattern : `${normPattern}/`;
 	return normFile.startsWith(dirPrefix);

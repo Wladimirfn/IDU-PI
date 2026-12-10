@@ -1,4 +1,5 @@
-import { execSync } from "node:child_process";
+import { safeGitEnv } from "./git-safe.js";
+import { execFileSync } from "node:child_process";
 import { arbitrateAndRecord } from "./arbitration-run.js";
 import { looksLikeHighRiskMitigation, normalizeThreshold } from "./arbitration.js";
 import { getIduHome, IDU_HOME } from "./config.js";
@@ -130,8 +131,8 @@ export async function handleStatus(args: HandlerArgs): Promise<unknown> {
 	let branch = "unknown";
 	let dirtyFiles: string[] = [];
 	try {
-		branch = execSync("git rev-parse --abbrev-ref HEAD", { cwd, encoding: "utf8", windowsHide: true }).trim();
-		const statusOut = execSync("git status --porcelain", { cwd, encoding: "utf8", windowsHide: true }).trim();
+		branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, encoding: "utf8", windowsHide: true }).trim();
+		const statusOut = execFileSync("git", ["status", "--porcelain", "--ignore-submodules=dirty"], { cwd, env: safeGitEnv(cwd), encoding: "utf8", windowsHide: true }).trim();
 		dirtyFiles = statusOut ? statusOut.split("\n").map((l) => l.trim()) : [];
 	} catch {
 		// Git unavailable or not initialized

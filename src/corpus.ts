@@ -109,6 +109,7 @@ export function compareConformanceOutcome(
 export function captureRunToConformanceFixture(opts: CaptureFixtureOptions): CaptureFixtureResult {
 	const iduHome = opts.iduHome ?? getIduHome();
 	const fixturesDir = opts.fixturesDir ?? DEFAULT_FIXTURES_DIR;
+	if (!/^\w[\w.-]*$/.test(opts.runId)) throw new Error(`Run ID inválido: "${opts.runId}"`);
 	const sessionPath = join(iduHome, "sessions", `${opts.runId}.json`);
 	if (!existsSync(sessionPath)) {
 		throw new Error(`Session record not found for runId "${opts.runId}" at ${sessionPath}`);

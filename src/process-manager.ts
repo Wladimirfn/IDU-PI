@@ -105,11 +105,13 @@ export function writeSessionRecordAtomic(sessionPath: string, record: RunRecord)
 	writeJsonAtomic(sessionPath, sanitizeRunRecordForDisk(record));
 }
 
-function generateRunId(profile: string): string {
+/** The profile's name goes into file names, and a project may choose it. */
+export function generateRunId(profile: string): string {
 	const now = new Date();
 	const datePart = now.toISOString().replace(/[-:T]/g, "").slice(0, 14);
 	const rand = Math.random().toString(36).slice(2, 6);
-	return `IDU-${datePart}-${profile}-${rand}`;
+	const slug = profile.replace(/[^A-Za-z0-9_-]+/g, "_").slice(0, 64);
+	return `IDU-${datePart}-${slug}-${rand}`;
 }
 
 function isPathInsideDir(dirPath: string, targetPath: string): boolean {
@@ -140,7 +142,7 @@ function resolveSafeSessionPath(runId: string): string | null {
 	return candidate;
 }
 
-function isSafeLogPath(logPath: string): boolean {
+export function isSafeLogPath(logPath: string): boolean {
 	if (typeof logPath !== "string" || !logPath.trim() || logPath.includes("\0")) return false;
 	const allowedRoots = [IDU_LOGS_DIR, IDU_SESSIONS_DIR, IDU_HOME].map((dir) => resolve(dir));
 	const target = resolve(logPath);

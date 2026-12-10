@@ -5,6 +5,7 @@
  * free model will read the copy: files that hold keys or data are left out and
  * secrets inside the rest are masked. The project folder is only read.
  */
+import { safeGitEnv } from "./git-safe.js";
 import { spawnSync } from "node:child_process";
 import { lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
@@ -30,7 +31,7 @@ export function heldBack(path: string): "key" | "data" | null {
 }
 
 function git(root: string, args: string[]): string | null {
-	const run = spawnSync("git", ["-C", root, "-c", "core.fsmonitor=false", ...args], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, windowsHide: true });
+	const run = spawnSync("git", ["-C", root, ...args], { env: safeGitEnv(root), encoding: "utf8", maxBuffer: 256 * 1024 * 1024, windowsHide: true });
 	return run.status === 0 ? run.stdout : null;
 }
 

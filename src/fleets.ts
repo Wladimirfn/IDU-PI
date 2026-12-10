@@ -9,7 +9,7 @@ import {
 } from "./config-defaults.js";
 import { writeJsonAtomic } from "./json-file.js";
 import { stripEffortVariantSuffix } from "./effort.js";
-import { canonicalHarnessName } from "./session-policy.js";
+import { canonicalHarnessName, SUPPORTED_HARNESSES } from "./session-policy.js";
 import { isDataTier, tierModelRefusal } from "./data-tiers.js";
 import { readPingEvidence } from "./harness-ping-cache.js";
 import type {
@@ -191,18 +191,7 @@ const REVERSE_AGENT_ALIASES: Record<string, string[]> = Object.entries(LEGACY_AG
 	{} as Record<string, string[]>,
 );
 
-export const ALL_SUPPORTED_HARNESSES = [
-	"pi",
-	"gentle-shell",
-	"opencode",
-	"mcode",
-	"kimi",
-	"qwen",
-	"commandcode",
-	"codex",
-	"claude",
-	"antigravity",
-] as const;
+export const ALL_SUPPORTED_HARNESSES = SUPPORTED_HARNESSES;
 
 export function getIduFleetsDir(): string {
 	return join(getIduHome(), "fleets");

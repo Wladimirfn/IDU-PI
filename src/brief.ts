@@ -1,3 +1,4 @@
+import { safeGitEnv } from "./git-safe.js";
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -72,6 +73,7 @@ function runBoundedGit(cwd: string, args: string[], timeoutMs = 1500): string | 
 	try {
 		const out = execFileSync("git", args, {
 			cwd,
+			env: safeGitEnv(cwd),
 			encoding: "utf8",
 			timeout: timeoutMs,
 			stdio: ["ignore", "pipe", "ignore"],
@@ -126,14 +128,14 @@ export function collectBoundedGitContext(
 		if (attachedCommits >= 2) break;
 		const objType = runBoundedGit(cwd, ["cat-file", "-t", ref]);
 		if (objType !== "commit") continue;
-		const statOut = runBoundedGit(cwd, ["show", "--stat", "--no-color", "--format=medium", ref]);
+		const statOut = runBoundedGit(cwd, ["show", "--no-textconv", "--no-ext-diff", "--stat", "--no-color", "--format=medium", ref]);
 		if (!statOut) continue;
 		const clippedStat = statOut.split(/\r?\n/).slice(0, 24).join("\n");
 		sections.push(`- Commit ${ref} (--stat):\n${clippedStat}`);
 
 		// Include compact hunk line headers (`@@ -a,b +c,d @@`) without diff body
 		// so read-only workers can jump directly to changed line windows.
-		const unifiedOut = runBoundedGit(cwd, ["show", "--unified=0", "--no-color", "--format=", ref]);
+		const unifiedOut = runBoundedGit(cwd, ["show", "--no-textconv", "--no-ext-diff", "--unified=0", "--no-color", "--format=", ref]);
 		if (unifiedOut) {
 			const hunks = extractCompactHunkHeaders(unifiedOut, 40);
 			if (hunks.length > 0) {
