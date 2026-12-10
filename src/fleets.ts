@@ -508,14 +508,15 @@ export function resolveAgentProfile<T>(
 	profiles: Record<string, T>,
 	requestedName: string,
 ): { resolvedName: string; profile: T; aliasedFrom?: string } | null {
-	if (profiles[requestedName]) {
+	// `constructor` and the like exist on every object, but they are not slots.
+	if (Object.hasOwn(profiles, requestedName) && profiles[requestedName]) {
 		return { resolvedName: requestedName, profile: profiles[requestedName] };
 	}
-	const canonical = LEGACY_AGENT_ALIASES[requestedName];
+	const canonical = Object.hasOwn(LEGACY_AGENT_ALIASES, requestedName) ? LEGACY_AGENT_ALIASES[requestedName] : undefined;
 	if (canonical && profiles[canonical]) {
 		return { resolvedName: canonical, profile: profiles[canonical], aliasedFrom: requestedName };
 	}
-	const reverseCandidates = REVERSE_AGENT_ALIASES[requestedName] ?? [];
+	const reverseCandidates = Object.hasOwn(REVERSE_AGENT_ALIASES, requestedName) ? REVERSE_AGENT_ALIASES[requestedName] : [];
 	for (const legacyKey of reverseCandidates) {
 		if (profiles[legacyKey]) {
 			return { resolvedName: legacyKey, profile: profiles[legacyKey], aliasedFrom: requestedName };

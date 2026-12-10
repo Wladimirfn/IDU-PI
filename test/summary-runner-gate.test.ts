@@ -218,3 +218,21 @@ test("a short final answer is the result; only a bare acknowledgement yields to 
 	assert.equal(run("OK"), "OK");
 	assert.equal(run("Done.", "OK"), "OK");
 });
+
+// A free model answered nothing and the run was reported as completed, with its own prompt as the result.
+test("an answer with no text is empty however long the prompt in the log header is", () => {
+	const log = (task: string, ...body: string[]): string =>
+		[
+			"=== IDU RUN START: IDU-1 ===", "Time: now", "Session: s (Parent: none)", "Harness: opencode", `Command: opencode run ${task}`,
+			"WorkingDir: C:\\p", "Runner PID: 1", "===========================================", "", ...body, "", "=== PROCESS CLOSED WITH CODE 0 ===", "",
+		].join("\n");
+	const events = ['{"type":"step_start","part":{}}', '{"type":"step_finish","part":{"reason":"stop","tokens":{"output":0}}}'];
+	const long = Array.from({ length: 30 }, (_, i) => `line ${i}`).join("\n");
+	for (const raw of [log("short", ...events), log(long, ...events), log(`${long}\n${"=".repeat(40)}\nmore`, ...events), log(long, "[lab] copia aislada", ...events), log(long)]) {
+		const out = extractSummaryOutcome(raw, "opencode");
+		assert.deepEqual([out.emptyOutput, out.summary, out.anomalyCode], [true, "", "EMPTY_TERMINAL_RESULT"]);
+	}
+	assert.equal(extractSummaryOutcome(log(long, "Plain answer"), "opencode").summary, "Plain answer");
+	// Why the lab could not start is the only explanation the user gets.
+	assert.match(extractSummaryOutcome(log(long, "[lab] No pude copiar el proyecto"), "opencode").summary, /No pude copiar/);
+});

@@ -428,13 +428,16 @@ export function extractSummaryOutcome(
 		}
 	} else {
 		// Plain-text fallback: strip wrapper header and footer markers
+		// The header carries the whole prompt, which can be long; "Runner PID" is its last line.
 		const cleaned = trimmed
+			.replace(/^=== IDU RUN START:[\s\S]*?\nRunner PID: [^\r\n]*\r?\n={20,}(?:[\r\n]+|$)/, "")
 			.replace(/^=== IDU RUN START:[^=]+===\s*[\r\n]+(?:[^\r\n]+[\r\n]+){1,6}={20,}[\r\n]+/i, "")
-			.replace(/[\r\n]+=== PROCESS (?:CLOSED|EXITED|ERROR)[^\r\n]*===[\r\n]*$/i, "")
+			.replace(/(?:^|[\r\n]+)=== PROCESS (?:CLOSED|EXITED|ERROR)[^\r\n]*===[\r\n]*$/i, "")
 			.trim();
 
 		// If the harness is cmdc/commandcode, or output is an unparsed NDJSON stream, never leak raw NDJSON
-		const looksLikeNdjson = cleaned.startsWith("{") && cleaned.endsWith("}") && cleaned.includes("\n{");
+		const events = cleaned.replace(/^(?:\[lab\][^\n]*\n)+/, "");
+		const looksLikeNdjson = events.startsWith("{") && events.endsWith("}") && events.includes("\n{");
 		const looksLikeSingleJson = cleaned.startsWith("{") && cleaned.endsWith("}");
 		if (!looksLikeNdjson && !(isCmdc && looksLikeSingleJson)) {
 			summary = isCmdc ? "" : cleaned;
