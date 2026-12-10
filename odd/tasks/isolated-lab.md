@@ -21,7 +21,7 @@ Out of scope (assumption): paid models in the lab (they need a credential; stage
 - T1 S2-S5 `src/lab.ts` and `src/lab-runner.ts`, with tests. Route: inline. Status: done.
 - T2 S1,S5-S7 `delegate()`, tier routing, runner cleanup, CLI and MCP `repo`, `idu-pi lab`. Route: inline. Status: done.
 - T3 S8 README, help, protocol skill. Route: inline. Status: done.
-- T4 Real end-to-end run, then independent verification (Risk: item 2, sandbox; item 5, Docker). Route: idu_delegate, non-Claude slot. Status: pending.
+- T4 Real end-to-end run, then independent verification (Risk: item 2, sandbox; item 5, Docker). Route: idu_delegate, non-Claude slot. Status: done (fa0945e).
 
 ## Log
 
@@ -31,3 +31,4 @@ Out of scope (assumption): paid models in the lab (they need a credential; stage
 - L4 (2026-12-10) Independent verification of 80fb950 (audit-5, run IDU-20261210122050-audit-5-wn0g): S1, S2, S4, S5, S6, S8 pass. Two blockers reproduced: (1) S3, pip ran the repo's `setup.py` while the download exit was open and it reached PyPI; (2) S7, `status` and the `worker_completed` notification carried result text without the notice.
 - L5 Fix batch. While the exit is open nothing from the repo runs: Python requirements are read statically, only plain names pass and only wheels are fetched; the repo's own build runs offline after the exit is proven closed. Also found here: a repo's `.npmrc` can set `git=<program>` and npm runs it for a git dependency even with `--ignore-scripts` (reproduced), so that file is set aside during the download. The notice now lives on the run record. Also fixed: the download could start before its proxy listened (seen in a real run). Image moved to `node:24-slim`, 4.5 GB to 1.45 GB.
 - L6 Evidence: a hostile repo combining `.npmrc` git, npm scripts, `setup.py`, `-e .`, `./sub` and a `file://` requirement ran nothing with the exit open. Real labs: is-number 111 pass, markupsafe 79 pass, records reports that `docopt` is missing. Known limit: Python packages published only as source are not installed.
+- L7 (2026-12-10) Limited recheck of fa0945e (audit-5, run IDU-20261210124825-audit-5-15oy): pass on all four items, no blocker reproduced, nothing left in Docker but the image. Suite: 691 pass, 0 fail, 1 skipped. Pending: the user's decision on PR and merge.
