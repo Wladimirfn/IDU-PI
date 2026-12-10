@@ -33,6 +33,7 @@ import {
 	renameFleet,
 	resolveAgentProfile,
 	resolveDelegationSlot,
+	slotsNamed,
 	resolveEffectiveFleet,
 	unbindProjectFleet,
 	upsertFleetAgent,
@@ -1002,5 +1003,7 @@ test("a role name is enough to delegate, and never hides a real slot or edits on
 	assert.equal(resolveDelegationSlot(profiles, "audit-10")?.resolvedName, "audit-10");
 	assert.equal(resolveDelegationSlot({ ...profiles, audit: 7 }, "audit")?.resolvedName, "audit", "a slot with that exact name wins");
 	for (const name of ["arch", "audit-", "aud", "constructor", "audit-3", ""]) assert.equal(resolveDelegationSlot(profiles, name), null, name);
+	assert.deepEqual(slotsNamed(profiles, "audit"), ["audit-2", "audit-10"], "an audit can try the next one");
+	assert.deepEqual([slotsNamed(profiles, "work-3"), slotsNamed(profiles, "nobody")], [["work-mimo"], []]);
 	assert.equal(resolveAgentProfile(profiles, "audit"), null, "set-agent still needs the exact slot");
 });

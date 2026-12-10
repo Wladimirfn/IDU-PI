@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { resolveAgentProfile } from "./fleets.js";
+import { resolveAgentProfile, slotsNamed } from "./fleets.js";
 
 /* Auditoría artística independiente de un proyecto de video.
 
@@ -519,7 +519,7 @@ export async function runVideoAuditCore(
 	}
 
 	const authorHarness = normalizeHarness(author);
-	const candidates = profileFlag ? [profileFlag] : options.auditProfiles;
+	const candidates = profileFlag ? slotsNamed(options.profiles, profileFlag) : options.auditProfiles;
 	let profileName: string | undefined;
 	for (const candidate of candidates) {
 		const resolved = resolveAgentProfile(options.profiles, candidate);
@@ -529,7 +529,7 @@ export async function runVideoAuditCore(
 		}
 	}
 	if (!profileName) {
-		const flagResolved = profileFlag ? resolveAgentProfile(options.profiles, profileFlag) : null;
+		const flagResolved = candidates.length > 0;
 		error(
 			profileFlag
 				? flagResolved

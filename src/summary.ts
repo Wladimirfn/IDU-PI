@@ -246,7 +246,11 @@ export function extractSummaryOutcome(
 		};
 	}
 
-	const trimmed = sanitizedStdout.trim();
+	// The log header carries the whole prompt, which can be long and can quote a worker's events.
+	const trimmed = sanitizedStdout
+		.trim()
+		.replace(/^=== IDU RUN START:[\s\S]*?\nRunner PID: [^\r\n]*\r?\n={20,}(?:[\r\n]+|$)/, "")
+		.replace(/^=== IDU RUN START:[^=]+===\s*[\r\n]+(?:[^\r\n]+[\r\n]+){1,6}={20,}[\r\n]+/i, "");
 
 	// Try parsing NDJSON lines (OpenCode / Claude stream-json / Command Code json / Pi json / mcode stream-json / kimi stream-json)
 	const lines = trimmed.split("\n");
@@ -464,11 +468,8 @@ export function extractSummaryOutcome(
 			summary = withPriorStructuredDeliverable(lastMeaningful, nonEmpty, sawExitPlanDenial);
 		}
 	} else {
-		// Plain-text fallback: strip wrapper header and footer markers
-		// The header carries the whole prompt, which can be long; "Runner PID" is its last line.
+		// Plain-text fallback: strip the footer marker
 		const cleaned = trimmed
-			.replace(/^=== IDU RUN START:[\s\S]*?\nRunner PID: [^\r\n]*\r?\n={20,}(?:[\r\n]+|$)/, "")
-			.replace(/^=== IDU RUN START:[^=]+===\s*[\r\n]+(?:[^\r\n]+[\r\n]+){1,6}={20,}[\r\n]+/i, "")
 			.replace(/(?:^|[\r\n]+)=== PROCESS (?:CLOSED|EXITED|ERROR)[^\r\n]*===[\r\n]*$/i, "")
 			.trim();
 

@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveAgentProfile } from "./fleets.js";
+import { resolveAgentProfile, slotsNamed } from "./fleets.js";
 import {
 	AUDIT_DIR,
 	type AuditDelegateRequest,
@@ -553,7 +553,7 @@ export async function runWebAuditCore(
 	}
 
 	const authorHarness = normalizeHarness(brief.author);
-	const candidates = options.profile ? [options.profile] : deps.auditProfiles;
+	const candidates = options.profile ? slotsNamed(deps.profiles, options.profile) : deps.auditProfiles;
 	let profileName: string | undefined;
 	for (const candidate of candidates) {
 		const resolved = resolveAgentProfile(deps.profiles, candidate);

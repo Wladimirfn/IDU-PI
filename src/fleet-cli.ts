@@ -502,7 +502,8 @@ export async function runFleetCli(args: string[]): Promise<void> {
 				{ harness: formatted.harness, provider: formatted.provider, model: formatted.model, effort: asked } as IduProfile,
 				{ command: cfg.clis.opencode?.command ?? "opencode", cwd: process.cwd() },
 			);
-			const saveEffort = fitted.profile.effort;
+			// Without a note the effort stays as asked; each run translates it.
+			const saveEffort = fitted.note ? fitted.profile.effort : asked;
 			if (fitted.note) {
 				formatted.model = fitted.profile.model ?? formatted.model;
 				console.error(`Aviso: ${fitted.note}.`);

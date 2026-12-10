@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { fitOpenCodeEffort, openCodeEfforts, parseOpenCodeModels } from "../src/opencode-efforts.js";
 
 const model = (providerID: string, id: string, ...variants: string[]) => ({ providerID, id, variants: variants.map((v) => ({ id: v })), headers: { "x-org": "private-org" } });
-const ANSWER = JSON.stringify({ data: [model("opencode", "ds-free", "low", "high", "max"), model("opencode", "hy-free", "none", "high"), model("nan", "kimi"), model("openrouter", "a/b:free", "none", "thinking")] });
+const ANSWER = JSON.stringify({ data: [model("opencode", "ds-free", "low", "high", "max"), model("opencode", "hy-free", "none", "high"), model("nan", "kimi"), model("openrouter", "a/b:free", "none", "thinking"), model("opencode", "all", "minimal", "low", "max")] });
 
 async function withHome(fn: (home: string) => Promise<void>): Promise<void> {
 	const home = mkdtempSync(join(tmpdir(), "idu-efforts-"));
@@ -18,7 +18,7 @@ async function withHome(fn: (home: string) => Promise<void>): Promise<void> {
 }
 
 test("the model list keeps only the levels idu-pi can ask for, and nothing else of the answer", async () => {
-	assert.deepEqual(parseOpenCodeModels(ANSWER), { "opencode/ds-free": ["low", "high", "max"], "opencode/hy-free": ["high"], "nan/kimi": [], "openrouter/a/b:free": [] });
+	assert.deepEqual(parseOpenCodeModels(ANSWER), { "opencode/ds-free": ["low", "high", "max"], "opencode/hy-free": ["off", "high"], "nan/kimi": [], "openrouter/a/b:free": ["off"], "opencode/all": ["minimal", "low", "max"] });
 	for (const raw of ["", "<html>", "{}", '{"data":[]}', '{"data":"x"}', "null"]) assert.equal(parseOpenCodeModels(raw), null, raw);
 	await withHome(async (home) => {
 		await openCodeEfforts("opencode/ds-free", { command: "opencode", cwd: home, iduHome: home, ask: async () => ANSWER });
@@ -52,6 +52,11 @@ test("an effort the model lacks becomes the nearest one it has, and the note say
 		const kimi = await fit({ provider: "nan", model: "kimi", effort: "high" });
 		assert.ok(!("effort" in kimi.profile));
 		assert.match(kimi.note ?? "", /nan\/kimi .*no tiene niveles.*el del modelo/);
+		// OpenCode spells "off" as `none`; asking for no thinking must never turn it on.
+		assert.deepEqual(await fit({ model: "opencode/hy-free", effort: "off" }), { profile: { harness: "opencode", model: "opencode/hy-free#none" } });
+		assert.deepEqual(await fit({ model: "opencode/all", effort: "minimal" }), { profile: { harness: "opencode", model: "opencode/all", effort: "minimal" } });
+		assert.match((await fit({ model: "opencode/ds-free", effort: "off" })).note ?? "", /no admite el esfuerzo "off".*se usa "low"/);
+		assert.match((await fit({ model: "openrouter/a/b:free", effort: "high" })).note ?? "", /se usa el del modelo/);
 		const suffix = await fit({ model: "opencode/ds-free#xhigh" });
 		assert.deepEqual([suffix.profile.model, suffix.profile.effort], ["opencode/ds-free", "high"]);
 		for (const fields of [{ model: "opencode/ds-free", effort: "max" }, { model: "opencode/ds-free" }, { model: "opencode/unknown", effort: "xhigh" }, { harness: "pi", model: "opencode/ds-free", effort: "xhigh" }, { effort: "xhigh" }]) {

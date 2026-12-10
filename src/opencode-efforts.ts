@@ -9,7 +9,7 @@ import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { unwrapCmdExecutable } from "./cmdline.js";
 import { getIduHome } from "./config-defaults.js";
-import { extractModelEffortSuffix, findNearestSupportedEffort } from "./effort.js";
+import { extractModelEffortSuffix, findNearestSupportedEffort, REASONING_EFFORT_LEVELS } from "./effort.js";
 import { readJsonFile, writeJsonAtomic } from "./json-file.js";
 import { canonicalHarnessName } from "./session-policy.js";
 import type { IduProfile, ReasoningEffort } from "./types.js";
@@ -17,7 +17,6 @@ import type { IduProfile, ReasoningEffort } from "./types.js";
 const FRESH_MS = 24 * 60 * 60 * 1000;
 /** Free models come and go, so one that is missing is looked up again sooner. */
 const MISSING_FRESH_MS = 10 * 60 * 1000;
-const LEVELS: readonly ReasoningEffort[] = ["off", "low", "medium", "high", "xhigh", "max"];
 
 interface EffortFile {
 	checkedAt: string;
@@ -33,7 +32,8 @@ export function parseOpenCodeModels(raw: string): Record<string, ReasoningEffort
 		for (const model of data as Array<{ id?: unknown; providerID?: unknown; variants?: unknown }>) {
 			if (typeof model?.id !== "string" || typeof model.providerID !== "string" || !Array.isArray(model.variants)) continue;
 			const names = model.variants.map((v: unknown) => (v && typeof v === "object" ? (v as { id?: unknown }).id : v));
-			models[`${model.providerID}/${model.id}`.toLowerCase()] = LEVELS.filter((level) => names.includes(level));
+			// OpenCode spells "off" as `none`.
+			models[`${model.providerID}/${model.id}`.toLowerCase()] = REASONING_EFFORT_LEVELS.filter((level) => names.includes(level === "off" ? "none" : level));
 		}
 		return models;
 	} catch {
@@ -92,11 +92,14 @@ export async function fitOpenCodeEffort(
 	if (!wanted) return { profile };
 	const model = profile.provider && !baseModel.startsWith(`${profile.provider}/`) ? `${profile.provider}/${baseModel}` : baseModel;
 	const levels = await openCodeEfforts(model, options).catch(() => null);
-	if (!levels || levels.includes(wanted)) return { profile };
-	const effort = levels.length > 0 ? findNearestSupportedEffort(wanted, levels) : undefined;
 	const { effort: _dropped, ...rest } = profile;
+	if (levels?.includes(wanted)) return { profile: wanted === "off" ? { ...rest, model: `${baseModel}#none` } : profile };
+	if (!levels) return { profile };
+	// Turning thinking off is never the nearest thing to asking for some.
+	const thinking = levels.filter((level) => level !== "off");
+	const effort = thinking.length > 0 ? findNearestSupportedEffort(wanted, thinking) : undefined;
 	return {
 		profile: { ...rest, model: baseModel, ...(effort ? { effort } : {}) },
-		note: `${model} no admite el esfuerzo "${wanted}" (${levels.length > 0 ? `admite ${levels.join(", ")}` : "no tiene niveles"}): se usa ${effort ? `"${effort}"` : "el del modelo"}`,
+		note: `${model} no admite el esfuerzo "${wanted}" (${thinking.length > 0 ? `admite ${levels.join(", ")}` : "no tiene niveles"}): se usa ${effort ? `"${effort}"` : "el del modelo"}`,
 	};
 }

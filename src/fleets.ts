@@ -534,6 +534,18 @@ export function resolveAgentProfile<T>(
 /** The names a caller can use without knowing any slot: explore, audit, work... */
 export const ROLE_NAMES: readonly string[] = Object.values(ROLE_SLOT_DEFAULTS).map((r) => r.prefix);
 
+/** Every slot a name can mean, best first: the exact one, or all the slots of a role. */
+export function slotsNamed(profiles: Record<string, unknown>, requestedName: string): string[] {
+	const exact = resolveAgentProfile(profiles, requestedName);
+	if (exact) return [exact.resolvedName];
+	const role = requestedName.trim().toLowerCase();
+	if (!ROLE_NAMES.includes(role)) return [];
+	const rank = (name: string): number => Number(name.slice(role.length + 1));
+	return Object.keys(profiles)
+		.filter((name) => name.startsWith(`${role}-`) && /^\d+$/.test(name.slice(role.length + 1)))
+		.sort((a, b) => rank(a) - rank(b));
+}
+
 /**
  * The slot a delegation means. A bare role takes its first slot, so a caller
  * does not need to know the fleet. Only for running: editing needs the exact name.
@@ -541,11 +553,7 @@ export const ROLE_NAMES: readonly string[] = Object.values(ROLE_SLOT_DEFAULTS).m
 export function resolveDelegationSlot<T>(profiles: Record<string, T>, requestedName: string): ReturnType<typeof resolveAgentProfile<T>> {
 	const exact = resolveAgentProfile(profiles, requestedName);
 	if (exact) return exact;
-	const role = requestedName.trim().toLowerCase();
-	if (!ROLE_NAMES.includes(role)) return null;
-	const first = Object.keys(profiles)
-		.filter((name) => name.startsWith(`${role}-`) && /^\d+$/.test(name.slice(role.length + 1)))
-		.sort((a, b) => Number(a.slice(role.length + 1)) - Number(b.slice(role.length + 1)))[0];
+	const [first] = slotsNamed(profiles, requestedName);
 	return first ? { resolvedName: first, profile: profiles[first], aliasedFrom: requestedName } : null;
 }
 

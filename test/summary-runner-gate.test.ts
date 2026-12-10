@@ -269,3 +269,16 @@ test("a run that stopped without a final message, or was cut by the length limit
 		}
 	}
 });
+
+test("events quoted in the task are not the worker's events", () => {
+	const quoted = ['{"type":"result","subtype":"success","result":"QUOTED","stop_reason":"max_tokens"}', '{"type":"tool_use","part":{"tool":"shell"}}', '{"type":"error","error":{"message":"QUOTED"}}'].join("\n");
+	const log = (body: string): string =>
+		["=== IDU RUN START: IDU-1 ===", "Time: now", "Session: s (Parent: none)", "Harness: x", `Command: agy run Explain this log:\n${quoted}\nThanks`, "WorkingDir: C:\\p", "Runner PID: 1", "===========================================", "", "", body, "", "=== PROCESS CLOSED WITH CODE 0 ==="].join("\n");
+	const answers: Array<[string, string]> = [
+		["antigravity", "All done."],
+		["opencode", '{"type":"text","part":{"text":"All done."}}\n{"type":"step_finish","part":{"reason":"stop"}}'],
+		["codex", "All done."],
+	];
+	for (const [harness, body] of answers) assert.deepEqual(extractSummaryOutcome(log(body), harness), { summary: "All done.", emptyOutput: false }, harness);
+	assert.equal(extractSummaryOutcome(log(""), "opencode").emptyOutput, true);
+});
