@@ -64,7 +64,8 @@ export function classifyModelDataPolicy(profile: Pick<IduProfile, "harness" | "p
 	const gateway = route.slice(0, Math.max(0, route.indexOf("/")));
 	// Command Code names models without its own prefix; its catalog holds their price.
 	const ownCatalog = canonicalHarnessName(profile.harness) === "commandcode" && !/^command-?code$/.test(gateway);
-	const price = lookupModelPrice(ownCatalog ? `commandcode/${route}` : route);
+	// An old catalog still tells paid from free; only the exact amount goes stale.
+	const price = lookupModelPrice(ownCatalog ? `commandcode/${route}` : route, { allowStale: true });
 	if (!price) return "unverified";
 	// Subscription plans are listed at 0 because the plan is what costs money.
 	const free = price.inputPer1M === 0 && price.outputPer1M === 0 && !/plan/.test(gateway);
