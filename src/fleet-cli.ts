@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { checkCliAvailable } from "./cmdline.js";
 import { loadIduConfig } from "./config.js";
+import { isDataTier } from "./data-tiers.js";
 import { filterSaveableEffortForHarness, parseReasoningEffortInput } from "./effort.js";
 import {
 	bindProjectFleet,
@@ -11,6 +12,7 @@ import {
 	extractRoleRank,
 	formatProfileFieldsForHarness,
 	inferProfileRole,
+	listBlockedSlots,
 	listFleets,
 	migrateFleetFile,
 	normalizeRoleLabel,
@@ -19,6 +21,7 @@ import {
 	resolveAgentProfile,
 	resolveEffectiveFleet,
 	ROLE_SLOT_DEFAULTS,
+	setFleetTier,
 	unbindProjectFleet,
 	upsertFleetAgent,
 	useFleet,
@@ -29,7 +32,7 @@ import { formatTerminalTestMarkdown } from "./optimizer/index.js";
 import { formatModelTestComparison, testModelAcrossTerminals } from "./optimizer/runner.js";
 import { runScorecardCli } from "./optimizer/scorecard.js";
 import type { ModelTerminalTestReport } from "./optimizer/types.js";
-import type { IduProfile } from "./types.js";
+import type { DataTier, IduProfile } from "./types.js";
 
 /**
  * L6: `--apply-to` only swaps the slot when the verdict favors the candidate,
@@ -65,7 +68,8 @@ export function printFleetHelp(): void {
 			"",
 			"Usage:",
 			"  idu-pi fleet list [--json]",
-			"  idu-pi fleet create <name> [--from <source>] [--empty] [--description <desc>] [--use] [--json]",
+			"  idu-pi fleet create <name> [--from <source>] [--empty] [--description <desc>] [--tier <critico|normal|libre>] [--use] [--json]",
+			"  idu-pi fleet tier [<name> <critico|normal|libre|none>] [--json]   Nivel de datos: qué modelos pueden ver cada tarea; sin argumentos muestra el estado",
 			"  idu-pi fleet use <name> [--json]",
 			"  idu-pi fleet bind <name> [--cwd <dir>] [--local] [--json]",
 			"  idu-pi fleet unbind [--cwd <dir>] [--json]",
@@ -81,6 +85,19 @@ export function printFleetHelp(): void {
 			"      scorecard: modelos testeados y cola manual (top 30 AA + gratis, solo si alguna terminal puede correrlos).",
 		].join("\n"),
 	);
+}
+
+function parseTierArg(value: string | undefined): DataTier {
+	if (isDataTier(value)) return value;
+	console.error(`Nivel "${value ?? ""}" inválido. Usa: critico | normal | libre`);
+	process.exit(1);
+}
+
+function printTierResult(result: ReturnType<typeof setFleetTier>): void {
+	console.log(result.tier ? `Flota "${result.fleetName}" en nivel "${result.tier}".` : `Flota "${result.fleetName}" sin nivel.`);
+	if (result.blockedSlots.length === 0) return;
+	console.log("Estos agentes no van a correr hasta que cambies su modelo:");
+	for (const b of result.blockedSlots) console.log(`  ${b.slot}: ${b.reason}`);
 }
 
 export async function runFleetCli(args: string[]): Promise<void> {
@@ -112,9 +129,10 @@ export async function runFleetCli(args: string[]): Promise<void> {
 		case "create": {
 			const name = args[1] && !args[1].startsWith("-") ? args[1] : undefined;
 			if (!name) {
-				console.error("Uso: idu-pi fleet create <name> [--from <source>] [--empty] [--description <desc>] [--use]");
+				console.error("Uso: idu-pi fleet create <name> [--from <source>] [--empty] [--description <desc>] [--tier <critico|normal|libre>] [--use]");
 				process.exit(1);
 			}
+			const tier = args.includes("--tier") ? parseTierArg(flagValue(args, "--tier")) : null;
 			const created = createFleet({
 				name,
 				fromFleet: flagValue(args, "--from"),
@@ -123,8 +141,36 @@ export async function runFleetCli(args: string[]): Promise<void> {
 				migrateAliases: !args.includes("--no-migrate"),
 				activate: args.includes("--use"),
 			});
-			if (asJson) console.log(JSON.stringify(created, null, 2));
-			else console.log(`Perfil "${created.name}" creado (${created.agentCount} agentes) en ${created.path}${created.isActive ? " [ACTIVO]" : ""}.`);
+			const tierResult = tier ? setFleetTier(created.name, tier) : null;
+			if (asJson) console.log(JSON.stringify(tierResult ? { ...created, tier, blockedSlots: tierResult.blockedSlots } : created, null, 2));
+			else {
+				console.log(`Perfil "${created.name}" creado (${created.agentCount} agentes) en ${created.path}${created.isActive ? " [ACTIVO]" : ""}.`);
+				if (tierResult) printTierResult(tierResult);
+			}
+			return;
+		}
+
+		case "tier": {
+			const [name, value] = args.slice(1).filter((a) => !a.startsWith("-"));
+			if (!name) {
+				const status = listFleets().map((f) => ({
+					name: f.name,
+					tier: f.tier ?? null,
+					blockedSlots: isDataTier(f.tier) ? listBlockedSlots(resolveEffectiveFleet({ fleet: f.name }).config, f.tier) : [],
+				}));
+				if (asJson) {
+					console.log(JSON.stringify(status, null, 2));
+					return;
+				}
+				for (const f of status) {
+					console.log(`${f.name.padEnd(20)} ${f.tier ?? "sin nivel"}`);
+					for (const b of f.blockedSlots) console.log(`  bloqueado ${b.slot}: ${b.reason}`);
+				}
+				return;
+			}
+			const result = setFleetTier(name, value === "none" ? null : parseTierArg(value));
+			if (asJson) console.log(JSON.stringify(result, null, 2));
+			else printTierResult(result);
 			return;
 		}
 

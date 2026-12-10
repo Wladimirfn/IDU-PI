@@ -390,6 +390,32 @@ idupi fleet test-model --model nan/kimi-k3.1-pro --effort high --role Trabajo --
 idupi fleet migrate --refresh-descriptions
 ```
 
+### Niveles de datos: qué modelo puede ver cada tarea
+
+Una flota puede declarar un nivel, e idu-pi elige el que necesita cada delegación sin preguntar:
+
+| Nivel | Modelos permitidos | Cuándo |
+|---|---|---|
+| `critico` | Solo de pago | Claves, login, pagos, datos de clientes, seguridad |
+| `normal` | De pago, más los gratis que no entrenan con tus datos | Tus proyectos y tu computador |
+| `libre` | Cualquiera, aunque guarde o entrene con lo que ve | Solo repos públicos en un contenedor aislado (todavía no disponible) |
+
+```bash
+idupi fleet tier default normal            # tu flota actual
+idupi fleet create critico --tier critico  # copia la flota y lista los agentes que hay que cambiar
+idupi fleet tier                           # nivel de cada flota y agentes bloqueados
+```
+
+- **Sube solo.** Si la tarea menciona algo crítico, o recibe un archivo como `.env` o `.pem`, la delegación pasa a la
+  flota `critico`. El resultado dice el nivel y el motivo (`tier`, `tierReason`).
+- **No baja del piso.** Pedir a mano una flota de nivel menor al necesario se rechaza, y una flota nunca
+  guarda ni ejecuta un modelo que su nivel prohíbe. Una sesión retomada conserva su nivel.
+- **Es opcional.** Sin ninguna flota con nivel, todo funciona como antes.
+- **Límite:** lo crítico se detecta por palabras de la tarea y nombres de archivo, no por el contenido del proyecto. Si un
+  proyecto entero es sensible, fíjalo con `idupi fleet bind critico`.
+- Los gratis permitidos en `normal` están en `src/data-tiers.ts`, revisados uno por uno. Un gratis que no está ahí se trata
+  como `libre`.
+
 ### Comparar un modelo contra el que ya tiene el slot
 
 Con `--slot <slot>` (o `--apply-to <slot>`), `fleet test-model` toma el modelo actual del slot como

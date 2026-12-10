@@ -6,6 +6,9 @@ export type PermissionLevel = "read-only" | "workspace" | string[];
 
 export type ReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
+/** Which models may see a task's data; see `data-tiers.ts`. */
+export type DataTier = "critico" | "normal" | "libre";
+
 export interface IduProfile {
 	harness: HarnessEngine;
 	provider?: string;
@@ -64,6 +67,8 @@ export interface ProfilesConfig {
 	name?: string;
 	/** Optional description explaining what project or orchestrator style this fleet targets. */
 	description?: string;
+	/** Data tier this fleet serves. Unset: the fleet takes no part in tier selection. */
+	tier?: DataTier;
 	/** ISO timestamp of the last modification to this fleet. */
 	updatedAt?: string;
 }
@@ -83,6 +88,7 @@ export interface FleetSummary {
 	agentCount: number;
 	replaceDefaults: boolean;
 	description?: string;
+	tier?: DataTier;
 	updatedAt?: string;
 }
 
@@ -225,6 +231,9 @@ export interface DelegateResult {
 	parentSessionId?: string;
 	isResumed?: boolean;
 	fleet?: string;
+	/** Data tier the run executes under, and why; unset when no fleet declares a tier. */
+	tier?: DataTier;
+	tierReason?: string;
 	profile: string;
 	harness: string;
 	model?: string;
@@ -276,6 +285,9 @@ export interface RunRecord {
 	parentSessionId?: string;
 	isResumed?: boolean;
 	request: DelegateRequest;
+	/** Data tier the run executes under, and why; unset when no fleet declares a tier. */
+	tier?: DataTier;
+	tierReason?: string;
 	profile: IduProfile;
 	command: string;
 	args: string[];
@@ -361,6 +373,8 @@ export interface SessionTreeEntry {
 	lastActiveAt: string;
 	turnCount: number;
 	runs: string[];
+	/** Highest data tier any run of this session had; a resume never goes below it. */
+	tier?: DataTier;
 }
 
 export interface CapabilitiesResult {
