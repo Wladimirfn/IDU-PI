@@ -19,11 +19,10 @@ import {
 } from "./config.js";
 import { listFleets, resolveAgentProfile, resolveEffectiveFleet } from "./fleets.js";
 import { routeFleetByTier } from "./tier-routing.js";
-import { higherTier } from "./data-tiers.js";
 import { checkActiveSddAttempt } from "./sdd-guard.js";
 import { getRunnerScriptPath, isProcessAlive, killProcessTree } from "./process-utils.js";
 import { acquireSessionLock } from "./session-lock.js";
-import { loadSessionTree, upsertSessionTreeEntry } from "./session-tree.js";
+import { findSessionTier, loadSessionTree, upsertSessionTreeEntry } from "./session-tree.js";
 export { loadSessionTree, upsertSessionTreeEntry } from "./session-tree.js";
 import {
 	canonicalHarnessName,
@@ -282,14 +281,13 @@ export class CrossCliProcessManager {
 		// 3b. DATA TIER GATE: pick the fleet whose models may see this task's data,
 		// or refuse. A resumed, forked or child session keeps its tier, because a
 		// bare "continue" carries none of the words that made it critical.
-		const parentTier = findOwnerSessionEntry(tree, workingDir, request.parentSessionId)?.tier;
 		const routing = routeFleetByTier({
 			task: request.task,
 			profileName,
 			fleet: request.fleet,
 			workingDir,
 			contextFiles: request.contextFiles,
-			sessionTier: parentTier ? higherTier(ownerEntry?.tier, parentTier) : ownerEntry?.tier,
+			sessionTier: () => findSessionTier(tree, [request.sessionId, request.parentSessionId]),
 		});
 		const effectiveFleet = routing.effective;
 		if (routing.tier) {

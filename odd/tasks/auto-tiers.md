@@ -16,10 +16,10 @@ Branch: `feat/auto-tiers`. Delivery: ask-on-risk. Tests: `node scripts/run-tests
 
 ## Tasks
 
-- T1 S1,S3,S4 `src/data-tiers.ts`: model data policy, floor detection, fleet selection, with tests. Route: inline. Status: pending.
-- T2 S2,S4,S5,S6 `delegate()` gate, run/session record, set-agent guard, with tests. Route: inline. Status: pending.
-- T3 S1,S7 `fleet tier` command, `fleet create --tier`, help, README, protocol skill. Route: inline. Status: pending.
-- T4 Independent verification (Risk: item 2, guard deciding which model sees user data; item 3, shared delegate). Route: idu_delegate, non-Claude slot. Status: pending.
+- T1 S1,S3,S4 `src/data-tiers.ts`: model data policy, floor detection, fleet selection, with tests. Route: inline. Status: done, commits a2ac51f + 88073b2.
+- T2 S2,S4,S5,S6 `delegate()` gate, run/session record, set-agent guard, with tests. Route: inline. Status: done, commits a2ac51f + 88073b2.
+- T3 S1,S7 `fleet tier` command, `fleet create --tier`, help, README, protocol skill. Route: inline. Status: done, commits a2ac51f + 88073b2.
+- T4 Independent verification (Risk: item 2, guard deciding which model sees user data; item 3, shared delegate). Route: idu_delegate, non-Claude slot. Status: second run found two blockers, fixed; recheck limited to them in progress.
 - T5 Create the user's real `critico` and `libre` fleets and mark `default` as `normal`. Status: pending.
 
 ## Log
@@ -28,3 +28,7 @@ Branch: `feat/auto-tiers`. Delivery: ask-on-risk. Tests: `node scripts/run-tests
 - L2 (2026-12-10) User: "me gusta el diseño, pero la idea es que sea automatico [...] pero es obvio que no puede llegar a libre si ya es un proyecto o compromete los datos del usuario. pero ejemplo dice descargare x proyecto, toma a un modelo del perfil libre lo abre en un contenedor de doquer con el git descargado lo hace correr y espera el resultado. [...] tengamos un hacker de agente que lo envie a romper el proyecto pero eso no sera un libre. [...] luego el orquetador deja limpio doker"
 - L3 (2026-12-10) User: "lo que no comparto es límites de memoria y tiempo. [...] Lo delicado es que el modelo necesita una credencial para funcionar, y un repo malicioso podría robarla si está en el mismo contenedor. Por eso el agente y el código descargado van separados. Eso lo probaría primero en chico. perfecto comienza con la 1 todo aprobado y revisa mis notas"
 - L4 Scanning the PC stays in `normal`, not `libre`: file names, paths and programs are user data. Told to the user before approval.
+- L5 (2026-12-10) First verifier run (audit-5) failed while copying the repo and ran no probe, so S1-S8 stayed unverified. It left six suspicions; the parent reproduced them. Real: a model with no known price counted as paid outside four gateways; a damaged file holding the only declared tier switched the gate off; common Spanish phrases missed; `optimize --apply` skipped the save-time check. Also fixed: one refused task in a parallel batch hid the run ids already launched. RED 5 of 17, then GREEN; full suite 678 pass, 0 fail, 1 skipped (88073b2).
+- L6 Decision: no known price means `unverified`, whatever the gateway. This also refuses local models in `normal` and `critico` until one is needed and reviewed.
+- L7 (2026-12-10) Second verifier run (audit-5): S1, S2, S3, S6, S8 met; S4, S5, S7 not met. Blockers: an active critical parent lost its tier on fork and child, because the session tree only learns of a run when it ends; `profiles-init --merge` added slots the tier forbids. Root fixes: the session tier now comes from every tree entry and run record of that session (also another folder, a crashed run, or the native id); `profiles-init` skips forbidden slots and `--force` keeps the tier; `fleet --help` says when each tier applies. The tests run the CLI with an empty PATH, because a RED run had reached a real free model with a bare "sigue" in an empty temp folder.
+- L8 (2026-12-10) User: "sí, abre el PR y mergea cuando termine el auditor y esto este ok, repecto al deseñador con modelos gratis aprovado". `design-3` created on opencode/hy4-flash-free.

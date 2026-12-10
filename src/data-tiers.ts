@@ -49,7 +49,7 @@ const OPEN_NAME_RE = /(?:^|[/:_-])(?:free|contributor|stealth|big-pickle)(?=$|[/
 const PAID_PLAN_HARNESSES = new Set(["claude", "codex", "antigravity"]);
 
 function modelRoute(profile: Pick<IduProfile, "provider" | "model">): string {
-	const model = (profile.model ?? "").trim().toLowerCase().replace(/#[^#]*$/, "").replace(/^custom_provider:/, "");
+	const model = (profile.model ?? "").trim().toLowerCase().replace(/\s*#[^#]*$/, "").replace(/^custom_provider:/, "");
 	const provider = profile.provider?.trim().toLowerCase();
 	return provider && model && !model.startsWith(`${provider}/`) ? `${provider}/${model}` : model;
 }

@@ -16,6 +16,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DEFAULT_PROFILES, getIduProfilesPath } from "./config-defaults.js";
+import { isDataTier, tierModelRefusal } from "./data-tiers.js";
+import { readDeclaredTier } from "./fleets.js";
 import type { ProfilesConfig } from "./types.js";
 
 export interface PiMcpServerEntry {
@@ -149,7 +151,20 @@ export interface ProfilesInitResult {
 	summary: string;
 }
 
-/** Seeds `profiles.json` with the calibrated 26-agent default fleet when absent (or `--force`). */
+/** Splits the default slots by what the file's data tier accepts; without a tier, all of them. */
+function defaultSlotsForTier(tier: unknown): { allowed: string[]; note: (names: string[]) => string } {
+	const names = Object.keys(DEFAULT_PROFILES.profiles);
+	if (!isDataTier(tier)) return { allowed: names, note: () => "" };
+	const allowed = names.filter((name) => tierModelRefusal(DEFAULT_PROFILES.profiles[name], tier) === null);
+	return {
+		allowed,
+		note: (wanted) => {
+			const refused = wanted.filter((name) => !allowed.includes(name));
+			return refused.length > 0 ? ` No agregué los que el nivel "${tier}" no permite: ${refused.join(", ")}.` : "";
+		},
+	};
+}
+
 /** `profiles-init --merge`: adds the missing default slots, keeps every existing profile and field. */
 function mergeProfilesConfig(profilesPath: string, options: ProfilesInitOptions): ProfilesInitResult {
 	const raw = readFileSync(profilesPath, "utf8");
@@ -161,16 +176,20 @@ function mergeProfilesConfig(profilesPath: string, options: ProfilesInitOptions)
 	} catch (err) {
 		throw new Error(`profiles-init --merge: no pude leer ${profilesPath} (${err instanceof Error ? err.message : String(err)}); no lo toqué.`);
 	}
-	const added = Object.keys(DEFAULT_PROFILES.profiles).filter((name) => !Object.prototype.hasOwnProperty.call(existing.profiles, name));
+	const missing = Object.keys(DEFAULT_PROFILES.profiles).filter((name) => !Object.prototype.hasOwnProperty.call(existing.profiles, name));
+	const slots = defaultSlotsForTier(existing.tier);
+	const added = missing.filter((name) => slots.allowed.includes(name));
+	const note = slots.note(missing);
 	if (added.length === 0) {
-		return { status: "exists", profilesPath, config: existing, added, summary: `${profilesPath} ya tiene todos los perfiles por defecto; no lo toqué.` };
+		const summary = note ? `No cambié ${profilesPath}.${note}` : `${profilesPath} ya tiene todos los perfiles por defecto; no lo toqué.`;
+		return { status: "exists", profilesPath, config: existing, added, summary };
 	}
 	const now = options.now ?? (() => new Date());
 	const next: ProfilesConfig = { ...existing, profiles: { ...existing.profiles }, updatedAt: now().toISOString() };
 	for (const name of added) next.profiles[name] = structuredClone(DEFAULT_PROFILES.profiles[name]);
 	const list = added.join(", ");
 	if (options.dryRun) {
-		return { status: "dry_run", profilesPath, config: next, added, summary: `Dry-run: agregaría ${added.length} perfil(es) a ${profilesPath}: ${list}. No escribí nada.` };
+		return { status: "dry_run", profilesPath, config: next, added, summary: `Dry-run: agregaría ${added.length} perfil(es) a ${profilesPath}: ${list}. No escribí nada.${note}` };
 	}
 	const backupPath = join(dirname(profilesPath), `profiles.backup-${timestamp(now())}.json`);
 	writeFileSync(backupPath, raw, "utf8");
@@ -182,10 +201,11 @@ function mergeProfilesConfig(profilesPath: string, options: ProfilesInitOptions)
 		backupPath,
 		config: next,
 		added,
-		summary: `Agregué ${added.length} perfil(es) a ${profilesPath}: ${list}. Tus perfiles existentes quedaron igual (backup: ${backupPath}).`,
+		summary: `Agregué ${added.length} perfil(es) a ${profilesPath}: ${list}. Tus perfiles existentes quedaron igual (backup: ${backupPath}).${note}`,
 	};
 }
 
+/** Seeds `profiles.json` with the calibrated 26-agent default fleet when absent (or `--force`). */
 export function installProfilesConfig(options: ProfilesInitOptions = {}): ProfilesInitResult {
 	const profilesPath = resolve(options.profilesPath ?? getIduProfilesPath());
 	const hadFile = existsSync(profilesPath);
@@ -213,8 +233,15 @@ export function installProfilesConfig(options: ProfilesInitOptions = {}): Profil
 	}
 
 	const now = options.now ?? (() => new Date());
+	// Replacing the slots must not drop the data tier along with them.
+	const { tier, damaged } = readDeclaredTier(profilesPath);
+	const slots = defaultSlotsForTier(tier);
+	const note = damaged
+		? " El archivo anterior estaba dañado y tenía un nivel de datos: márcalo de nuevo con idu-pi fleet tier default <nivel>."
+		: slots.note(Object.keys(DEFAULT_PROFILES.profiles));
 	const next: ProfilesConfig = {
-		profiles: structuredClone(DEFAULT_PROFILES.profiles),
+		...(tier !== undefined ? { tier: tier as ProfilesConfig["tier"] } : {}),
+		profiles: Object.fromEntries(slots.allowed.map((name) => [name, structuredClone(DEFAULT_PROFILES.profiles[name])])),
 		replaceDefaults: true,
 		updatedAt: now().toISOString(),
 	};
@@ -224,7 +251,7 @@ export function installProfilesConfig(options: ProfilesInitOptions = {}): Profil
 			status: "dry_run",
 			profilesPath,
 			config: next,
-			summary: `Dry-run: escribiría ${Object.keys(next.profiles).length} perfiles por rol en ${profilesPath}. No escribí nada.`,
+			summary: `Dry-run: escribiría ${Object.keys(next.profiles).length} perfiles por rol en ${profilesPath}. No escribí nada.${note}`,
 		};
 	}
 
@@ -240,6 +267,6 @@ export function installProfilesConfig(options: ProfilesInitOptions = {}): Profil
 		profilesPath,
 		backupPath,
 		config: next,
-		summary: `${hadFile ? "Reemplacé" : "Instalé"} ${Object.keys(next.profiles).length} perfiles en ${profilesPath}${backupPath ? ` (backup: ${backupPath})` : ""}.`,
+		summary: `${hadFile ? "Reemplacé" : "Instalé"} ${Object.keys(next.profiles).length} perfiles en ${profilesPath}${backupPath ? ` (backup: ${backupPath})` : ""}.${note}`,
 	};
 }

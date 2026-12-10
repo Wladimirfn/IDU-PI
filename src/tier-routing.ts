@@ -23,7 +23,8 @@ export function routeFleetByTier(request: {
 	fleet?: string;
 	workingDir?: string;
 	contextFiles?: string[];
-	sessionTier?: DataTier;
+	/** Tier of the session being resumed, forked or extended; only read when some fleet is tiered. */
+	sessionTier?: () => DataTier | undefined;
 }): TierRouting {
 	const effective = resolveEffectiveFleet({ fleet: request.fleet, workingDir: request.workingDir });
 	const fleets = listDeclaredTiers();
@@ -40,7 +41,7 @@ export function routeFleetByTier(request: {
 	}
 	const ownTier = declared[0].tier as DataTier | undefined;
 
-	const floor = detectDataFloor(request);
+	const floor = detectDataFloor({ ...request, sessionTier: request.sessionTier?.() });
 	const slotRefusal = (resolution: EffectiveFleetResolution, tier: DataTier): string | null => {
 		const slot = resolveAgentProfile(resolution.config.profiles, request.profileName);
 		return slot ? tierModelRefusal(slot.profile, tier) : null;

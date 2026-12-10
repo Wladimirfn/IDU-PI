@@ -8,6 +8,8 @@ import { classifyModelDataPolicy, detectDataFloor, higherTier, isPolicyAllowed }
 import { createFleet, listFleets, resolveEffectiveFleet, setFleetTier, upsertFleetAgent } from "../src/fleets.js";
 import { routeFleetByTier } from "../src/tier-routing.js";
 import { CrossCliProcessManager } from "../src/process-manager.js";
+import { installProfilesConfig } from "../src/setup.js";
+import { DEFAULT_PROFILES } from "../src/config-defaults.js";
 import { applyOptimization } from "../src/optimizer/runner.js";
 import { handleDelegateParallel } from "../src/mcp-handlers.js";
 import type { IduProfile } from "../src/types.js";
@@ -104,6 +106,7 @@ test("model data policy separates paid, private free, data-capturing and unverif
 		assert.equal(policy("opencode", "groq/never-seen"), "unverified");
 		assert.equal(policy("kilo", "kilo/never-seen"), "unverified");
 		assert.equal(policy("pi", "bare-model"), "unverified");
+		assert.equal(policy("opencode", "opencode-go/paid #max"), "paid");
 	});
 });
 
@@ -299,6 +302,8 @@ function cli(iduHome: string, args: string[]): { status: number | null; out: str
 	const env: NodeJS.ProcessEnv = { ...process.env, IDU_HOME: iduHome, IDU_SKIP_VERSION_CANARY: "1" };
 	delete env.IDU_WORKER;
 	delete env.IDU_FLEET;
+	// No harness on PATH: if the gate ever lets one of these through, no real model runs.
+	for (const key of Object.keys(env)) if (/^path$/i.test(key)) env[key] = "";
 	const run = spawnSync(process.execPath, [CLI, ...args], { env, encoding: "utf8", windowsHide: true });
 	return { status: run.status, out: `${run.stdout}\n${run.stderr}` };
 }
@@ -357,6 +362,7 @@ test("fleet tier shows, sets and clears tiers; create --tier makes the fleet and
 	await withHome(({ iduHome }) => {
 		writeFleet(iduHome, "default", { "work-1": PRIVATE_FREE, "explore-1": PAID });
 		assert.match(cli(iduHome, ["fleet", "tier"]).out, /default\s+sin nivel/);
+		assert.match(cli(iduHome, ["fleet", "--help"]).out, /critico: .*pagos.*normal: .*proyectos.*libre: .*contenedor/s);
 		assert.match(cli(iduHome, ["fleet", "tier", "default", "normal"]).out, /"default".*"normal"/);
 		const created = cli(iduHome, ["fleet", "create", "critico", "--tier", "critico"]);
 		assert.equal(created.status, 0, created.out);
@@ -424,5 +430,56 @@ test("a refused task in a parallel batch does not hide the runs already launched
 		} finally {
 			manager.delegate = original;
 		}
+	});
+});
+
+test("the tier of a session survives while its run is active, from another folder and by its native id", async () => {
+	await withHome(({ iduHome, project }) => {
+		writeThreeTiers(iduHome);
+		const sessions = join(iduHome, "sessions");
+		mkdirSync(sessions, { recursive: true });
+		const record = { runId: "IDU-LIVE", sessionId: "sess-live", tier: "critico", status: "running", request: { task: "x", workingDir: project } };
+		writeFileSync(join(sessions, "IDU-LIVE.json"), JSON.stringify(record));
+		writeFileSync(join(sessions, "IDU-TORN.json"), '{"sessionId": "sess-live", "tier"');
+		const entry = { sessionId: "sess-old", nativeSessionId: "ses_native", profile: "work-1", harness: "opencode", workingDir: iduHome, tier: "critico", runs: [] };
+		writeFileSync(join(sessions, "tree.jsonl"), `${JSON.stringify({ key: `${iduHome}::sess-old`, entry })}\n`);
+		const delegate = (...args: string[]) =>
+			cli(iduHome, ["delegate", "sigue", "--profile", "work-1", "--fleet", "default", "--cwd", project, ...args]);
+		for (const args of [
+			["--session", "sess-live", "--fork"],
+			["--parent", "sess-live"],
+			["--session", "sess-old"],
+			["--parent", "ses_native"],
+		]) {
+			const run = delegate(...args);
+			assert.notEqual(run.status, 0, args.join(" "));
+			assert.match(run.out, /necesita el nivel "critico".*sesión/s, args.join(" "));
+		}
+	});
+});
+
+test("profiles-init never adds a slot the fleet's tier forbids, and --force keeps the tier", async () => {
+	await withHome(({ iduHome }) => {
+		const profilesPath = join(iduHome, "profiles.json");
+		const read = () => JSON.parse(readFileSync(profilesPath, "utf8"));
+		const refused = (name: string) => classifyModelDataPolicy(DEFAULT_PROFILES.profiles[name]) !== "paid";
+		const [blocked, allowed] = [true, false].map((want) => Object.keys(DEFAULT_PROFILES.profiles).filter((n) => refused(n) === want));
+		assert.ok(blocked.length > 0 && allowed.length > 0);
+
+		writeFleet(iduHome, "default", { "work-1": PAID }, "critico");
+		const merged = installProfilesConfig({ profilesPath, merge: true });
+		assert.deepEqual(merged.added, allowed.filter((n) => n !== "work-1"));
+		assert.match(merged.summary, new RegExp(`critico.*${blocked.find((n) => n !== "work-1")}`));
+		assert.deepEqual(Object.keys(read().profiles).filter((n) => n !== "work-1" && refused(n)), []);
+
+		const before = readFileSync(profilesPath, "utf8");
+		const again = installProfilesConfig({ profilesPath, merge: true });
+		assert.equal(again.status, "exists");
+		assert.match(again.summary, /critico/);
+		assert.equal(readFileSync(profilesPath, "utf8"), before);
+
+		installProfilesConfig({ profilesPath, force: true });
+		assert.equal(read().tier, "critico");
+		assert.deepEqual(Object.keys(read().profiles), allowed);
 	});
 });
