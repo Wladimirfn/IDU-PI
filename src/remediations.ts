@@ -104,12 +104,18 @@ export function isNoRulesActive(opts?: { noRules?: boolean; env?: NodeJS.Process
  */
 export function resolveAccountKey(profile: Pick<IduProfile, "harness" | "provider" | "model">): string {
 	const harness = (profile.harness || "unknown").trim().toLowerCase();
-	const provider = (profile.provider || "").trim().toLowerCase();
 	const model = (profile.model || "").trim().toLowerCase();
+	// OpenCode names the provider inside the model: `opencode-go/x` is its paid
+	// plan and `opencode/x` another account, the one with the free models.
+	const named = harness === "opencode" && model.includes("/") ? model.slice(0, model.indexOf("/")) : "";
+	const provider = (profile.provider || named).trim().toLowerCase();
 
 	if (harness === "antigravity" || harness === "agy") {
 		if (model.includes("gemini")) return "antigravity:gemini-models";
 		return "antigravity:claude-and-gpt-models";
+	}
+	if (harness === "commandcode" || harness === "cmdc" || provider === "commandcode") {
+		return "commandcode:plan";
 	}
 	if (provider === "nan" || model.startsWith("nan/") || model.includes(":nan/")) {
 		return "nan:default";
@@ -119,9 +125,6 @@ export function resolveAccountKey(profile: Pick<IduProfile, "harness" | "provide
 	}
 	if (provider === "openai" || model.startsWith("openai/") || harness === "codex") {
 		return "openai:default";
-	}
-	if (harness === "commandcode" || harness === "cmdc") {
-		return "commandcode:plan";
 	}
 	if (provider) {
 		return `${provider}:default`;
@@ -674,6 +677,8 @@ export function recordRunOutcomeForRemediations(
 			accountKey,
 			errorClass: record.errorClass,
 			reason: `${record.errorClass} observed on run ${record.runId} (${record.request?.profile || record.profile?.harness || "unknown"})`,
+			// A plan that ran out for the week is not back in fifteen minutes.
+			...(record.errorClass === "QUOTA_EXHAUSTED" && /\b(?:week|month)ly\b/i.test(record.error ?? "") ? { retryAfterMs: ACCOUNT_BREAKER_MAX_MS } : {}),
 			iduHome,
 			nowMs,
 		});

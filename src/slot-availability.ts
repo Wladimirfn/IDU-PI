@@ -1,0 +1,115 @@
+import { canonicalHarnessName } from "./session-policy.js";
+import { classifyModelDataPolicy, isPolicyAllowed } from "./data-tiers.js";
+import { extractRoleRank, inferProfileRole } from "./fleets.js";
+import { QUOTA_CACHE_TTL_MS, readHarnessQuota } from "./quota.js";
+import { evaluateRemediationsForDispatch, loadRemediations, resolveAccountKey } from "./remediations.js";
+import type { DataTier, IduProfile, QuotaSnapshot } from "./types.js";
+
+/** Runs on a nearly empty plan died halfway, so below this another account goes first. */
+export const LOW_QUOTA_PERCENT = 5;
+
+export interface SlotProblem {
+	reason: string;
+	/** False when the account still works but is about to run out. */
+	blocks: boolean;
+}
+
+/** What an account's last reading says against using it, or null. */
+export function quotaProblem(profile: IduProfile, snapshot: QuotaSnapshot | null, nowMs: number): SlotProblem | null {
+	if (!snapshot) return null;
+	const meters = Object.values(snapshot.meters);
+	const meterId = resolveAccountKey(profile).split(":")[1];
+	const meter = snapshot.meters[meterId] ?? (meters.length === 1 ? meters[0] : undefined);
+	const age = nowMs - Date.parse(snapshot.capturedAt);
+	let worst: { label: string; left: number; resetsAt: string | null } | null = null;
+	for (const [label, window] of Object.entries(meter?.windows ?? {})) {
+		const left = window.remainingPercent;
+		// What is left only goes down until the reset, so an old low reading still holds.
+		const holds = window.resetsAt ? Date.parse(window.resetsAt) > nowMs : age < QUOTA_CACHE_TTL_MS;
+		if (left === null || !holds || left > LOW_QUOTA_PERCENT) continue;
+		if (!worst || left < worst.left) worst = { label, left, resetsAt: window.resetsAt };
+	}
+	if (!worst) return null;
+	const reset = worst.resetsAt ? `, se renueva ${worst.resetsAt}` : "";
+	return { reason: `a ${snapshot.harness} (${meter!.label}) le queda ${worst.left}% de cuota en "${worst.label}"${reset}`, blocks: worst.left <= 0 };
+}
+
+/** The quota reading that meters this profile's account, or null when no CLI reports it. */
+async function accountQuota(profile: IduProfile): Promise<QuotaSnapshot | null> {
+	const harness = canonicalHarnessName(profile.harness);
+	if (resolveAccountKey(profile) === "commandcode:plan") return readHarnessQuota("commandcode");
+	return ["claude", "codex", "antigravity"].includes(harness) ? readHarnessQuota(harness) : null;
+}
+
+/** Why a slot should not take a run now: its account is blocked, its CLI is quarantined or its quota is gone. */
+export async function slotProblem(profileName: string, profile: IduProfile, cliVersion: () => string | undefined): Promise<SlotProblem | null> {
+	// Asking a CLI for its version starts it, so only when one of its versions is quarantined.
+	const harness = profile.harness.trim().toLowerCase();
+	const quarantined = Object.values(loadRemediations().doc.versionQuarantines).some((q) => q.harness === harness);
+	const version = quarantined ? cliVersion() : undefined;
+	const blocked = evaluateRemediationsForDispatch({ profileName, profile, cliVersion: version, baseTimeoutMs: 0 }).blockedBy;
+	if (blocked) {
+		const what = blocked.kind === "account_breaker" ? `la cuenta ${blocked.accountKey}` : `${blocked.harness}@${blocked.cliVersion}`;
+		return { reason: `${what} está bloqueada hasta ${blocked.expiresAt} (${blocked.reason})`, blocks: true };
+	}
+	return quotaProblem(profile, await accountQuota(profile), Date.now());
+}
+
+export interface SlotChoice {
+	profileName: string;
+	profile: IduProfile;
+	/** Set when the run moved to another slot: from, to and why. */
+	fallback?: string;
+	/** Set when the slot cannot take the run and nobody else can. */
+	refusal?: string;
+}
+
+/**
+ * Keeps the requested slot while its account can work. Otherwise picks the next
+ * slot of the same role that may see the same data and do the same things.
+ */
+export async function chooseAvailableSlot(request: {
+	profiles: Record<string, IduProfile>;
+	profileName: string;
+	tier?: DataTier;
+	problemOf: (name: string, profile: IduProfile) => Promise<SlotProblem | null>;
+}): Promise<SlotChoice> {
+	const { profiles, profileName, tier, problemOf } = request;
+	const profile = profiles[profileName];
+	const problem = await problemOf(profileName, profile);
+	if (!problem) return { profileName, profile };
+
+	const role = inferProfileRole(profileName, profile);
+	const policy = classifyModelDataPolicy(profile);
+	const mutates = (p: IduProfile): boolean => p.permissions === "workspace";
+	const candidates = Object.entries(profiles)
+		.filter(([name, other]) => {
+			const otherPolicy = classifyModelDataPolicy(other);
+			return (
+				name !== profileName &&
+				role !== "Otros" &&
+				inferProfileRole(name, other) === role &&
+				mutates(other) === mutates(profile) &&
+				// Paid work never ends on a free model, whatever the tier allows.
+				(otherPolicy === "paid" || otherPolicy === policy) &&
+				(!tier || isPolicyAllowed(otherPolicy, tier)) &&
+				// That plan is usually the orchestrator's own.
+				canonicalHarnessName(other.harness) !== "claude"
+			);
+		})
+		.sort((a, b) => extractRoleRank(a[1].description, a[0]) - extractRoleRank(b[1].description, b[0]));
+
+	let low: [string, IduProfile] | undefined;
+	for (const [name, other] of candidates) {
+		const theirs = await problemOf(name, other);
+		if (!theirs) return { profileName: name, profile: other, fallback: `${profileName} → ${name}: ${problem.reason}` };
+		if (!theirs.blocks) low ??= [name, other];
+	}
+	if (!problem.blocks) return { profileName, profile };
+	if (low) return { profileName: low[0], profile: low[1], fallback: `${profileName} → ${low[0]}: ${problem.reason}` };
+	return {
+		profileName,
+		profile,
+		refusal: `Sin agente disponible: ${problem.reason}, y ningún otro agente de ${role} con el mismo nivel de datos puede tomar la tarea. Para usar "${profileName}" de todos modos: --no-rules (o IDU_NO_RULES=1).`,
+	};
+}

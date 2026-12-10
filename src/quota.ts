@@ -55,6 +55,9 @@ export interface QuotaSource {
  * was refused, and long enough that a busy turn reads the cache. */
 export const QUOTA_CACHE_TTL_MS = 600_000;
 
+/** A delegation waits for this answer, so a silent endpoint counts as no answer. */
+const HTTP_TIMEOUT_MS = 10_000;
+
 function unknownSnapshot(id: string, harness: string, reason: string, now: number, stale = false): QuotaSnapshot {
 	return {
 		source: id,
@@ -214,7 +217,7 @@ export const codexQuotaSource: QuotaSource = {
 		const headers: Record<string, string> = { Authorization: `Bearer ${auth.token}` };
 		if (auth.accountId) headers["chatgpt-account-id"] = auth.accountId;
 		try {
-			const res = await fetch("https://chatgpt.com/backend-api/wham/usage", { headers });
+			const res = await fetch("https://chatgpt.com/backend-api/wham/usage", { headers, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
 			if (!res.ok) return unknownSnapshot("codex", "codex", REASON_ENDPOINT, now);
 			return parseCodexUsagePayload(await res.json(), now);
 		} catch {
@@ -287,6 +290,7 @@ export const cmdcQuotaSource: QuotaSource = {
 		}
 		try {
 			const res = await fetch("https://api.commandcode.ai/alpha/billing/credits", {
+				signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
 				headers: { Authorization: `Bearer ${auth.apiKey}` },
 			});
 			if (!res.ok) return unknownSnapshot("cmdc", "commandcode", REASON_ENDPOINT, now);
@@ -650,6 +654,38 @@ export async function readQuotaSnapshots(options: ReadQuotaOptions = {}): Promis
 	const snapshots = await readAllLive(now);
 	writeCache(cachePath, snapshots, now);
 	return snapshots;
+}
+
+/** These answer over plain HTTP. The others run a model, so nothing asks them on its own. */
+const FREE_TO_ASK = new Set(["codex", "commandcode"]);
+
+/**
+ * One CLI's reading for the check before each delegation. It never spends quota:
+ * a source that costs a model call answers with its last reading, however old,
+ * and the caller decides what still holds. Null when there is nothing to say.
+ */
+export async function readHarnessQuota(
+	harness: string,
+	options: { cachePath?: string; now?: number; sources?: QuotaSource[] } = {},
+): Promise<QuotaSnapshot | null> {
+	const now = options.now ?? Date.now();
+	const cachePath = options.cachePath ?? QUOTA_CACHE_PATH;
+	const file = readJsonFile<QuotaCacheFile>(cachePath);
+	const snapshots = file?.version === 1 && Array.isArray(file.snapshots) ? file.snapshots.filter(isUsableSnapshot) : [];
+	const last = snapshots.find((snap) => snap.harness === harness && !snap.unknownReason) ?? null;
+	const age = last ? now - Date.parse(last.capturedAt) : Number.POSITIVE_INFINITY;
+	if (age >= 0 && age < QUOTA_CACHE_TTL_MS) return last;
+
+	// Unit tests run with the real user folder and must not call real accounts.
+	const sources = options.sources ?? (process.env.NODE_TEST_CONTEXT ? [] : QUOTA_SOURCES);
+	const source = sources.find((s) => s.harness === harness);
+	if (!source || !FREE_TO_ASK.has(harness) || !source.available()) return last;
+	const live = await source.read(now);
+	if (live.unknownReason) return last;
+	// The file keeps its own date: only this CLI was asked, and the full read must still see the rest as old.
+	const cachedAt = file?.version === 1 ? Date.parse(file.cachedAt) : 0;
+	writeCache(cachePath, [...snapshots.filter((snap) => snap.harness !== harness), live], Number.isFinite(cachedAt) ? cachedAt : 0);
+	return live;
 }
 
 // ----------------------------------------------------------------- format

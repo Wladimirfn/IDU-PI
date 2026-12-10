@@ -247,6 +247,12 @@ architecture choices, rejected approaches, and the reason a workaround exists.
      `idu_worker({ action: "result", run_id: runId })` before continuing.
    - NEVER end your turn saying "I'll wait" or "checking later".
 
+   *Automatic fallback*: each delegation checks the account that would pay. When it is spent or
+   blocked, the run moves to the next slot of the same role, permissions and data tier, never from a
+   paid model to a free one and never to Claude. Report the `fallback` field of the result to the user.
+   `Sin agente disponible` means nobody else could take it: tell the user, do not retry in a loop and do
+   not add `--no-rules` on your own.
+
    *Quota check first*: before a heavy or repeated dispatch, call `idu_project({ action: "capabilities", only_quota: true })`. It returns `{ quota: [...] }`; do not pass `include_quota`.
    - Every figure is **REMAINING**, never used. `billingModel: "plan"` is a self-refilling
      rate limit, not money.
@@ -257,7 +263,8 @@ architecture choices, rejected approaches, and the reason a workaround exists.
    - Only `claude`, `antigravity`, `commandcode` and `codex` expose a quota probe, and one
      harness may meter model families separately (e.g. Gemini vs Claude inside
      antigravity). `mcode`, `opencode` and `gentle-shell` have no headless probe and always
-     report `unknownReason` — treat them as off-plan alternatives.
+     report `unknownReason` — treat them as off-plan alternatives. Their limits are learned from
+     the first failure.
    - Do NOT pass `fresh_quota` reflexively: codex and commandcode answer over HTTP for
      free, while claude and antigravity each spend one model call.
 
