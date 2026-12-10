@@ -215,6 +215,25 @@ test("a key the agent prints never leaves the lab, however the output is cut", (
 	assert.equal(mask.end(), "next [REDACTED]");
 });
 
+/** A user folder with only this Command Code price catalog, so the test does not read the real machine. */
+function withPrices(data: unknown[], fn: () => void): void {
+	const home = mkdtempSync(join(tmpdir(), "idu-lab-prices-"));
+	const dir = join(home, ".commandcode", "cache", "model-catalog", "v1");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, "catalog.json"), JSON.stringify({ body: { data } }));
+	const before = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+	process.env.HOME = process.env.USERPROFILE = home;
+	try {
+		fn();
+	} finally {
+		for (const key of ["HOME", "USERPROFILE"] as const) {
+			if (before[key] === undefined) delete process.env[key];
+			else process.env[key] = before[key];
+		}
+		rmSync(home, { recursive: true, force: true });
+	}
+}
+
 test("only a free model that does not train on prompts, or a paid one of Command Code, may attack the user's project", () => {
 	const slot = (model: string) => ({ harness: "opencode", model });
 	assert.equal(labSlotRefusal(slot("opencode/hy4-flash-free"), true), null);
@@ -222,7 +241,8 @@ test("only a free model that does not train on prompts, or a paid one of Command
 	assert.equal(labSlotRefusal(slot("opencode/iceman-free")), null, "a public repo has nothing to hide");
 	assert.match(labSlotRefusal(slot("opencode-go/kimi-k3.1-pro"), true) ?? "", /Command Code/);
 	const paid = { harness: "cmdc", model: "deepseek/deepseek-v4.1-flash" };
-	assert.equal(labSlotRefusal(paid, true), null);
+	withPrices([], () => assert.match(labSlotRefusal(paid, true) ?? "", /entrenar/, "without a known price nothing proves it is paid"));
+	withPrices([{ id: paid.model, pricing: { inputCost: 0.15, outputCost: 0.6 } }], () => assert.equal(labSlotRefusal(paid, true), null));
 	assert.match(labSlotRefusal(paid) ?? "", /repositorio ajeno/, "its key never shares a lab with someone else's repo");
 	assert.match(labSlotRefusal({ harness: "commandcode", model: "reflection/beam:free" }, true) ?? "", /entrenar/);
 	const task = buildLabTask(".", "El login");
