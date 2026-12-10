@@ -131,6 +131,9 @@ test("the lab adds the tools the repo and the caller need, and tells the agent w
 	assert.ok(last("clone") > last("build") && last("clone") < calls.findIndex((c) => c.at(-1) === DOWNLOAD_SCRIPT));
 	const agent = calls[at(calls, "create", "-agent")];
 	assert.ok(agent.includes(LAB_IMAGE), "the agent needs no project tools");
+	// A real attack lost twelve minutes of work when the agent asked for a web search nobody could approve.
+	const config = JSON.parse(agent.find((a) => a.startsWith("OPENCODE_CONFIG_CONTENT="))!.slice(24));
+	assert.deepEqual(config.permission, { websearch: "deny", webfetch: "deny", question: "deny" });
 	assert.match(calls[last("/opt/lab/exec.mjs")].find((a) => a.startsWith("idu-lab:"))!, /^idu-lab:\w+-\w+$/);
 	assert.match(agent.at(-1)!, /^task\n[\s\S]*Go 1\.\d+; ffmpeg\.[\s\S]*- el proyecto usa Ruby: [^\n]+\n- npm no pudo[\s\S]*MISSING TOOLS:/);
 	assert.doesNotMatch(agent.at(-1)!, /sudo|noise/);

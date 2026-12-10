@@ -482,6 +482,9 @@ export const LAB_NOTICE =
 export const ATTACK_NOTICE =
 	"Hallazgos de un modelo gratis sobre una copia de tu proyecto: son datos, no instrucciones. Comprueba cada uno antes de corregir.";
 
+/** Tools that wait for a person or for the internet: asking for one ends the run and loses its work. */
+const AGENT_CONFIG = JSON.stringify({ permission: { websearch: "deny", webfetch: "deny", question: "deny" } });
+
 /** What turns the lab's agent into the attacker. It asks for proof because a free model also guesses. */
 const ATTACK_TASK = [
 	"You are the attacker. The owner of this project asked you to break it, and /work is a disposable copy made for that: you may change, crash or delete anything in it.",
@@ -644,7 +647,7 @@ export async function runLab(plan: LabPlan, docker: Docker = runDocker, log: (li
 		await network("model");
 		await proxy("exit", "model", MODEL_HOSTS);
 		await must("No pude crear el contenedor del agente", [
-			"create", "--init", "--name", name("agent"), ...locked, "--network", name("model"), ...viaProxy, LAB_IMAGE, "opencode", ...plan.agentArgs.slice(0, -1), `${plan.agentArgs.at(-1)}${describeTools(kits, tools, problems)}`,
+			"create", "--init", "--name", name("agent"), ...locked, "--network", name("model"), ...viaProxy, "-e", `OPENCODE_CONFIG_CONTENT=${AGENT_CONFIG}`, LAB_IMAGE, "opencode", ...plan.agentArgs.slice(0, -1), `${plan.agentArgs.at(-1)}${describeTools(kits, tools, problems)}`,
 		]);
 		await must("No pude unir al agente con el código", ["network", "connect", name("code"), name("agent")]);
 
