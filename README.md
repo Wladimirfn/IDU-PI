@@ -398,7 +398,7 @@ Una flota puede declarar un nivel, e idu-pi elige el que necesita cada delegaci�
 |---|---|---|
 | `critico` | Solo de pago | Claves, login, pagos, datos de clientes, seguridad |
 | `normal` | De pago, más los gratis que no entrenan con tus datos | Tus proyectos y tu computador |
-| `libre` | Cualquiera, aunque guarde o entrene con lo que ve | Solo repos públicos en un contenedor aislado (todavía no disponible) |
+| `libre` | Cualquiera, aunque guarde o entrene con lo que ve | Solo repos públicos, en el laboratorio aislado (`--repo`) |
 
 ```bash
 idupi fleet tier default normal            # tu flota actual
@@ -416,6 +416,29 @@ idupi fleet tier                           # nivel de cada flota y agentes bloqu
 - Los gratis permitidos en `normal` están en `src/data-tiers.ts`, revisados uno por uno. Un gratis que no está ahí, o un
   modelo sin precio conocido, se trata como `libre`.
 - Si un archivo de flota con nivel se daña, idu-pi no delega hasta que lo repares.
+
+### Laboratorio aislado: descargar y correr un repo público
+
+```bash
+idu-pi delegate "Corre los tests y di si algo huele a malicioso" --repo https://github.com/dueño/proyecto
+idu-pi lab                  # laboratorios en uso
+idu-pi lab clean            # borra restos de ejecuciones cortadas; --image borra también la imagen
+```
+
+Necesita Docker corriendo (los contenedores son Linux). La primera vez prepara una imagen de unos 2 GB y tarda
+unos minutos.
+
+- **El código y el agente van separados.** El repo corre en un contenedor sin internet, sin tu red y sin carpetas
+  de tu computador. El agente trabaja desde otro, que solo alcanza el servidor del modelo.
+- **Sin credenciales.** Solo corren modelos gratis de OpenCode (`opencode/...-free`), que no piden clave. Configúralos
+  en la flota de nivel `libre`.
+- **Sin límite de tiempo ni de memoria.** Termina cuando el agente termina, o si se cae un contenedor que necesita.
+- **Se limpia solo.** Borra lo que creó, también si falla o lo matas. Nunca toca tus otros contenedores.
+- **Qué acepta:** repos públicos de GitHub, GitLab y Codeberg. Instala dependencias de Node y Python sin ejecutar los
+  scripts de instalación de npm. No recibe archivos tuyos, no retoma sesiones y devuelve solo texto.
+- **El resultado no es confiable:** un repo malicioso puede influir en lo que el agente escribe. Viene con un aviso
+  (`notice`).
+- **Límite:** Docker aísla mucho, pero no garantiza nada contra un ataque que rompa el propio Docker.
 
 ### Comparar un modelo contra el que ya tiene el slot
 

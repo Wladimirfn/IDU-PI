@@ -130,6 +130,8 @@ export interface DelegateRequest {
 	allowEngramWrite?: boolean;
 	/** Bypass ~/.idu/remediations.json (kill-switch; records activeRuleSetHash: null). */
 	noRules?: boolean;
+	/** Public repo to download and run in the isolated lab; the worker sees only that repo. */
+	repo?: string;
 }
 
 export interface MemoryCandidateProvenance {
@@ -234,6 +236,9 @@ export interface DelegateResult {
 	/** Data tier the run executes under, and why; unset when no fleet declares a tier. */
 	tier?: DataTier;
 	tierReason?: string;
+	/** Public repo a lab run examined, and the warning its text must be read with. */
+	repo?: string;
+	notice?: string;
 	profile: string;
 	harness: string;
 	model?: string;
@@ -360,6 +365,8 @@ export interface RunnerSpec {
 	streams?: boolean;
 	verbose?: boolean;
 	noRules?: boolean;
+	/** Isolated lab run: the runner removes its containers on every exit. */
+	lab?: boolean;
 }
 
 export interface SessionTreeEntry {

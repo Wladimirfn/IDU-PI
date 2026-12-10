@@ -347,6 +347,7 @@ export async function handleDelegate(args: HandlerArgs): Promise<unknown> {
 			parentSessionId,
 			fork,
 			allowEngramWrite,
+			...(args.repo !== undefined ? { repo: String(args.repo) } : {}),
 		},
 		asyncExec,
 	);
@@ -376,6 +377,7 @@ export async function handleDelegateParallel(args: HandlerArgs): Promise<unknown
 				parentSessionId: t.parent_session_id ? String(t.parent_session_id) : undefined,
 				fork: Boolean(t.fork),
 				allowEngramWrite: Boolean(t.allow_engram_write ?? args.allow_engram_write),
+				...(t.repo !== undefined ? { repo: String(t.repo) } : {}),
 			},
 			true,
 		),

@@ -25,6 +25,8 @@ export function routeFleetByTier(request: {
 	contextFiles?: string[];
 	/** Tier of the session being resumed, forked or extended; only read when some fleet is tiered. */
 	sessionTier?: () => DataTier | undefined;
+	/** The run sees only a public repo in the isolated lab, so `libre` is enough. */
+	isolated?: boolean;
 }): TierRouting {
 	const effective = resolveEffectiveFleet({ fleet: request.fleet, workingDir: request.workingDir });
 	const fleets = listDeclaredTiers();
@@ -34,10 +36,18 @@ export function routeFleetByTier(request: {
 		throw new Error(`El archivo de flota ${damaged.path} está dañado y declara un nivel de datos. Repáralo o restaura su copia .bak antes de delegar.`);
 	}
 	const tiered = declared.filter((f) => f.tier !== undefined);
-	if (tiered.length === 0) return { effective };
+	if (tiered.length === 0 && !request.isolated) return { effective };
 	const invalid = tiered.find((f) => !isDataTier(f.tier));
 	if (invalid) {
 		throw new Error(`Nivel de datos inválido "${invalid.tier}" en ${invalid.path}. Corrígelo con: idu-pi fleet tier <flota> <critico|normal|libre>`);
+	}
+	if (request.isolated) {
+		const libre = effective.source === "explicit" ? undefined : fleets.find((f) => f.tier === "libre");
+		return {
+			effective: libre ? resolveEffectiveFleet({ fleet: libre.name }) : effective,
+			tier: "libre",
+			reason: "solo ve un repositorio público, en contenedores aislados",
+		};
 	}
 	const ownTier = declared[0].tier as DataTier | undefined;
 
@@ -58,7 +68,7 @@ export function routeFleetByTier(request: {
 	if (effective.source === "explicit") {
 		if (ownTier === "libre") {
 			throw new Error(
-				`La flota "${effective.fleetName}" es de nivel "libre" y solo puede usarse dentro de un contenedor aislado, que idu-pi todavía no tiene. ` +
+				`La flota "${effective.fleetName}" es de nivel "libre" y solo puede usarse en el laboratorio de contenedores aislados, con un repositorio público (repo). ` +
 					`Esta tarea ${floor.reason}: necesita "${floor.tier}". Quita el parámetro fleet y idu-pi elige el nivel.`,
 			);
 		}
