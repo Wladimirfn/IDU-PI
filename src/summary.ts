@@ -183,6 +183,9 @@ function withPriorStructuredDeliverable(trailing: string, assistantTexts: string
 	return prior ? `${prior}\n\n${cleanTrailing}` : cleanTrailing;
 }
 
+/** A closing word that carries no answer of its own. */
+const BARE_ACK_RE = /^\W*(?:(?:all |task )?(?:done|complete|completed|finished)|ok|okay|listo|hecho|terminado|completado)\W*$/iu;
+
 const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 
 function stripBomAndAnsi(text: string): string {
@@ -418,9 +421,9 @@ export function extractSummaryOutcome(
 	} else if (assistantTexts.length > 0) {
 		const nonEmpty = assistantTexts.map((t) => t.trim()).filter(Boolean);
 		if (nonEmpty.length > 0) {
-			// Skip trivial trailing acks (< 20 chars) when an earlier substantive message exists,
-			// while still capturing concise 20-100 char final replies instead of stale preambles.
-			const lastMeaningful = [...nonEmpty].reverse().find((t) => t.length >= 20) ?? nonEmpty[nonEmpty.length - 1];
+			// The last message is the answer, however short ("31 passed, 0 failed"). Only a bare
+			// acknowledgement gives way to the message before it.
+			const lastMeaningful = [...nonEmpty].reverse().find((t) => !BARE_ACK_RE.test(t)) ?? nonEmpty[nonEmpty.length - 1];
 			summary = withPriorStructuredDeliverable(lastMeaningful, nonEmpty, sawExitPlanDenial);
 		}
 	} else {
