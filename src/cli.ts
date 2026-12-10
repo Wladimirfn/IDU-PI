@@ -1688,6 +1688,8 @@ function printUsage(out: (line: string) => void = console.log): void {
 }
 
 main().catch((err) => {
-	console.error("Fatal error:", err);
+	// A refusal explains itself; the stack only helps when the program broke.
+	if (err instanceof Error && err.constructor === Error && !("code" in err)) console.error(`Error: ${err.message}`);
+	else console.error("Fatal error:", err);
 	process.exit(1);
 });

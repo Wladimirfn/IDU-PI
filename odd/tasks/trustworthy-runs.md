@@ -25,3 +25,4 @@ Branch: `feat/trustworthy-runs`, on top of `feat/red-team-lab`. Delivery: ask-on
 - L4 T1 done: 1aea5ca. Replayed over the 352 past runs it marks the 7 of L2 and no other.
 - L5 T2 done: 3580595. `opencode api GET /api/model` lists 650 models with their efforts in under a second and explains the five failures of L3. S2 was reworded from refusing to adjusting, as idu-pi already does for Command Code, and because model tests are manual by the user's decision. No current slot has an effort its model lacks.
 - L6 T3: a bare role runs on its first slot; `set-agent` still needs the exact name. The protocol skill opens with "Start here".
+- L7 A model that had never seen idu-pi (`audit` role, Gemini) read only "Start here" (238 words, the whole guide has over 3000) and wrote the right call. It named gaps: where `run_id` comes from, how to resume, whether a `fallback` needs another run. All closed. A refusal now prints its message without a stack trace.

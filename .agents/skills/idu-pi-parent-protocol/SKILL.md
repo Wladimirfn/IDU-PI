@@ -32,13 +32,15 @@ This section is enough for ordinary work. The rest is reference: open a section 
 2. Delegate: `idu_delegate({ action: "run", profile: "audit", task: "...", working_dir: "...", async: true })`.
    Leave `fleet` out: idu-pi picks the models that may see the data, skips accounts without quota and
    fits the effort to the model.
-3. Wait: `idu_worker({ action: "wait", run_id })`, again until it ends.
-4. Read the result before trusting it:
+   It answers at once with `runId` and `sessionId`.
+3. Wait: `idu_worker({ action: "wait", run_id: "<runId>" })`. Repeat while `status` is `running`.
+4. Read `status` and `summary` (the worker's answer) before trusting them:
    - `completed`: there is a final answer. It is still a claim: check what matters.
    - `completed` and the summary starts with `[INCOMPLETE: ...]`: the worker stopped halfway or was cut.
-     Look at the work itself, or resume the session.
+     Look at the work itself, or resume it: the same call as in step 2 plus `session_id: "<sessionId>"`.
    - `failed`: `error` says why. Do not use its text as an answer.
-   - `fallback`, `effortNote`, `notice`: idu-pi changed something or warns you. Tell the user.
+   - `fallback`, `effortNote`, `notice`: idu-pi used another agent, used another effort, or warns you. Tell the user;
+     there is nothing to run again.
 
 Never delegate from inside a worker (`IDU_WORKER=true`), and never create roles or slots without the user's approval.
 
