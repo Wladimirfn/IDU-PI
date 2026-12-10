@@ -29,6 +29,14 @@ test("an account is avoided from 5% down and blocked at 0%, and a low reading ho
 	assert.equal(quotaProblem(GEMINI, reading("antigravity", { "gemini-models": [null, at(40)] }), NOW), null, "unknown is not zero");
 	assert.equal(quotaProblem(GEMINI, reading("antigravity", { "gemini-models": [0, null] }, at(-1)), NOW), null, "without a reset date an old reading proves nothing");
 	assert.equal(quotaProblem(GEMINI, null, NOW), null);
+	for (const meter of [
+		{ week: { remainingPercent: "0", resetsAt: at(40) } }, { week: { remainingPercent: "abc", resetsAt: at(40) } },
+		{ week: { remainingPercent: true, resetsAt: at(40) } }, { week: null }, "abc", null,
+	]) {
+		const damaged = { ...agy, meters: { "gemini-models": { id: "g", label: "g", windows: meter } } } as unknown as QuotaSnapshot;
+		assert.equal(quotaProblem(GEMINI, damaged, NOW), null, `damaged cache: ${JSON.stringify(meter)}`);
+	}
+	assert.equal(quotaProblem(GEMINI, { ...agy, meters: { "gemini-models": null } } as unknown as QuotaSnapshot, NOW), null);
 });
 
 test("the check reads only the accounts that answer for free, and keeps the last answer of the others", async () => {
@@ -84,6 +92,19 @@ test("a blocked slot hands its run to the next one of the same role that may see
 	assert.match(none.refusal!, /audit-5 sin cuota.*--no-rules/);
 	const last = await choose(profiles, "audit-5", { "audit-5": false, "audit-4": false, "audit-6": true });
 	assert.deepEqual([last.profileName, last.fallback, last.refusal], ["audit-5", undefined, undefined], "nobody is better, so it goes ahead");
+});
+
+test("a misspelled slot is skipped and does not cancel the change for the rest of the fleet", async () => {
+	const profiles = { "audit-5": GEMINI, "audit-1": { harness: "opencode", model: 5 } as unknown as IduProfile, "audit-2": {} as IduProfile, "audit-3": AGY_CLAUDE };
+	assert.equal((await choose(profiles, "audit-5", { "audit-5": true })).profileName, "audit-3");
+	const failing = await chooseAvailableSlot({
+		profiles: { "audit-5": GEMINI, "audit-1": slot("codex", "gpt-x"), "audit-3": AGY_CLAUDE }, profileName: "audit-5",
+		problemOf: async (name) => {
+			if (name === "audit-1") throw new Error("no se pudo revisar");
+			return name === "audit-5" ? { reason: "sin cuota", blocks: true } : null;
+		},
+	});
+	assert.equal(failing.profileName, "audit-3");
 });
 
 test("a free model may take over from another free one, and only where the tier allows it", async () => {

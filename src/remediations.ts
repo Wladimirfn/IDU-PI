@@ -106,9 +106,11 @@ export function resolveAccountKey(profile: Pick<IduProfile, "harness" | "provide
 	const harness = (profile.harness || "unknown").trim().toLowerCase();
 	const model = (profile.model || "").trim().toLowerCase();
 	// OpenCode names the provider inside the model: `opencode-go/x` is its paid
-	// plan and `opencode/x` another account, the one with the free models.
+	// plan and `opencode/x` another account, the one with the free models. Other
+	// providers hold a key of their own there, never another CLI's subscription.
 	const named = harness === "opencode" && model.includes("/") ? model.slice(0, model.indexOf("/")) : "";
-	const provider = (profile.provider || named).trim().toLowerCase();
+	const own = ["", "opencode", "opencode-go", "commandcode"].includes(named);
+	const provider = (profile.provider || (own ? named : `opencode/${named}`)).trim().toLowerCase();
 
 	if (harness === "antigravity" || harness === "agy") {
 		if (model.includes("gemini")) return "antigravity:gemini-models";

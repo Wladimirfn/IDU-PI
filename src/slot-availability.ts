@@ -20,13 +20,16 @@ export function quotaProblem(profile: IduProfile, snapshot: QuotaSnapshot | null
 	const meters = Object.values(snapshot.meters);
 	const meterId = resolveAccountKey(profile).split(":")[1];
 	const meter = snapshot.meters[meterId] ?? (meters.length === 1 ? meters[0] : undefined);
+	// The reading may come from a damaged file: whatever is not a number is unknown.
+	const windows = meter?.windows && typeof meter.windows === "object" ? Object.entries(meter.windows) : [];
 	const age = nowMs - Date.parse(snapshot.capturedAt);
 	let worst: { label: string; left: number; resetsAt: string | null } | null = null;
-	for (const [label, window] of Object.entries(meter?.windows ?? {})) {
-		const left = window.remainingPercent;
+	for (const [label, window] of windows) {
+		const left: unknown = window?.remainingPercent;
+		if (typeof left !== "number" || !Number.isFinite(left)) continue;
 		// What is left only goes down until the reset, so an old low reading still holds.
 		const holds = window.resetsAt ? Date.parse(window.resetsAt) > nowMs : age < QUOTA_CACHE_TTL_MS;
-		if (left === null || !holds || left > LOW_QUOTA_PERCENT) continue;
+		if (!holds || left > LOW_QUOTA_PERCENT) continue;
 		if (!worst || left < worst.left) worst = { label, left, resetsAt: window.resetsAt };
 	}
 	if (!worst) return null;
@@ -79,29 +82,40 @@ export async function chooseAvailableSlot(request: {
 	const problem = await problemOf(profileName, profile);
 	if (!problem) return { profileName, profile };
 
+	// One slot that cannot be read or checked is skipped; the others still count.
+	const usable = (test: () => boolean): boolean => {
+		try {
+			return test();
+		} catch {
+			return false;
+		}
+	};
 	const role = inferProfileRole(profileName, profile);
 	const policy = classifyModelDataPolicy(profile);
 	const mutates = (p: IduProfile): boolean => p.permissions === "workspace";
 	const candidates = Object.entries(profiles)
-		.filter(([name, other]) => {
-			const otherPolicy = classifyModelDataPolicy(other);
-			return (
-				name !== profileName &&
-				role !== "Otros" &&
-				inferProfileRole(name, other) === role &&
-				mutates(other) === mutates(profile) &&
-				// Paid work never ends on a free model, whatever the tier allows.
-				(otherPolicy === "paid" || otherPolicy === policy) &&
-				(!tier || isPolicyAllowed(otherPolicy, tier)) &&
-				// That plan is usually the orchestrator's own.
-				canonicalHarnessName(other.harness) !== "claude"
-			);
-		})
+		.filter(([name, other]) =>
+			usable(() => {
+				const otherPolicy = classifyModelDataPolicy(other);
+				return (
+					name !== profileName &&
+					role !== "Otros" &&
+					inferProfileRole(name, other) === role &&
+					mutates(other) === mutates(profile) &&
+					// Paid work never ends on a free model, whatever the tier allows.
+					(otherPolicy === "paid" || otherPolicy === policy) &&
+					(!tier || isPolicyAllowed(otherPolicy, tier)) &&
+					// That plan is usually the orchestrator's own.
+					canonicalHarnessName(other.harness) !== "claude"
+				);
+			}),
+		)
 		.sort((a, b) => extractRoleRank(a[1].description, a[0]) - extractRoleRank(b[1].description, b[0]));
 
 	let low: [string, IduProfile] | undefined;
 	for (const [name, other] of candidates) {
-		const theirs = await problemOf(name, other);
+		const theirs = await problemOf(name, other).catch(() => undefined);
+		if (theirs === undefined) continue;
 		if (!theirs) return { profileName: name, profile: other, fallback: `${profileName} → ${name}: ${problem.reason}` };
 		if (!theirs.blocks) low ??= [name, other];
 	}
