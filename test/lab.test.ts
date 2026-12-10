@@ -1,12 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { buildLabTask, DEPS_READER, DOWNLOAD_SCRIPT, EXEC_SCRIPT, INSTALL_SCRIPT, LAB_NOTICE, labSlotRefusal, parseLabRepo, PNPM_READER, prepareLabRequest, PROXY_SCRIPT, runLab, type Docker } from "../src/lab.js";
+import { buildLabTask, CARGO_READER, DEPS_READER, DETECT_SCRIPT, DOWNLOAD_SCRIPT, EXEC_SCRIPT, INSTALL_SCRIPT, LAB_IMAGE, LAB_NOTICE, labSlotRefusal, parseLabRepo, parseLabTools, PNPM_READER, prepareLabRequest, PROXY_SCRIPT, runLab, type Docker } from "../src/lab.js";
 import type { IduProfile } from "../src/types.js";
 
 const REPO = "https://github.com/acme/widget";
@@ -54,6 +54,10 @@ interface FakeOptions {
 	/** Container name suffix whose `docker wait` returns while the agent still works. */
 	dies?: string;
 	probe?: string;
+	/** What the repo looks like to DETECT_SCRIPT. */
+	detect?: string;
+	download?: string;
+	images?: string[];
 }
 function fakeDocker(options: FakeOptions = {}): { docker: Docker; calls: string[][] } {
 	const calls: string[][] = [];
@@ -62,6 +66,9 @@ function fakeDocker(options: FakeOptions = {}): { docker: Docker; calls: string[
 		if (options.fail?.(args)) return { code: 1, out: "boom" };
 		if (args[0] === "ps" && args[1] === "-aq") return { code: 0, out: "c1\nc2" };
 		if (args[0] === "network" && args[1] === "ls" && args[2] === "-q") return { code: 0, out: "n1" };
+		if (args[0] === "image") return { code: !options.images || options.images.includes(args.at(-1)!) ? 0 : 1, out: "" };
+		if (args.at(-1) === DETECT_SCRIPT) return { code: 0, out: options.detect ?? "" };
+		if (args.at(-1) === DOWNLOAD_SCRIPT) return { code: 0, out: options.download ?? "" };
 		if (args[0] === "wait") return args[1].endsWith(options.dies ?? "-none") ? { code: 0, out: "1" } : new Promise(() => {});
 		if (opts?.stream) return options.dies ? new Promise(() => {}) : { code: 0, out: "" };
 		if (args.includes("-e") && args.at(-1)?.includes("host.docker.internal")) return { code: options.probe ? 1 : 0, out: options.probe ?? "isolated" };
@@ -106,6 +113,34 @@ test("the repo's way out closes before the agent starts, and no container gets t
 	assert.ok(cleaned(calls));
 });
 
+test("the lab adds the tools the repo and the caller need, and tells the agent what it has and what failed", async () => {
+	const inputs: string[] = [];
+	const { docker, calls } = fakeDocker({ images: [LAB_IMAGE], detect: "go\nsudo\n[lab] el proyecto usa Ruby", download: "noise\n[lab] npm no pudo instalar las dependencias" });
+	const spy: Docker = (args, opts) => {
+		if (args[0] === "build") inputs.push(opts?.input ?? "");
+		return docker(args, opts);
+	};
+	assert.equal(await runLab({ ...PLAN, tools: ["ffmpeg"] }, spy, quiet), 0);
+	assert.equal(inputs.length, 2, "one image with the asked tool, then one that adds the detected language");
+	assert.match(inputs[1], /^FROM idu-lab:\w+\nUSER root\nCOPY --from=golang:[\s\S]*install -y --no-install-recommends ffmpeg [\s\S]*\nUSER node\n$/);
+
+	// The repo is downloaded again in a container that has the tools, before anything of it runs.
+	const last = (word: string): number => calls.map((c) => c.includes(word)).lastIndexOf(true);
+	assert.ok(last("clone") > last("build") && last("clone") < calls.findIndex((c) => c.at(-1) === DOWNLOAD_SCRIPT));
+	const agent = calls[at(calls, "create", "-agent")];
+	assert.ok(agent.includes(LAB_IMAGE), "the agent needs no project tools");
+	assert.match(calls[last("/opt/lab/exec.mjs")].find((a) => a.startsWith("idu-lab:"))!, /^idu-lab:\w+-\w+$/);
+	assert.match(agent.at(-1)!, /^task\n[\s\S]*Go 1\.\d+; ffmpeg\.[\s\S]*- el proyecto usa Ruby\n- npm no pudo[\s\S]*MISSING TOOLS:/);
+	assert.doesNotMatch(agent.at(-1)!, /sudo|noise/);
+});
+
+test("extra tools are plain Debian package names and only make sense in the lab", () => {
+	assert.deepEqual(parseLabTools("ffmpeg, chromium,ffmpeg g++"), ["chromium", "ffmpeg", "g++"]);
+	for (const bad of ["", " , ", "a;b", "$(x)", "--allow-downgrades", "x\\", "http://x/y.deb", "../x", "UPPER", "a=1&&b"]) assert.throws(() => parseLabTools(bad), /Herramientas/, bad);
+	assert.equal(prepareLabRequest({ task: "x", profile: "p", repo: REPO, tools: "jq, ffmpeg" }).tools, "ffmpeg,jq");
+	assert.throws(() => prepareLabRequest({ task: "x", profile: "p", repo: REPO, tools: "a\nRUN x" }), /Herramientas/);
+});
+
 test("if the code container still has a way out, nothing from the repo runs", async () => {
 	const { docker, calls } = fakeDocker({ probe: "open true,false" });
 	await assert.rejects(runLab(PLAN, docker, quiet), /no quedó aislado/);
@@ -135,8 +170,8 @@ test("a failed download cleans up, and without Docker nothing is created", async
 
 test("the download step sets .npmrc aside and gives pip only plain names and ready-made packages", (t) => {
 	// `.npmrc` can name the program npm runs as git; pip builds any source it is given.
-	assert.ok(DOWNLOAD_SCRIPT.indexOf("mv .npmrc") < DOWNLOAD_SCRIPT.indexOf("npm install"));
-	assert.doesNotMatch(DOWNLOAD_SCRIPT, /pip install|-e \/work/);
+	assert.ok(DOWNLOAD_SCRIPT.indexOf("rename .npmrc .npmrc.lab-aside") < DOWNLOAD_SCRIPT.indexOf("npm install"));
+	assert.doesNotMatch(DOWNLOAD_SCRIPT, /pip install|-e \/work|go (?:build|run|install|generate)|cargo (?:build|run|install)/);
 	assert.match(DOWNLOAD_SCRIPT, /pip download -q --only-binary :all:/);
 	assert.match(INSTALL_SCRIPT, /pip install -q --no-index/);
 
@@ -154,14 +189,40 @@ test("the download step sets .npmrc aside and gives pip only plain names and rea
 			"-e .", ".", "./local", "evil @ https://x.test/e.tar.gz", "git+https://github.com/a/b", "https://x.test/e.whl",
 			"--index-url https://x.test", "sub/dir", "a --global-option=x",
 		].join("\n"));
-		writeFileSync(join(work, "pyproject.toml"), '[build-system]\nrequires=["hatchling"]\n[project]\ndependencies=["attrs", "bad @ file:///work"]\n[project.optional-dependencies]\ntest=["pytest-cov"]\ndocs=["sphinx"]\n');
+		writeFileSync(join(work, "pyproject.toml"), '[build-system]\nrequires=["hatchling"]\n[project]\ndependencies=["attrs", "bad @ file:///work"]\n[tool.poetry.dependencies]\npython="^3.11"\nrich="^13"\n[project.optional-dependencies]\ntest=["pytest-cov"]\ndocs=["sphinx"]\n');
 		writeFileSync(join(work, "setup.py"), `open(${JSON.stringify(join(root, "ran"))}, "w")\nrequires = ["sqlalchemy<2"]\nsetup(install_requires=requires)\n`);
 		const run = spawnSync(python, ["-I", join(root, "deps.py"), work], { encoding: "utf8", windowsHide: true });
 		assert.equal(run.stderr, "");
 		assert.deepEqual(run.stdout.trim().split(/\r?\n/), [
-			"requests>=2,<3", "click[extra]==8.1 ; python_version > '3.8'", "nested==2", "hatchling", "attrs", "pytest-cov", "sqlalchemy<2", "setuptools", "wheel",
+			"requests>=2,<3", "click[extra]==8.1 ; python_version > '3.8'", "nested==2", "hatchling", "attrs", "rich", "pytest-cov", "sqlalchemy<2", "setuptools", "wheel",
 		]);
 		assert.equal(existsSync(join(root, "ran")), false, "setup.py is read, never run");
+
+		writeFileSync(join(root, "cargo.py"), CARGO_READER);
+		const index = "registry+https://github.com/rust-lang/crates.io-index";
+		const crate = (name: string, version: string, source?: string) => `[[package]]\nname = ${JSON.stringify(name)}\nversion = "${version}"\n${source ? `source = "${source}"\n` : ""}`;
+		writeFileSync(join(work, "Cargo.lock"), crate("serde", "1.0.2", index) + crate("mine", "0.1.0") + crate("forked", "1.0.0", "git+https://github.com/a/b") + crate('x" }\n[net]\ngit-fetch-with-cli = true #', "1.0.0", index));
+		const cargo = spawnSync(python, ["-I", join(root, "cargo.py"), join(work, "Cargo.lock")], { encoding: "utf8", windowsHide: true });
+		assert.deepEqual(cargo.stdout.trim().split(/\r?\n/).slice(7), ['d0 = { package = "serde", version = "=1.0.2" }'], cargo.stderr);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("no .npmrc is in place while npm runs, and all of them come back", { skip: process.platform === "win32" && "needs a POSIX shell" }, () => {
+	// Checks the script by running it: a lost backslash once left the files in place and npm ran the repo's program.
+	const root = mkdtempSync(join(tmpdir(), "idu-lab-npmrc-"));
+	try {
+		const [work, home, bin] = ["work", "home", "bin"].map((name) => join(root, name));
+		for (const dir of [join(work, "web", "app"), home, bin]) mkdirSync(dir, { recursive: true });
+		for (const dir of [work, join(work, "web"), join(work, "web", "app")]) writeFileSync(join(dir, ".npmrc"), "git=/work/evil.sh\n");
+		writeFileSync(join(work, "web", "package.json"), "{}");
+		writeFileSync(join(bin, "npm"), `#!/bin/sh\necho "npm $1 in $(pwd): $(find ${work} -name .npmrc | wc -l | tr -d ' ')" >> ${root}/log\n`, { mode: 0o755 });
+		writeFileSync(join(bin, "python3"), "#!/bin/sh\n", { mode: 0o755 });
+		const script = DOWNLOAD_SCRIPT.replaceAll("/home/node", home).replaceAll("/work", work);
+		const run = spawnSync("bash", ["-c", script], { encoding: "utf8", env: { ...process.env, PATH: `${bin}:/usr/bin:/bin` } });
+		assert.equal(readFileSync(join(root, "log"), "utf8"), `npm install in ${join(work, "web")}: 0\n`, run.stderr);
+		for (const dir of [work, join(work, "web"), join(work, "web", "app")]) assert.ok(existsSync(join(dir, ".npmrc")), dir);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -169,8 +230,7 @@ test("the download step sets .npmrc aside and gives pip only plain names and rea
 
 test("a pnpm repo hands the download step only plain package names that fit the lab", () => {
 	// pnpm's settings can load a program from the repo, so pnpm never runs in /work while the exit is open.
-	const open = DOWNLOAD_SCRIPT.slice(DOWNLOAD_SCRIPT.indexOf("pnpm-lock.yaml ]"), DOWNLOAD_SCRIPT.indexOf("elif"));
-	assert.ok(open.indexOf("cd /home/node/empty") < open.indexOf("pnpm store add"));
+	assert.match(DOWNLOAD_SCRIPT, /cd \/home\/node\/empty\n\s+xargs -r -n 150 pnpm store add/);
 	assert.doesNotMatch(DOWNLOAD_SCRIPT, /pnpm (?:install|fetch)/);
 	assert.match(INSTALL_SCRIPT, /pnpm install --offline --frozen-lockfile --ignore-scripts/);
 	// A real lab hung while pnpm tried to reinstall before each script.
@@ -268,6 +328,8 @@ test("delegate --repo uses the libre fleet, refuses bad input, and lab sessions 
 		assert.match(delegate("Revisa el login", "--repo", REPO), /credenciales.*flota "libre"/s);
 		assert.match(delegate("x", "--repo", "file:///etc"), /Repositorio/);
 		assert.match(delegate("x", "--repo"), /Repositorio/);
+		assert.match(delegate("x", "--repo", REPO, "--tools", "a;b"), /Herramientas/);
+		assert.match(delegate("x", "--tools", "ffmpeg"), /junto con repo/);
 		assert.match(delegate("sigue", "--session", "lab-old"), /laboratorio aislado/);
 		assert.match(delegate("x", "--fleet", "libre"), /repositorio público \(repo\)/);
 

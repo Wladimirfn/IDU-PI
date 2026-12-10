@@ -436,9 +436,12 @@ tarda unos minutos.
 - **Se limpia solo.** Borra lo que creó, también si falla o lo matas. Nunca toca tus otros contenedores.
 - **Qué acepta:** repos públicos de GitHub, GitLab y Codeberg. No recibe archivos tuyos, no retoma
   sesiones y devuelve solo texto.
-- **Dependencias de Node (npm y pnpm) y Python:** mientras hay salida para descargar no se ejecuta nada del repo; su código corre
-  recién cuando esa salida se cerró. Por eso no se instalan paquetes de Python que haya que compilar ni se ejecutan
-  los scripts de instalación de npm.
+- **Trae las herramientas:** siempre hay Node (npm, pnpm, yarn, bun), Python, compiladores de C, git, jq y sqlite. Si el
+  repo usa Go o Rust, los agrega solo. También descarga sus dependencias y submódulos.
+- **¿Falta un programa?** El agente lo nombra al final (`MISSING TOOLS: ffmpeg`). Repite la tarea con
+  `--tools ffmpeg,chromium`: son paquetes de Debian 12 y quedan guardados para la próxima vez.
+- **Primero descarga, después ejecuta:** mientras hay salida no corre nada del repo; su código corre recién cuando esa
+  salida se cerró. De Java, PHP, Ruby y .NET todavía no descarga las dependencias, y lo avisa.
 - **El resultado no es confiable:** un repo malicioso puede influir en lo que el agente escribe. Viene con un aviso
   (`notice`).
 - **Límite:** Docker aísla mucho, pero no garantiza nada contra un ataque que rompa el propio Docker.

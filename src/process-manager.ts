@@ -262,6 +262,7 @@ export class CrossCliProcessManager {
 
 		const lab = request.repo !== undefined;
 		if (lab) request = prepareLabRequest(request);
+		else if (request.tools !== undefined) throw new Error("tools solo sirve en el laboratorio: úsalo junto con repo.");
 
 		// 2. Resolve the session owner BEFORE resolving the profile, so a
 		// resume without an explicit --profile can inherit the session's own
@@ -478,7 +479,7 @@ export class CrossCliProcessManager {
 			},
 		);
 		const { command, args } = lab
-			? { command: process.execPath, args: [join(dirname(getRunnerScriptPath()), "lab-runner.js"), runId, request.repo!, ...rawArgs] }
+			? { command: process.execPath, args: [join(dirname(getRunnerScriptPath()), "lab-runner.js"), runId, request.repo!, request.tools ?? "", ...rawArgs] }
 			: unwrapCmdExecutable(rawCommand, rawArgs);
 
 		const startedAt = new Date().toISOString();

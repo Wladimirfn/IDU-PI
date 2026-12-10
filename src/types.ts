@@ -132,6 +132,8 @@ export interface DelegateRequest {
 	noRules?: boolean;
 	/** Public repo to download and run in the isolated lab; the worker sees only that repo. */
 	repo?: string;
+	/** Extra Debian packages for the lab, comma-separated. */
+	tools?: string;
 }
 
 export interface MemoryCandidateProvenance {

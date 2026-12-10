@@ -350,6 +350,7 @@ export async function handleDelegate(args: HandlerArgs): Promise<unknown> {
 			fork,
 			allowEngramWrite,
 			...(args.repo !== undefined ? { repo: String(args.repo) } : {}),
+			...(args.tools !== undefined ? { tools: String(args.tools) } : {}),
 		},
 		asyncExec,
 	);
@@ -380,6 +381,7 @@ export async function handleDelegateParallel(args: HandlerArgs): Promise<unknown
 				fork: Boolean(t.fork),
 				allowEngramWrite: Boolean(t.allow_engram_write ?? args.allow_engram_write),
 				...(t.repo !== undefined ? { repo: String(t.repo) } : {}),
+				...(t.tools !== undefined ? { tools: String(t.tools) } : {}),
 			},
 			true,
 		),

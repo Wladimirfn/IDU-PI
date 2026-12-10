@@ -6,13 +6,13 @@
  */
 import { runLab } from "./lab.js";
 
-const [runId, repo, ...agentArgs] = process.argv.slice(2);
+const [runId, repo, tools, ...agentArgs] = process.argv.slice(2);
 if (!runId || !repo || agentArgs.length === 0) {
-	console.error("Usage: lab-runner <runId> <repo> <opencode args...>");
+	console.error("Usage: lab-runner <runId> <repo> <tools> <opencode args...>");
 	process.exit(1);
 }
 try {
-	process.exitCode = await runLab({ runId, repo, agentArgs });
+	process.exitCode = await runLab({ runId, repo, tools: tools.split(",").filter(Boolean), agentArgs });
 } catch (err) {
 	const message = err instanceof Error ? err.message : String(err);
 	console.log(JSON.stringify({ type: "error", error: { name: "LabError", data: { message: `Laboratorio: ${message}` } } }));

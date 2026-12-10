@@ -84,7 +84,7 @@ export const TOOLS = [
 	{
 		name: "idu_worker",
 		description:
-			"Read-only worker lifecycle (status | wait | result). Short-slice wait; CLI fallback: `idu-pi wait <runId> --timeout 540000`.",
+			"Read-only worker lifecycle. Short-slice wait; CLI fallback: `idu-pi wait <runId> --timeout 540000`.",
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -101,7 +101,7 @@ export const TOOLS = [
 				},
 				timeout_ms: {
 					type: "number",
-					description: "Wait slice ms (default: 30000).",
+					description: "Wait slice ms (30000).",
 				},
 				verbose: { type: "boolean", description: "Include raw stdout/stderr." },
 			},
@@ -110,7 +110,7 @@ export const TOOLS = [
 	},
 	{
 		name: "idu_delegate",
-		description: "Spawn one or parallel external CLI workers with IDU_WORKER=true.",
+		description: "Spawn external CLI workers (IDU_WORKER=true).",
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -137,25 +137,27 @@ export const TOOLS = [
 							fork: { type: "boolean" },
 							allow_engram_write: { type: "boolean" },
 							repo: { type: "string" },
+							tools: { type: "string" },
 						},
 						required: ["task", "profile"],
 					},
 				},
 				fleet: { type: "string", description: "Fleet; omit=auto tier." },
 				repo: { type: "string", description: "Public repo URL to run in the isolated lab." },
+				tools: { type: "string", description: "Debian packages for the lab (a,b)." },
 				working_dir: { type: "string", description: "Worker cwd." },
 				cwd: { type: "string", description: "Alias for working_dir." },
 				async: {
 					type: "boolean",
 					description: "Run detached; wait via idu_worker(wait) or `idu-pi wait <runId> --timeout 540000` (do NOT use --follow).",
 				},
-				timeout_ms: { type: "number", description: "Timeout ms (default: 300000)." },
-				context_files: { type: "array", items: { type: "string" }, description: "Context files." },
+				timeout_ms: { type: "number", description: "Timeout ms (300000)." },
+				context_files: { type: "array", items: { type: "string" } },
 				verbose: { type: "boolean", description: "Include raw logs." },
-				session_id: { type: "string", description: "Session ID to resume." },
-				parent_session_id: { type: "string", description: "Parent session ID." },
+				session_id: { type: "string", description: "Session to resume." },
+				parent_session_id: { type: "string", description: "Parent session." },
 				fork: { type: "boolean", description: "Fork from session_id." },
-				force: { type: "boolean", description: "Allow cross-harness resume." },
+				force: { type: "boolean", description: "Cross-harness resume." },
 				allow_engram_write: { type: "boolean", description: "Allow Engram writes." },
 			},
 			required: ["action"],
