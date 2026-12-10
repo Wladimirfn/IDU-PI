@@ -119,7 +119,7 @@ test("the lab adds the tools the repo and the caller need, and tells the agent w
 	const inputs: string[] = [];
 	const { docker, calls } = fakeDocker({ images: [LAB_IMAGE], detect: "go\nsudo\n[lab] el proyecto usa Ruby: el laboratorio no descarga sus dependencias", download: "noise\n[lab] npm no pudo instalar las dependencias" });
 	const spy: Docker = (args, opts) => {
-		if (args[0] === "build") inputs.push(opts?.input ?? "");
+		if (args[0] === "build") inputs.push(String(opts?.input ?? ""));
 		return docker(args, opts);
 	};
 	assert.equal(await runLab({ ...PLAN, tools: ["ffmpeg"] }, spy, quiet), 0);

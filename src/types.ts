@@ -130,7 +130,7 @@ export interface DelegateRequest {
 	allowEngramWrite?: boolean;
 	/** Bypass ~/.idu/remediations.json (kill-switch; records activeRuleSetHash: null). */
 	noRules?: boolean;
-	/** Public repo to download and run in the isolated lab; the worker sees only that repo. */
+	/** Public repo to run in the isolated lab, or "." to attack a copy of this project there. The worker sees nothing else. */
 	repo?: string;
 	/** Extra Debian packages for the lab, comma-separated. */
 	tools?: string;
@@ -390,6 +390,8 @@ export interface SessionTreeEntry {
 	runs: string[];
 	/** Highest data tier any run of this session had; a resume never goes below it. */
 	tier?: DataTier;
+	/** The session lived in lab containers that no longer exist, so it cannot be resumed. */
+	lab?: boolean;
 }
 
 export interface CapabilitiesResult {

@@ -543,6 +543,7 @@ async function runDaemon(): Promise<void> {
 			entry.lastActiveAt = record.completedAt;
 			// Failed attempts count too: the model may already have seen the data.
 			if (record.tier) entry.tier = higherTier(entry.tier, record.tier);
+			if (record.request?.repo !== undefined) entry.lab = true;
 			if (!entry.runs.includes(spec.runId)) {
 				entry.runs.push(spec.runId);
 			}

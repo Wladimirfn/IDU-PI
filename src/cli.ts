@@ -1669,6 +1669,7 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi delegate <task> --working-dir <dir> Set target working directory");
 	out("  idu-pi delegate <task> --timeout <ms>      Set timeout in milliseconds");
 	out("  idu-pi delegate <task> --repo <url>        Download a public repo and run it in isolated Docker containers (free models, no access to your PC)");
+	out("  idu-pi delegate <task> --repo .            Send a free model to attack a disposable copy of this project in that lab (keys and databases stay out)");
 	out("  idu-pi delegate <task> --repo <url> --tools <a,b>   Add Debian packages to that lab (e.g. ffmpeg,chromium)");
 	out("  idu-pi lab [status | clean [--image]]      Isolated lab: labs in use; clean removes leftovers of finished runs");
 	out("  idu-pi video studio [--project <dir>]      Open engine Studio (HyperFrames, Remotion, Blender)");

@@ -25,8 +25,8 @@ export function routeFleetByTier(request: {
 	contextFiles?: string[];
 	/** Tier of the session being resumed, forked or extended; only read when some fleet is tiered. */
 	sessionTier?: () => DataTier | undefined;
-	/** The run sees only a public repo in the isolated lab, so `libre` is enough. */
-	isolated?: boolean;
+	/** The run lives in the isolated lab and sees only a public repo, or a copy of the user's project. */
+	isolated?: "public" | "project";
 }): TierRouting {
 	const effective = resolveEffectiveFleet({ fleet: request.fleet, workingDir: request.workingDir });
 	const fleets = listDeclaredTiers();
@@ -42,11 +42,17 @@ export function routeFleetByTier(request: {
 		throw new Error(`Nivel de datos inválido "${invalid.tier}" en ${invalid.path}. Corrígelo con: idu-pi fleet tier <flota> <critico|normal|libre>`);
 	}
 	if (request.isolated) {
+		const ownProject = request.isolated === "project";
+		if (ownProject && declared[0].tier === "critico") {
+			throw new Error(`La flota "${effective.fleetName}" es de nivel "critico" y solo acepta modelos de pago; el atacante del laboratorio usa modelos gratis, así que no puede ver este proyecto.`);
+		}
 		const libre = effective.source === "explicit" ? undefined : fleets.find((f) => f.tier === "libre");
 		return {
 			effective: libre ? resolveEffectiveFleet({ fleet: libre.name }) : effective,
-			tier: "libre",
-			reason: "solo ve un repositorio público, en contenedores aislados",
+			tier: ownProject ? "normal" : "libre",
+			reason: ownProject
+				? "ataca una copia de tu proyecto en contenedores aislados, con un modelo gratis que no entrena con tus datos"
+				: "solo ve un repositorio público, en contenedores aislados",
 		};
 	}
 	const ownTier = declared[0].tier as DataTier | undefined;
