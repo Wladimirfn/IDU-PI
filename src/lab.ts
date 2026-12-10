@@ -155,14 +155,16 @@ def setup_py():
                 add([item.value for item in value.elts if isinstance(item, ast.Constant)])
 
 
+failed = False
 for step in (lambda: requirements("requirements.txt", set()), pyproject, setup_cfg, setup_py):
     try:
         step()
-    except Exception as error:
-        print("[lab] " + type(error).__name__ + " al leer las dependencias de Python", file=sys.stderr)
+    except Exception:
+        failed = True
 if read("pyproject.toml") or read("setup.py"):
     add(["setuptools", "wheel"])
 print("\n".join(found))
+sys.exit(failed)
 `;
 
 /**
@@ -229,8 +231,8 @@ for number, item in enumerate(packages):
 
 /**
  * Notes leave through their own channel and everything else a tool prints is
- * dropped: git repeats addresses the repo chose, line breaks included, so a
- * repo could otherwise write its own notes for the agent.
+ * dropped. The channel only avoids noise: repo code that runs while installing
+ * can still write to it, so `readNotes` decides what reaches the agent.
  */
 const NOTES = `exec 3>&1 > /dev/null 2>&1
 note() { echo "[lab] $1" >&3; }
@@ -272,7 +274,7 @@ rename .npmrc.lab-aside .npmrc
 
 cd /home/node
 for file in requirements.txt pyproject.toml setup.py; do folders "$file"; done | sort -u | while IFS= read -r dir; do
-  python3 -I /opt/lab/deps.py "$dir"
+  python3 -I /opt/lab/deps.py "$dir" || note "no pude leer todas las dependencias de Python"
 done | sort -u > wanted.txt
 fetch() { pip download -q --only-binary :all: -d wheels "$@"; }
 if [ -s wanted.txt ]; then
@@ -317,6 +319,26 @@ for file in pyproject.toml setup.py; do folders "$file"; done | sort -u | while 
   offline -e "$dir" || note "pip no pudo instalar el proyecto"
 done
 true`;
+
+/**
+ * The notes in a script's output, rebuilt from the texts of that same script.
+ * A repo can at most repeat one of them; its own words never reach the agent.
+ * The only variable part is a plain name: a package or a language.
+ */
+function readNotes(script: string, out: string): string[] {
+	const texts = [...script.matchAll(/note "([^"]+)"/g)].map(([, text]) => text.split(/\$\w+/));
+	const found = lines(out).map((line) => {
+		for (const [before, after] of texts) {
+			if (after === undefined ? line === `[lab] ${before}` : line.startsWith(`[lab] ${before}`)) {
+				if (after === undefined) return before;
+				const name = /^[\w./-]{1,60}/.exec(line.slice(6 + before.length));
+				if (name) return `${before}${name[0]}${after}`;
+			}
+		}
+		return "";
+	});
+	return [...new Set(found)].filter(Boolean).slice(0, 30);
+}
 
 /* ---------- tools ---------- */
 
@@ -538,24 +560,24 @@ export async function runLab(plan: LabPlan, docker: Docker = runDocker, log: (li
 			]);
 		};
 		const problems: string[] = [];
-		const notes = (out: string): void => {
-			for (const line of lines(out).filter((l) => l.startsWith("[lab]")).slice(0, 30)) {
-				problems.push(line.slice(6, 300));
-				log(line);
+		const notes = (script: string, out: string): void => {
+			for (const note of readNotes(script, out)) {
+				problems.push(note);
+				log(`[lab] ${note}`);
 			}
 		};
 
 		log(`[lab] descargando ${plan.repo}`);
 		await download();
 		const detected = (await docker(["exec", name("repo"), "bash", "-c", DETECT_SCRIPT])).out;
-		notes(detected);
+		notes(DETECT_SCRIPT, detected);
 		const kits = lines(detected).filter((line) => Object.hasOwn(KITS, line));
 		if (kits.length > 0) {
 			image = await ensureImage(docker, log, kits, tools);
 			await must("No pude cambiar el contenedor del código", ["rm", "-f", "-v", name("repo")]);
 			await download();
 		}
-		notes((await docker(["exec", ...viaProxy, name("repo"), "bash", "-c", DOWNLOAD_SCRIPT])).out);
+		notes(DOWNLOAD_SCRIPT, (await docker(["exec", ...viaProxy, name("repo"), "bash", "-c", DOWNLOAD_SCRIPT])).out);
 
 		// From here on the repo's code may run, so its way out must be gone.
 		await must("No pude cerrar la salida de la descarga", ["rm", "-f", "-v", name("download")]);
@@ -563,7 +585,7 @@ export async function runLab(plan: LabPlan, docker: Docker = runDocker, log: (li
 		if (probe.code !== 0 || !probe.out.includes("isolated")) {
 			throw new Error(`El contenedor del código no quedó aislado, así que no ejecuté nada del repositorio: ${probe.out.slice(-300)}`);
 		}
-		notes((await docker(["exec", name("repo"), "bash", "-c", INSTALL_SCRIPT])).out);
+		notes(INSTALL_SCRIPT, (await docker(["exec", name("repo"), "bash", "-c", INSTALL_SCRIPT])).out);
 
 		await network("model");
 		await proxy("exit", "model", MODEL_HOSTS);
