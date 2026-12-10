@@ -240,6 +240,8 @@ export interface DelegateResult {
 	tierReason?: string;
 	/** Set when the requested slot could not work and another took the run: from, to and why. */
 	fallback?: string;
+	/** Set when the model lacks the slot's effort and another one was used. */
+	effortNote?: string;
 	/** Public repo a lab run examined, and the warning its text must be read with. */
 	repo?: string;
 	notice?: string;
@@ -299,6 +301,8 @@ export interface RunRecord {
 	tierReason?: string;
 	/** Set when the requested slot could not work and another took the run: from, to and why. */
 	fallback?: string;
+	/** Set when the model lacks the slot's effort and another one was used. */
+	effortNote?: string;
 	/** Warning a lab run's text must be read with. */
 	notice?: string;
 	profile: IduProfile;

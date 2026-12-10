@@ -30,6 +30,7 @@ import {
 import { formatPingResults, pingHarnessModels } from "./harness-ping.js";
 import { formatTerminalTestMarkdown } from "./optimizer/index.js";
 import { formatModelTestComparison, testModelAcrossTerminals } from "./optimizer/runner.js";
+import { fitOpenCodeEffort } from "./opencode-efforts.js";
 import { runScorecardCli } from "./optimizer/scorecard.js";
 import type { ModelTerminalTestReport } from "./optimizer/types.js";
 import type { DataTier, IduProfile } from "./types.js";
@@ -496,7 +497,16 @@ export async function runFleetCli(args: string[]): Promise<void> {
 			}
 
 			const formatted = formatProfileFieldsForHarness(targetHarness, parsed, { homeDir: hostHome });
-			const saveEffort = filterSaveableEffortForHarness(targetHarness, parsed.display, finalEffort, hostHome);
+			const asked = filterSaveableEffortForHarness(targetHarness, parsed.display, finalEffort, hostHome);
+			const fitted = await fitOpenCodeEffort(
+				{ harness: formatted.harness, provider: formatted.provider, model: formatted.model, effort: asked } as IduProfile,
+				{ command: cfg.clis.opencode?.command ?? "opencode", cwd: process.cwd() },
+			);
+			const saveEffort = fitted.profile.effort;
+			if (fitted.note) {
+				formatted.model = fitted.profile.model ?? formatted.model;
+				console.error(`Aviso: ${fitted.note}.`);
+			}
 			const rank = extractRoleRank(existing?.description, slotName);
 			const description = buildDynamicProfileDescription({
 				slotName,

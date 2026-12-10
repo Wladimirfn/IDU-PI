@@ -44,6 +44,7 @@ import {
 	WORKER_ENGRAM_READONLY_DIRECTIVE,
 } from "./worker-memory.js";
 import { readQuotaSnapshots } from "./quota.js";
+import { fitOpenCodeEffort } from "./opencode-efforts.js";
 import { chooseAvailableSlot, slotProblem } from "./slot-availability.js";
 import { evaluateDelegationAdmission } from "./ecosystem/admission.js";
 import { captureCliFingerprint } from "./cli-fingerprint.js";
@@ -357,6 +358,11 @@ export class CrossCliProcessManager {
 			}
 		}
 
+		// 3d. EFFORT: an effort the model lacks ends the run at once, so it is fitted first.
+		const fitted = await fitOpenCodeEffort(profile, { command: config.clis.opencode?.command ?? "opencode", cwd: workingDir });
+		profile = fitted.profile;
+		if (fitted.note) console.error(`[info] ${fitted.note}.`);
+
 		// 4. SDD WORK UNIT IMPLEMENTATION GUARD: Enforce local implementation ownership
 		if (profile.permissions === "workspace") {
 			const sddCheck = checkActiveSddAttempt(workingDir, request.task);
@@ -526,6 +532,7 @@ export class CrossCliProcessManager {
 			},
 			...(routing.tier ? { tier: routing.tier, tierReason: routing.reason } : {}),
 			...(fallback ? { fallback } : {}),
+			...(fitted.note ? { effortNote: fitted.note } : {}),
 			...(lab ? { notice: ownProject ? ATTACK_NOTICE : LAB_NOTICE } : {}),
 			profile,
 			command,
@@ -1108,6 +1115,7 @@ export class CrossCliProcessManager {
 			...(record.request.fleet ? { fleet: record.request.fleet } : {}),
 			...(record.tier ? { tier: record.tier, tierReason: record.tierReason } : {}),
 			...(record.fallback ? { fallback: record.fallback } : {}),
+			...(record.effortNote ? { effortNote: record.effortNote } : {}),
 			...(record.request.repo ? { repo: record.request.repo, notice: record.notice ?? LAB_NOTICE } : {}),
 			profile: record.request.profile,
 			harness: record.profile.harness,
