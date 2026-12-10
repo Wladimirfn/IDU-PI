@@ -197,9 +197,9 @@ the end. idu-pi picks the `libre` fleet; do not pass `fleet`, `context_files` or
 
 **Attacker.** When the user asks to attack, break or stress their own project, delegate with `repo: "."`, the
 project folder in `working_dir`, `profile: "audit-1"` and what to focus on in `task`. A free model that does not train
-on prompts attacks a disposable copy in the same lab. Keys, databases and ignored files stay out.
+on prompts, or a paid Command Code slot, attacks a disposable copy in the same lab. Keys, databases and ignored files stay out.
 
-- Reproduce every finding yourself before reporting it as real or fixing it: free models also guess.
+- Reproduce every finding yourself before reporting it as real or fixing it: models also guess.
 - Never use it on a project the user does not own, and never work around a `critico` refusal.
 
 ### Profile routing quirks

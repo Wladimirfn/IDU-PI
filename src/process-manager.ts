@@ -514,7 +514,7 @@ export class CrossCliProcessManager {
 			},
 		);
 		const { command, args } = lab
-			? { command: process.execPath, args: [join(dirname(getRunnerScriptPath()), "lab-runner.js"), runId, ownProject ? workingDir : request.repo!, request.tools ?? "", ...rawArgs] }
+			? { command: process.execPath, args: [join(dirname(getRunnerScriptPath()), "lab-runner.js"), runId, ownProject ? workingDir : request.repo!, request.tools ?? "", canonicalHarness, ...rawArgs] }
 			: unwrapCmdExecutable(rawCommand, rawArgs);
 
 		const startedAt = new Date().toISOString();

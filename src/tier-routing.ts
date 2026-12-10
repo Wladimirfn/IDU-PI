@@ -46,14 +46,14 @@ export function routeFleetByTier(request: {
 		const ownProject = request.isolated === "project";
 		const critical = !ownProject ? undefined : declared[0].tier === "critico" ? effective.fleetName : criticalPin(request.workingDir || process.cwd());
 		if (critical) {
-			throw new Error(`La flota "${critical}" es de nivel "critico" y solo acepta modelos de pago; el atacante del laboratorio usa modelos gratis, así que no puede ver este proyecto.`);
+			throw new Error(`La flota "${critical}" es de nivel "critico" y lo que protege no entra al laboratorio: el atacante no puede ver este proyecto.`);
 		}
 		const libre = effective.source === "explicit" ? undefined : fleets.find((f) => f.tier === "libre");
 		return {
 			effective: libre ? resolveEffectiveFleet({ fleet: libre.name }) : effective,
 			tier: ownProject ? "normal" : "libre",
 			reason: ownProject
-				? "ataca una copia de tu proyecto en contenedores aislados, con un modelo gratis que no entrena con tus datos"
+				? "ataca una copia de tu proyecto en contenedores aislados"
 				: "solo ve un repositorio público, en contenedores aislados",
 		};
 	}
