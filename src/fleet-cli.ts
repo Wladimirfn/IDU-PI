@@ -500,7 +500,7 @@ export async function runFleetCli(args: string[]): Promise<void> {
 			const asked = filterSaveableEffortForHarness(targetHarness, parsed.display, finalEffort, hostHome);
 			const fitted = await fitOpenCodeEffort(
 				{ harness: formatted.harness, provider: formatted.provider, model: formatted.model, effort: asked } as IduProfile,
-				{ command: cfg.clis.opencode?.command ?? "opencode", cwd: process.cwd() },
+				{ command: cfg.clis.opencode?.command ?? "opencode" },
 			);
 			// Without a note the effort stays as asked; each run translates it.
 			const saveEffort = fitted.note ? fitted.profile.effort : asked;

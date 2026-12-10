@@ -362,7 +362,7 @@ export class CrossCliProcessManager {
 		}
 
 		// 3d. EFFORT: an effort the model lacks ends the run at once, so it is fitted first.
-		const fitted = await fitOpenCodeEffort(profile, { command: config.clis.opencode?.command ?? "opencode", cwd: workingDir });
+		const fitted = await fitOpenCodeEffort(profile, { command: config.clis.opencode?.command ?? "opencode" });
 		profile = fitted.profile;
 		if (fitted.note) console.error(`[info] ${fitted.note}.`);
 

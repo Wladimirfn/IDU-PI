@@ -759,6 +759,13 @@ test("CLI `idu-pi fleet set-agent <slot> --effort` updates and clears effort wit
 			"utf8",
 		);
 
+		// A fresh answer, so the test never asks the OpenCode of this PC.
+		mkdirSync(join(iduHome, "cache"), { recursive: true });
+		writeFileSync(
+			join(iduHome, "cache", "opencode-efforts.json"),
+			JSON.stringify({ checkedAt: new Date().toISOString(), models: { "opencode-go/deepseek-v4.1-flash": ["low", "high", "max"] } }),
+		);
+
 		const runCli = (args: string[]) =>
 			spawnSync(process.execPath, [CLI_PATH, ...args], {
 				encoding: "utf8",
@@ -772,6 +779,11 @@ test("CLI `idu-pi fleet set-agent <slot> --effort` updates and clears effort wit
 		};
 		assert.equal(afterMax.profiles["work-1"].effort, "max");
 		assert.match(afterMax.profiles["work-1"].description ?? "", /effort: max/);
+
+		const setXhigh = runCli(["fleet", "set-agent", "work-1", "--effort", "xhigh", "--json"]);
+		assert.equal(setXhigh.status, 0, setXhigh.stderr);
+		assert.match(setXhigh.stderr, /no admite el esfuerzo "xhigh".*se usa "high"/);
+		assert.equal(JSON.parse(readFileSync(join(iduHome, "profiles.json"), "utf8")).profiles["work-1"].effort, "high");
 
 		const clearRes = runCli(["fleet", "set-agent", "work-1", "--effort", "default", "--json"]);
 		assert.equal(clearRes.status, 0, clearRes.stderr);

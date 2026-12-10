@@ -6,6 +6,7 @@
  * server knows the answer, and asking it calls no model.
  */
 import { execFile } from "node:child_process";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { unwrapCmdExecutable } from "./cmdline.js";
 import { getIduHome } from "./config-defaults.js";
@@ -41,19 +42,50 @@ export function parseOpenCodeModels(raw: string): Record<string, ReasoningEffort
 	}
 }
 
-function askOpenCode(command: string, cwd: string): Promise<string> {
-	const exec = unwrapCmdExecutable(command, ["api", "GET", `/api/model?location%5Bdirectory%5D=${encodeURIComponent(cwd)}`]);
-	return new Promise((done) => {
-		execFile(exec.command, exec.args, { cwd, timeout: 20_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (_err, stdout) => done(String(stdout ?? "")));
-	});
+export type OpenCodeCall = (args: string[]) => Promise<{ ok: boolean; out: string }>;
+
+const callOpenCode =
+	(command: string): OpenCodeCall =>
+	(args) => {
+		const exec = unwrapCmdExecutable(command, args);
+		return new Promise((done) => {
+			execFile(exec.command, exec.args, { timeout: 20_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (err, stdout) => done({ ok: !err, out: String(stdout ?? "") }));
+		});
+	};
+
+/**
+ * Asks the background server for every model, and leaves it as it was.
+ *
+ * The server opens the folder named in a request as a project and starts the
+ * user's MCP servers for it, which then stay running. So the folder is one that
+ * only idu-pi uses, and it is closed afterwards. A server that is off stays off.
+ */
+async function askOpenCode(call: OpenCodeCall, folder: string): Promise<Record<string, ReasoningEffort[]> | null> {
+	if (!/running|https?:/i.test(await call(["service", "status"]).then((r) => (r.ok ? r.out : "")))) return null;
+	mkdirSync(folder, { recursive: true });
+	const query = `location%5Bdirectory%5D=${encodeURIComponent(folder)}`;
+	let models: Record<string, ReasoningEffort[]> | null = null;
+	try {
+		// A folder just opened lists its providers little by little, starting with none.
+		for (let i = 0; i < 8; i++) {
+			const next = parseOpenCodeModels((await call(["api", "GET", `/api/model?${query}`])).out);
+			const settled = next && models && Object.keys(next).length === Object.keys(models).length;
+			models = next ?? models;
+			if (settled) break;
+		}
+	} finally {
+		await call(["api", "DELETE", `/api/debug/location?${query}`]);
+	}
+	return models;
 }
 
 /** The levels a model accepts, empty when it has none to choose, or null when nobody knows. */
 export async function openCodeEfforts(
 	model: string,
-	options: { command: string; cwd: string; iduHome?: string; now?: number; ask?: typeof askOpenCode },
+	options: { command: string; iduHome?: string; now?: number; call?: OpenCodeCall },
 ): Promise<ReasoningEffort[] | null> {
-	const path = join(options.iduHome ?? getIduHome(), "cache", "opencode-efforts.json");
+	const cache = join(options.iduHome ?? getIduHome(), "cache");
+	const path = join(cache, "opencode-efforts.json");
 	const key = model.toLowerCase();
 	const now = options.now ?? Date.now();
 	let cached: EffortFile | null = null;
@@ -66,9 +98,7 @@ export async function openCodeEfforts(
 	const age = now - Date.parse(cached?.checkedAt ?? "");
 	if (age >= 0 && age < (known ? FRESH_MS : MISSING_FRESH_MS)) return known;
 
-	const ask = options.ask ?? askOpenCode;
-	// The first answer after OpenCode starts is an empty list.
-	const models = parseOpenCodeModels(await ask(options.command, options.cwd)) ?? parseOpenCodeModels(await ask(options.command, options.cwd));
+	const models = await askOpenCode(options.call ?? callOpenCode(options.command), join(cache, "opencode-models")).catch(() => null);
 	if (!models) return known;
 	try {
 		writeJsonAtomic(path, { checkedAt: new Date(now).toISOString(), models } satisfies EffortFile);
