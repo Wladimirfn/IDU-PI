@@ -204,8 +204,8 @@ test("a glob of the project is matched in bounded time, with the same meaning", 
 });
 
 test("more key shapes are masked, and ordinary words are not", () => {
-	for (const key of ["sk-LIVE-ABCDEFGHIJKLMNOPQRSTUVWX", "sk_test_51HABCDEFGHIJKLMNOPQRSTUV", "rk_live_0123456789abcdefghijk", `sk-${"a1".repeat(20)}`]) assert.ok(!redactSecretsInText(`a ${key} b`).includes(key), key);
-	for (const text of ["sk-learn-is-a-python-library-for-models", "task-0123456789-abcdefghijklmnop", "sk-short1"]) assert.equal(redactSecretsInText(text), text);
+	for (const key of ["sk-LIVE-ABCDEFGHIJKLMNOPQRSTUVWX", "sk_test_51HABCDEFGHIJKLMNOPQRSTUV", "rk_live_0123456789abcdefghijk", `sk-${"a1".repeat(20)}`, `sk-${"ab".repeat(16)}`, `sk-or-v1-${"0f".repeat(32)}`, `sk-svcacct-${"aB3_".repeat(10)}x`, `sk-${"a1".repeat(12)}-tail_9`]) assert.ok(!redactSecretsInText(`a ${key} b`).includes(key), key);
+	for (const text of ["sk-learn-is-a-python-library-for-models", "task-0123456789-abcdefghijklmnop", "sk-short1", "sk-button-primary-large-4abc", "sk-theme-dark-mode-Resume-1", "sk-loading-IndicatorComponentWrapper"]) assert.equal(redactSecretsInText(text), text);
 });
 
 test("--profile without a value says so", async () => {

@@ -198,7 +198,8 @@ const BUILTIN_SECRET_RULES: BuiltinSecretRule[] = [
 		ruleId: "secret/ai-api-key",
 		severity: "high",
 		message: "Potential OpenAI or Anthropic API key",
-		pattern: /\b(?:sk-ant-api03-[A-Za-z0-9_-]{20,120}|sk-proj-[A-Za-z0-9_-]{20,160}|sk-(?=[a-z_-]*[0-9A-Z])[A-Za-z0-9_-]{20,200})\b/g,
+		// The last shape needs one long unbroken part: a hyphenated name such as "sk-button-primary-2" is not a key.
+		pattern: /\b(?:sk-ant-api03-[A-Za-z0-9_-]{20,120}|sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,200}|sk-[A-Za-z0-9]{32,200}|sk-(?:[A-Za-z0-9]{1,12}-){0,3}(?:(?=[A-Za-z]*[0-9])|(?=[A-Z0-9]{20}))[A-Za-z0-9]{20,200}[A-Za-z0-9_-]{0,200})\b/g,
 	},
 	{
 		ruleId: "secret/google-api-key",

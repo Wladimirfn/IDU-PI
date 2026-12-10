@@ -531,8 +531,9 @@ export function checkCliAvailable(command: string): boolean {
 	if (!command) return false;
 	if (existsSync(command)) return true;
 	try {
-		const whichCmd = process.platform === "win32" ? "where" : "which";
-		execFileSync(whichCmd, [command], { stdio: "ignore", windowsHide: true });
+		const windows = process.platform === "win32";
+		// Without `$PATH:`, `where` also counts a file of the current folder.
+		execFileSync(windows ? "where" : "which", [windows ? `$PATH:${command}` : command], { stdio: "ignore", windowsHide: true });
 		return true;
 	} catch {
 		return false;
