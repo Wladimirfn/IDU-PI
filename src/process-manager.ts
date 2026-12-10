@@ -18,10 +18,11 @@ import {
 	loadIduConfig,
 } from "./config.js";
 import { listFleets, resolveAgentProfile, resolveEffectiveFleet } from "./fleets.js";
+import { routeFleetByTier } from "./tier-routing.js";
 import { checkActiveSddAttempt } from "./sdd-guard.js";
 import { getRunnerScriptPath, isProcessAlive, killProcessTree } from "./process-utils.js";
 import { acquireSessionLock } from "./session-lock.js";
-import { loadSessionTree, upsertSessionTreeEntry } from "./session-tree.js";
+import { findSessionTier, loadSessionTree, upsertSessionTreeEntry } from "./session-tree.js";
 export { loadSessionTree, upsertSessionTreeEntry } from "./session-tree.js";
 import {
 	canonicalHarnessName,
@@ -277,10 +278,21 @@ export class CrossCliProcessManager {
 		profileName = resolution.profileName;
 
 		// 3. Validate profile against active/requested fleet (supporting legacy aliases cleanly)
-		const effectiveFleet = resolveEffectiveFleet({
+		// 3b. DATA TIER GATE: pick the fleet whose models may see this task's data,
+		// or refuse. A resumed, forked or child session keeps its tier, because a
+		// bare "continue" carries none of the words that made it critical.
+		const routing = routeFleetByTier({
+			task: request.task,
+			profileName,
 			fleet: request.fleet,
 			workingDir,
+			contextFiles: request.contextFiles,
+			sessionTier: () => findSessionTier(tree, [request.sessionId, request.parentSessionId]),
 		});
+		const effectiveFleet = routing.effective;
+		if (routing.tier) {
+			console.error(`[info] nivel de datos "${routing.tier}": ${routing.reason}.`);
+		}
 		const resolvedAgent = resolveAgentProfile(effectiveFleet.config.profiles, profileName);
 		if (!resolvedAgent) {
 			const loc =
@@ -468,6 +480,7 @@ export class CrossCliProcessManager {
 				profile: profileName,
 				fleet: effectiveFleet.fleetName,
 			},
+			...(routing.tier ? { tier: routing.tier, tierReason: routing.reason } : {}),
 			profile,
 			command,
 			args,
@@ -699,6 +712,7 @@ export class CrossCliProcessManager {
 				parentSessionId,
 				isResumed,
 				fleet: effectiveFleet.fleetName,
+				...(routing.tier ? { tier: routing.tier, tierReason: routing.reason } : {}),
 				profile: profileName,
 				harness: profile.harness,
 				model: profile.model,
@@ -1042,6 +1056,7 @@ export class CrossCliProcessManager {
 			parentSessionId: record.parentSessionId,
 			isResumed: record.isResumed,
 			...(record.request.fleet ? { fleet: record.request.fleet } : {}),
+			...(record.tier ? { tier: record.tier, tierReason: record.tierReason } : {}),
 			profile: record.request.profile,
 			harness: record.profile.harness,
 			model: record.profile.model,

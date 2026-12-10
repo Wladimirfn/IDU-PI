@@ -10,6 +10,7 @@ import {
 import { writeJsonAtomic } from "./json-file.js";
 import { stripEffortVariantSuffix } from "./effort.js";
 import { canonicalHarnessName } from "./session-policy.js";
+import { isDataTier, tierModelRefusal } from "./data-tiers.js";
 import { readPingEvidence } from "./harness-ping-cache.js";
 import type {
 	FleetRegistry,
@@ -18,6 +19,7 @@ import type {
 	ProfilesConfig,
 	ReasoningEffort,
 	ResolveProfilesOptions,
+	DataTier,
 } from "./types.js";
 
 export {
@@ -353,6 +355,7 @@ export function listFleets(): FleetSummary[] {
 			agentCount: Object.keys(defaultCfg.profiles).length,
 			replaceDefaults: Boolean(defaultCfg.replaceDefaults),
 			description: defaultCfg.description ?? "Perfil base global (~/.idu/profiles.json)",
+			...(defaultCfg.tier !== undefined ? { tier: defaultCfg.tier } : {}),
 			updatedAt: defaultCfg.updatedAt,
 		},
 	];
@@ -375,6 +378,7 @@ export function listFleets(): FleetSummary[] {
 				agentCount: Object.keys(cfg.profiles).length,
 				replaceDefaults: Boolean(cfg.replaceDefaults),
 				description: cfg.description,
+				...(cfg.tier !== undefined ? { tier: cfg.tier } : {}),
 				updatedAt: cfg.updatedAt,
 			});
 		}
@@ -581,6 +585,54 @@ export function createFleet(options: {
 		description: baseConfig.description,
 		updatedAt: baseConfig.updatedAt,
 	};
+}
+
+/**
+ * Sets or clears (`null`) a fleet's data tier. Returns the slots whose model the
+ * tier forbids: they stay in the file, and dispatch refuses them until changed.
+ */
+export function setFleetTier(
+	name: string,
+	tier: DataTier | null,
+): { fleetName: string; tier: DataTier | null; blockedSlots: Array<{ slot: string; reason: string }> } {
+	const { slug, filePath, config } = readNamedFleetOrThrow(name);
+	if (!existsSync(filePath)) throw new Error(`La flota "${slug}" todavía no tiene archivo en ${filePath}. Créalo con: idu-pi setup profiles-init`);
+	const raw = JSON.parse(readFileSync(filePath, "utf8")) as ProfilesConfig;
+	delete raw.tier;
+	writeJsonAtomic(filePath, { ...raw, ...(tier ? { tier } : {}), updatedAt: new Date().toISOString() });
+	return { fleetName: slug, tier, blockedSlots: tier ? listBlockedSlots(config, tier) : [] };
+}
+
+/**
+ * The tier a fleet file declares, read apart from its slots: a damaged file
+ * falls back to the default slots, and its tier must not vanish with them.
+ */
+export function readDeclaredTier(filePath: string): { tier?: unknown; damaged?: boolean } {
+	if (!existsSync(filePath)) return {};
+	const raw = readFileSync(filePath, "utf8");
+	try {
+		return { tier: (JSON.parse(raw) as ProfilesConfig).tier };
+	} catch {
+		return /"tier"\s*:/.test(raw) ? { damaged: true } : {};
+	}
+}
+
+/** Every global fleet with the tier its file declares. */
+export function listDeclaredTiers(): Array<{ name: string; path: string; tier?: unknown; damaged?: boolean }> {
+	const dir = getIduFleetsDir();
+	const named = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".json")).sort() : [];
+	return [
+		{ name: DEFAULT_FLEET_NAME, path: getIduProfilesPath() },
+		...named.map((f) => ({ name: f.slice(0, -5), path: join(dir, f) })).filter((f) => f.name !== DEFAULT_FLEET_NAME),
+	].map((fleet) => ({ ...fleet, ...readDeclaredTier(fleet.path) }));
+}
+
+/** Slots whose model the tier forbids. */
+export function listBlockedSlots(config: ProfilesConfig, tier: DataTier): Array<{ slot: string; reason: string }> {
+	return Object.entries(config.profiles).flatMap(([slot, profile]) => {
+		const reason = tierModelRefusal(profile, tier);
+		return reason ? [{ slot, reason }] : [];
+	});
 }
 
 export function useFleet(name: string): { activeFleet: string; summary: FleetSummary } {
@@ -1415,6 +1467,13 @@ export function upsertFleetAgent(params: {
 				replaceDefaults: resolved.config.replaceDefaults ?? false,
 				profiles: {},
 			};
+
+	// The tier gate also runs at dispatch; refusing here keeps a forbidden model
+	// from being configured by mistake and only discovered later.
+	if (isDataTier(rawOnDisk.tier)) {
+		const refusal = tierModelRefusal(params.profile, rawOnDisk.tier);
+		if (refusal) throw new Error(`No guardé "${params.slotName}" en la flota "${resolved.fleetName}": ${refusal}.`);
+	}
 
 	let backupPath: string | null = null;
 	if (params.backup !== false && existsSync(resolved.filePath)) {

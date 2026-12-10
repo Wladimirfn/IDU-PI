@@ -140,7 +140,7 @@ export const TOOLS = [
 						required: ["task", "profile"],
 					},
 				},
-				fleet: { type: "string", description: "Named fleet override." },
+				fleet: { type: "string", description: "Fleet; omit=auto tier." },
 				working_dir: { type: "string", description: "Worker cwd." },
 				cwd: { type: "string", description: "Alias for working_dir." },
 				async: {

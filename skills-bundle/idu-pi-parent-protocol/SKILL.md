@@ -136,6 +136,22 @@ When the user asks to review, update, or optimize `idupi` agents/models/CLIs (fo
   `--effort` on claude/cmdc/mcode/agy, `model_reasoning_effort` on codex); when unset, the CLI
   falls back to its local config or model slug convention (`#max`, `-high`, `-xhigh`).
 
+### Data tiers (automatic)
+
+When fleets declare a tier, idu-pi picks the one each delegation needs. **Do not pass `fleet` and do not ask the
+user**: omit it, then report the `tier` and `tierReason` the result returns.
+
+| Tier | Models | Use |
+|---|---|---|
+| `critico` | Paid only | Keys, login, payments, customer data, security, offensive testing |
+| `normal` | Paid, plus free ones that do not train on the data | The user's projects and machine, including machine scans |
+| `libre` | Any, even if it keeps the data | Public repos inside an isolated container (not available yet) |
+
+- Go up on your own with `fleet: "critico"` when the work is sensitive and the task text does not say so: the
+  detector reads words and file names, not meaning.
+- Never reword a task to avoid a tier. A refusal names the tier it needs: drop `fleet`, or go up.
+- `idu-pi fleet tier` shows each fleet's tier and the slots it blocks.
+
 ### Profile routing quirks
 
 - **mcode** needs the full id `custom_provider:nan/<model>` in `model` and **no** `provider`

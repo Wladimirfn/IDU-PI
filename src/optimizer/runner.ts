@@ -7,6 +7,7 @@ import { BENCHMARK_TASKS } from "../../bench/tasks/registry.js";
 import { assessAutonomy } from "../../bench/stats.js";
 import type { BenchmarkTaskDef } from "../../bench/types.js";
 import { buildWorkerArgs, checkCliAvailable, unwrapCmdExecutable } from "../cmdline.js";
+import { isDataTier, tierModelRefusal } from "../data-tiers.js";
 import { resolveHarnessEffortArg } from "../effort.js";
 import { getIduHome, loadIduConfig } from "../config.js";
 import {
@@ -1104,6 +1105,21 @@ export function applyOptimization(options: ApplyOptions = {}): OptimizeApplyOutc
 	const nowMs = Date.now();
 
 	const onlySet = options.onlyProfiles?.length ? new Set(options.onlyProfiles) : null;
+	const recommendedProfile = (existing: IduProfile, rec: (typeof runResult.recommendations)[number]): IduProfile => {
+		const next: IduProfile = {
+			...existing,
+			harness: rec.recommended.harness,
+			model: rec.recommended.model,
+			description: rec.recommended.description,
+		};
+		if (rec.recommended.provider) next.provider = rec.recommended.provider;
+		else delete next.provider;
+		if (rec.recommended.effort) next.effort = rec.recommended.effort;
+		else delete next.effort;
+		return next;
+	};
+	const tierRefusal = (next: IduProfile): string | null =>
+		isDataTier(currentCfg.tier) ? tierModelRefusal(next, currentCfg.tier) : null;
 	const eligibleToApply = runResult.recommendations.filter((rec) => {
 		if (onlySet && !onlySet.has(rec.profileName)) return false;
 		if (rec.action !== "update" || !rec.applyAllowed) return false;
@@ -1123,7 +1139,7 @@ export function applyOptimization(options: ApplyOptions = {}): OptimizeApplyOutc
 				if (Number.isFinite(age) && age < cooldownMs) return false;
 			}
 		}
-		return true;
+		return tierRefusal(recommendedProfile(existing, rec)) === null;
 	});
 
 	let backupPath: string | null = null;
@@ -1176,16 +1192,12 @@ export function applyOptimization(options: ApplyOptions = {}): OptimizeApplyOutc
 			}
 		}
 		const before = { harness: existing.harness, provider: existing.provider, model: existing.model };
-		const nextProfile: IduProfile = {
-			...existing,
-			harness: rec.recommended.harness,
-			model: rec.recommended.model,
-			description: rec.recommended.description,
-		};
-		if (rec.recommended.provider) nextProfile.provider = rec.recommended.provider;
-		else delete nextProfile.provider;
-		if (rec.recommended.effort) nextProfile.effort = rec.recommended.effort;
-		else delete nextProfile.effort;
+		const nextProfile = recommendedProfile(existing, rec);
+		const refusal = tierRefusal(nextProfile);
+		if (refusal) {
+			skippedProfiles.push({ profileName: rec.profileName, reason: refusal });
+			continue;
+		}
 
 		currentCfg.profiles[rec.profileName] = nextProfile;
 		cooldownLedger.entries[cooldownKey] = {

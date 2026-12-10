@@ -1,8 +1,10 @@
-import { appendFileSync, existsSync, readFileSync, renameSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, readFileSync, renameSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { ensureIduDirectories, IDU_SESSIONS_DIR } from "./config.js";
-import type { SessionTreeEntry } from "./types.js";
+import { higherTier, isDataTier } from "./data-tiers.js";
+import { aliasToUuid } from "./session-ids.js";
+import type { DataTier, SessionTreeEntry } from "./types.js";
 
 const SESSION_TREE_PATH = join(IDU_SESSIONS_DIR, "tree.json");
 const SESSION_TREE_LOG_PATH = join(IDU_SESSIONS_DIR, "tree.jsonl");
@@ -43,6 +45,36 @@ export function loadSessionTree(): Record<string, SessionTreeEntry> {
 		}
 	}
 	return out;
+}
+
+/**
+ * The highest data tier any run of these sessions had.
+ *
+ * Looks past the tree's `folder::id` key on purpose: the same conversation can
+ * be resumed from another folder or by its native id. It also reads the run
+ * records, because the tree only learns about a run when it finishes, so an
+ * active or crashed run would otherwise look like it had no tier.
+ */
+export function findSessionTier(tree: Record<string, SessionTreeEntry>, sessionIds: Array<string | undefined>): DataTier | undefined {
+	const given = sessionIds.map((id) => id?.trim()).filter((id): id is string => Boolean(id));
+	if (given.length === 0) return undefined;
+	const ids = new Set(given.flatMap((id) => [id, aliasToUuid(id)]));
+	let tier: DataTier | undefined;
+	const consider = (run: { sessionId?: string; nativeSessionId?: string; tier?: unknown }): void => {
+		if (!isDataTier(run.tier)) return;
+		if (ids.has(run.sessionId ?? "") || ids.has(run.nativeSessionId ?? "")) tier = higherTier(tier, run.tier);
+	};
+	for (const entry of Object.values(tree)) consider(entry);
+	for (const file of readdirSync(IDU_SESSIONS_DIR)) {
+		if (!file.endsWith(".json")) continue;
+		try {
+			const raw = readFileSync(join(IDU_SESSIONS_DIR, file), "utf8");
+			if (raw.includes('"tier"')) consider(JSON.parse(raw));
+		} catch {
+			/* a torn or vanished record belongs to one run, not to this lookup */
+		}
+	}
+	return tier;
 }
 
 /**
