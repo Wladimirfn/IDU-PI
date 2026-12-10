@@ -33,7 +33,7 @@ import {
 	shouldCountTurn,
 } from "./session-policy.js";
 import { aliasToUuid, findOwnerSessionEntry, getSessionKey, isUuid } from "./session-ids.js";
-import { extractCleanSummary, extractSummaryOutcome } from "./summary.js";
+import { describeOutcome, extractCleanSummary, extractSummaryOutcome } from "./summary.js";
 import { buildWorkerArgs, checkCliAvailable, unwrapCmdExecutable } from "./cmdline.js";
 import { extractUsage } from "./usage.js";
 import { redactSecretsInText } from "./security-scan.js";
@@ -862,7 +862,8 @@ export class CrossCliProcessManager {
 						record.resultSummary = emptyMsg;
 					} else {
 						record.status = recoveredCode === 0 ? "completed" : "failed";
-						record.resultSummary = clean || `Process exited with code ${recoveredCode}`;
+						record.resultSummary = redactSecretsInText(describeOutcome(recoveredOutcome)) || `Process exited with code ${recoveredCode}`;
+						if (recoveredOutcome.incomplete) record.incomplete = true;
 					}
 					// Persist usage here too, not only in buildResult. This is the
 					// recovery path for a worker that died before the normal
@@ -1088,7 +1089,7 @@ export class CrossCliProcessManager {
 		const cleanSummary = redactSecretsInText(rawSummary);
 		const safeError = record.error ? redactSecretsInText(record.error) : undefined;
 		const interrupted = record.status === "timeout" || record.status === "failed";
-		const isPartial = interrupted && Boolean(cleanSummary);
+		const isPartial = (interrupted || record.incomplete === true) && Boolean(cleanSummary);
 
 		let summaryText = cleanSummary || safeError || `Worker status: ${record.status}`;
 		if (interrupted && safeError && cleanSummary) {
@@ -1120,7 +1121,7 @@ export class CrossCliProcessManager {
 			logPath: record.logPath,
 			error: safeError,
 			partial: isPartial,
-			resumeHint: interrupted ? record.sessionId : undefined,
+			resumeHint: (interrupted || record.incomplete) && !record.request.repo ? record.sessionId : undefined,
 			lastActivityAt: record.lastActivityAt,
 			bytesEmitted: record.bytesEmitted,
 			...(record.health ? { health: record.health } : {}),

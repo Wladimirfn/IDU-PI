@@ -313,6 +313,8 @@ export interface RunRecord {
 	elapsedMs?: number;
 	logPath: string;
 	resultSummary?: string;
+	/** The CLI ended well but the worker left no finished answer; `resultSummary` says why. */
+	incomplete?: boolean;
 	error?: string;
 	/** Structured protocol anomaly detected during runner finalization or status recovery. */
 	anomalyCode?: ProtocolAnomalyCode;
