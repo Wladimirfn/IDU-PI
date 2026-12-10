@@ -182,6 +182,12 @@ const BUILTIN_SECRET_RULES: BuiltinSecretRule[] = [
 		pattern: /\b(?:ghp_[A-Za-z0-9]{36}|gho_[A-Za-z0-9]{36}|ghu_[A-Za-z0-9]{36}|ghs_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,82})\b/g,
 	},
 	{
+		ruleId: "secret/package-registry-token",
+		severity: "high",
+		message: "Potential npm or GitLab access token",
+		pattern: /\b(?:npm_[A-Za-z0-9]{36}|glpat-[A-Za-z0-9_-]{20,64})\b/g,
+	},
+	{
 		ruleId: "secret/private-key",
 		severity: "high",
 		message: "Private key block header detected",

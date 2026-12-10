@@ -406,3 +406,10 @@ test("redactSecretsInText also masks Basic auth, query-string tokens, and generi
 	assert.ok(out.includes("TOKEN_PATH=/home/user/tokens/my-token-file"));
 	assert.ok(out.includes("C:\\\\Users\\\\demo\\\\token.txt"));
 });
+
+test("npm and GitLab tokens are masked wherever they appear", () => {
+	for (const token of ["npm_" + "q7Wm2Zx9Lr4Tn8Vb1Kc6Yd3Hf5Js0Pg7Ua2E", "glpat-" + "q7Wm2Zx9Lr4Tn8Vb1Kc6"]) {
+		for (const text of [token, `//registry/:_authToken=${token}`, `npmAuthToken: ${token}`]) assert.ok(!redactSecretsInText(text).includes(token), text.slice(0, 24));
+	}
+	assert.equal(redactSecretsInText("npm_config_registry npm_package_version"), "npm_config_registry npm_package_version");
+});
