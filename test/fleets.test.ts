@@ -32,6 +32,7 @@ import {
 	parseModelSpec,
 	renameFleet,
 	resolveAgentProfile,
+	resolveDelegationSlot,
 	resolveEffectiveFleet,
 	unbindProjectFleet,
 	upsertFleetAgent,
@@ -992,4 +993,14 @@ test("a name every JavaScript object carries is not an agent slot", () => {
 	const profiles = { "work-1": { harness: "opencode" } };
 	for (const name of ["__proto__", "constructor", "toString", "hasOwnProperty"]) assert.equal(resolveAgentProfile(profiles, name), null, name);
 	assert.equal(resolveAgentProfile(profiles, "work-1")?.resolvedName, "work-1");
+});
+
+test("a role name is enough to delegate, and never hides a real slot or edits one", () => {
+	const profiles = { "audit-10": 10, "audit-2": 2, "audit-x": 0, "explore-1": 1, "work-mimo": 3 };
+	assert.deepEqual(resolveDelegationSlot(profiles, "audit"), { resolvedName: "audit-2", profile: 2, aliasedFrom: "audit" });
+	assert.equal(resolveDelegationSlot(profiles, " Explore ")?.resolvedName, "explore-1");
+	assert.equal(resolveDelegationSlot(profiles, "audit-10")?.resolvedName, "audit-10");
+	assert.equal(resolveDelegationSlot({ ...profiles, audit: 7 }, "audit")?.resolvedName, "audit", "a slot with that exact name wins");
+	for (const name of ["arch", "audit-", "aud", "constructor", "audit-3", ""]) assert.equal(resolveDelegationSlot(profiles, name), null, name);
+	assert.equal(resolveAgentProfile(profiles, "audit"), null, "set-agent still needs the exact slot");
 });

@@ -15,6 +15,33 @@ description: |
 >
 > **Worker Guard (`IDU_WORKER=true`)**: delegated workers intentionally receive **0** idu-pi MCP tools (One Orchestrator Rule). If `IDU_WORKER=true` is set, or your idu-pi tool list is empty when you were spawned for a bounded sub-task, **stop reading this protocol** and execute your assigned prompt directly. Do not diagnose MCP connectivity.
 
+## Start here
+
+This section is enough for ordinary work. The rest is reference: open a section when you need it.
+
+1. Say **what kind of help** you need, not which model. `profile` takes a role:
+
+   | You want | `profile` |
+   |---|---|
+   | Understand or find something | `explore` |
+   | An answer to one technical question | `consult` |
+   | A second opinion on a design | `arch` |
+   | Someone to look for errors in finished work | `audit` |
+   | Code written by another agent, when the user asks for it | `work` |
+
+2. Delegate: `idu_delegate({ action: "run", profile: "audit", task: "...", working_dir: "...", async: true })`.
+   Leave `fleet` out: idu-pi picks the models that may see the data, skips accounts without quota and
+   fits the effort to the model.
+3. Wait: `idu_worker({ action: "wait", run_id })`, again until it ends.
+4. Read the result before trusting it:
+   - `completed`: there is a final answer. It is still a claim: check what matters.
+   - `completed` and the summary starts with `[INCOMPLETE: ...]`: the worker stopped halfway or was cut.
+     Look at the work itself, or resume the session.
+   - `failed`: `error` says why. Do not use its text as an answer.
+   - `fallback`, `effortNote`, `notice`: idu-pi changed something or warns you. Tell the user.
+
+Never delegate from inside a worker (`IDU_WORKER=true`), and never create roles or slots without the user's approval.
+
 ## Commands
 
 `idu-pi` is a global command. Use it from anywhere; do not spell out a path to the repo.
@@ -29,7 +56,7 @@ idu-pi optimize [--fleet <name>] [--roles a,b] [--json]       # zero-spend disco
 idu-pi optimize --run-bench [--fleet <name>] [--json]         # run bounded mini-benchmark only on approved shortlist
 idu-pi optimize --apply [--fleet <name>]                      # backup & apply approved updates to target fleet
 idu-pi security-scan [--diff|--full] [--cwd <dir>] [--format prompt|json]  # local secret/SAST pre-scan for security audits
-idu-pi delegate "<task>" --profile <slot> [--fleet <name>]    # spawn one worker (defaults to "explore-1" when --profile is omitted)
+idu-pi delegate "<task>" --profile <slot> [--fleet <name>]    # spawn one worker (a role such as "audit" works too; defaults to "explore-1")
 idu-pi wait <runId> --timeout 540000                          # block until a delegated worker finishes
 ```
 

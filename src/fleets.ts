@@ -531,6 +531,24 @@ export function resolveAgentProfile<T>(
 	return null;
 }
 
+/** The names a caller can use without knowing any slot: explore, audit, work... */
+export const ROLE_NAMES: readonly string[] = Object.values(ROLE_SLOT_DEFAULTS).map((r) => r.prefix);
+
+/**
+ * The slot a delegation means. A bare role takes its first slot, so a caller
+ * does not need to know the fleet. Only for running: editing needs the exact name.
+ */
+export function resolveDelegationSlot<T>(profiles: Record<string, T>, requestedName: string): ReturnType<typeof resolveAgentProfile<T>> {
+	const exact = resolveAgentProfile(profiles, requestedName);
+	if (exact) return exact;
+	const role = requestedName.trim().toLowerCase();
+	if (!ROLE_NAMES.includes(role)) return null;
+	const first = Object.keys(profiles)
+		.filter((name) => name.startsWith(`${role}-`) && /^\d+$/.test(name.slice(role.length + 1)))
+		.sort((a, b) => Number(a.slice(role.length + 1)) - Number(b.slice(role.length + 1)))[0];
+	return first ? { resolvedName: first, profile: profiles[first], aliasedFrom: requestedName } : null;
+}
+
 export function createFleet(options: {
 	name: string;
 	fromFleet?: string;

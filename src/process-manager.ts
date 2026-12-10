@@ -17,7 +17,7 @@ import {
 	ensureIduDirectories,
 	loadIduConfig,
 } from "./config.js";
-import { listFleets, resolveAgentProfile, resolveEffectiveFleet } from "./fleets.js";
+import { listFleets, resolveDelegationSlot, resolveEffectiveFleet, ROLE_NAMES } from "./fleets.js";
 import { routeFleetByTier } from "./tier-routing.js";
 import { ATTACK_NOTICE, buildLabTask, isOwnProject, LAB_NOTICE, labSlotRefusal, prepareLabRequest } from "./lab.js";
 import { checkActiveSddAttempt } from "./sdd-guard.js";
@@ -282,6 +282,9 @@ export class CrossCliProcessManager {
 			throw new Error("Esa sesión vivió en el laboratorio aislado y sus contenedores ya se borraron. Empieza una nueva con repo.");
 		}
 
+		// A session resumed by role stays with the slot that holds it.
+		const role = request.profile.trim().toLowerCase();
+		if (ROLE_NAMES.includes(role) && ownerEntry?.profile.startsWith(`${role}-`)) request = { ...request, profile: ownerEntry.profile };
 		let profileName = request.profile;
 		const resolution = resolveSessionProfile(request.profile, ownerEntry, {
 			profileExplicit: request.profileExplicit,
@@ -306,14 +309,14 @@ export class CrossCliProcessManager {
 		if (routing.tier) {
 			console.error(`[info] nivel de datos "${routing.tier}": ${routing.reason}.`);
 		}
-		const resolvedAgent = resolveAgentProfile(effectiveFleet.config.profiles, profileName);
+		const resolvedAgent = resolveDelegationSlot(effectiveFleet.config.profiles, profileName);
 		if (!resolvedAgent) {
 			const loc =
 				effectiveFleet.fleetName === "default"
 					? "~/.idu/profiles.json"
 					: `fleet "${effectiveFleet.fleetName}" (${effectiveFleet.filePath})`;
 			throw new Error(
-				`Profile "${profileName}" not found in ${loc}. Available profiles: ${Object.keys(effectiveFleet.config.profiles).join(", ")}`,
+				`Profile "${profileName}" not found in ${loc}. Available profiles: ${Object.keys(effectiveFleet.config.profiles).join(", ")}. A role alone also works: ${ROLE_NAMES.join(", ")}.`,
 			);
 		}
 		if (resolvedAgent.aliasedFrom) {
