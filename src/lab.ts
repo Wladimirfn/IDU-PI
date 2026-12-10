@@ -61,11 +61,13 @@ server.listen(Number(process.env.PORT ?? 8080), () => console.log("listening " +
 export const EXEC_SCRIPT = `import http from "node:http";
 import { spawn } from "node:child_process";
 const KEEP = 30000;
+// Nothing can be downloaded here; without this a package manager retries for minutes.
+const env = { ...process.env, npm_config_offline: "true", pnpm_config_offline: "true", npm_config_verify_deps_before_run: "false", pnpm_config_verify_deps_before_run: "false", PIP_NO_INDEX: "1" };
 http.createServer((req, res) => {
   let command = "";
   req.on("data", (d) => (command += d));
   req.on("end", () => {
-    const child = spawn("bash", ["-c", command], { cwd: "/work", stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn("bash", ["-c", command], { cwd: "/work", env, stdio: ["ignore", "pipe", "pipe"] });
     let out = "", cut = false;
     const add = (d) => { out += d; if (out.length > KEEP) { out = out.slice(-KEEP); cut = true; } };
     child.stdout.on("data", add);

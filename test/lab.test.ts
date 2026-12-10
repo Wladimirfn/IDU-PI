@@ -6,7 +6,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { buildLabTask, DEPS_READER, DOWNLOAD_SCRIPT, INSTALL_SCRIPT, LAB_NOTICE, labSlotRefusal, parseLabRepo, PNPM_READER, prepareLabRequest, PROXY_SCRIPT, runLab, type Docker } from "../src/lab.js";
+import { buildLabTask, DEPS_READER, DOWNLOAD_SCRIPT, EXEC_SCRIPT, INSTALL_SCRIPT, LAB_NOTICE, labSlotRefusal, parseLabRepo, PNPM_READER, prepareLabRequest, PROXY_SCRIPT, runLab, type Docker } from "../src/lab.js";
 import type { IduProfile } from "../src/types.js";
 
 const REPO = "https://github.com/acme/widget";
@@ -173,6 +173,8 @@ test("a pnpm repo hands the download step only plain package names that fit the 
 	assert.ok(open.indexOf("cd /home/node/empty") < open.indexOf("pnpm store add"));
 	assert.doesNotMatch(DOWNLOAD_SCRIPT, /pnpm (?:install|fetch)/);
 	assert.match(INSTALL_SCRIPT, /pnpm install --offline --frozen-lockfile --ignore-scripts/);
+	// A real lab hung while pnpm tried to reinstall before each script.
+	assert.match(EXEC_SCRIPT, /pnpm_config_offline: "true".*pnpm_config_verify_deps_before_run: "false"/);
 
 	const root = mkdtempSync(join(tmpdir(), "idu-lab-pnpm-"));
 	try {
