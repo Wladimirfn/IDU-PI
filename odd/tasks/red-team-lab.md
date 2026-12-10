@@ -24,3 +24,7 @@ Branch: `feat/red-team-lab`. Delivery: ask-on-risk. Tests: `node scripts/run-tes
 
 - L1 (2026-12-10) User: "abre e pr y merga y usa modelos gratis", answering that the attacker needed a paid OpenCode model and OpenCode Go was at its weekly limit.
 - L2 Free models need no key, so the key gateway designed earlier is not built. The dedicated key stays unused.
+- L3 T1-T3 done: b0d1d43. Copy of this repo: 469 files, `.npmrc` left out, keys masked in 9 files, no mounts, internal network.
+- L4 Attack 1 (DeepSeek free, 12 min, 56 commands) ended without a report: it asked for a web search nobody could approve. Those tools are now denied (7ee8f55). Its one lead, `--profile __proto__` crashing, was reproduced and fixed (b2658af).
+- L5 Attacks 2 and 3 (Muse Ember free) returned zero tokens. Cause unknown: the same model answered a short prompt and the attacker prompt in between. Attack 2 was reported as completed with its own prompt as the result; fixed in b2658af, and attack 3 was reported as failed.
+- L6 The three free models that do not train on prompts are at their free usage limit, so no attack has delivered a full report yet. T4 stays open.
