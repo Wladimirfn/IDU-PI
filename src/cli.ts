@@ -128,6 +128,7 @@ async function waitRunCommand(
 				console.log(JSON.stringify(result, null, 2));
 			} else {
 				console.log(`\n=== IDU RUN FINISHED: ${status.status.toUpperCase()} (code: ${status.exitCode}) ===`);
+				if (status.notice) console.log(`[aviso] ${status.notice}`);
 				if (status.resultSummary) {
 					console.log(`Summary:\n${status.resultSummary}`);
 				}
@@ -147,6 +148,7 @@ async function waitRunCommand(
 			console.log(JSON.stringify(result, null, 2));
 		} else {
 			console.log(`\n=== IDU RUN FINISHED: ${status.status.toUpperCase()} (code: ${status.exitCode}) ===`);
+			if (status.notice) console.log(`[aviso] ${status.notice}`);
 			if (status.resultSummary) {
 				console.log(`Summary:\n${status.resultSummary}`);
 			}
@@ -669,7 +671,11 @@ async function main(): Promise<void> {
 			if (timeoutIndex === -1) timeoutIndex = args.indexOf("--timeout-ms");
 			const timeoutMs = timeoutIndex !== -1 ? parseInt(args[timeoutIndex + 1], 10) : undefined;
 
+			const repoIndex = args.indexOf("--repo");
+			const repo = repoIndex !== -1 ? (args[repoIndex + 1] ?? "") : undefined;
+
 			const flagsToFilter = new Set([
+				repoIndex, repoIndex !== -1 ? repoIndex + 1 : -1,
 				profileIndex, profileIndex !== -1 ? profileIndex + 1 : -1,
 				fleetIndex, fleetIndex !== -1 ? fleetIndex + 1 : -1,
 				sessionIndex, sessionIndex !== -1 ? sessionIndex + 1 : -1,
@@ -700,8 +706,40 @@ async function main(): Promise<void> {
 				timeoutMs,
 				verbose,
 				allowEngramWrite,
+				...(repo !== undefined ? { repo } : {}),
 			});
 			console.log(JSON.stringify(result, null, 2));
+			break;
+		}
+
+		case "lab": {
+			const lab = await import("./lab.js");
+			const action = args[1] ?? "status";
+			if (action !== "status" && action !== "clean") {
+				console.error("Uso: idu-pi lab [status | clean [--image]]");
+				process.exitCode = 1;
+				break;
+			}
+			const docker = await lab.runDocker(["version", "--format", "{{.Server.Version}}"]);
+			if (docker.code !== 0) {
+				console.error("Docker no está corriendo, así que no hay laboratorio. Abre Docker Desktop.");
+				process.exitCode = 1;
+				break;
+			}
+			if (action === "clean") {
+				const removed = await lab.sweepDeadLabs();
+				console.log(removed.length > 0 ? `Borré los restos de: ${removed.join(", ")}` : "No había restos que borrar.");
+				if (args.includes("--image")) {
+					await lab.removeLabImage();
+					console.log("Borré la imagen del laboratorio; se prepara de nuevo en el próximo uso.");
+				}
+			} else {
+				const ready = (await lab.runDocker(["image", "inspect", lab.LAB_IMAGE])).code === 0;
+				console.log(`Imagen: ${ready ? "lista" : "se prepara en el primer uso"} (${lab.LAB_IMAGE})`);
+				const labs = await lab.listLabs();
+				if (labs.length === 0) console.log("Laboratorios: ninguno");
+				for (const l of labs) console.log(`  ${l.runId}  ${l.active ? "en uso" : "resto de una ejecución terminada (idu-pi lab clean)"}`);
+			}
 			break;
 		}
 
@@ -1626,6 +1664,8 @@ function printUsage(out: (line: string) => void = console.log): void {
 	out("  idu-pi delegate <task> --session <id> --force Resume across harnesses (drops native continuity)");
 	out("  idu-pi delegate <task> --working-dir <dir> Set target working directory");
 	out("  idu-pi delegate <task> --timeout <ms>      Set timeout in milliseconds");
+	out("  idu-pi delegate <task> --repo <url>        Download a public repo and run it in isolated Docker containers (free models, no access to your PC)");
+	out("  idu-pi lab [status | clean [--image]]      Isolated lab: labs in use; clean removes leftovers of finished runs");
 	out("  idu-pi video studio [--project <dir>]      Open engine Studio (HyperFrames, Remotion, Blender)");
 	out("  idu-pi video probe [--project <dir>]       Inspect multi-engine toolchain (ffmpeg, blender, remotion, manim)");
 	out("  idu-pi video keyframes [--project <dir>]   Capture keyframes for Blender / Remotion / Manim");

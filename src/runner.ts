@@ -17,6 +17,7 @@ import { IDU_HOME } from "./config.js";
 import type { FailureOrigin, RunnerSpec, RunRecord, SessionTreeEntry, StructuredErrorClass } from "./types.js";
 import { captureCliFingerprint, computeBriefHash } from "./cli-fingerprint.js";
 import { isNoRulesActive, recordRunOutcomeForRemediations } from "./remediations.js";
+import { removeLabSync } from "./lab.js";
 import {
 	writeSessionRecordAtomic,
 	loadSessionTree,
@@ -420,6 +421,8 @@ async function runDaemon(): Promise<void> {
 
 		if (watchdogTimer) clearInterval(watchdogTimer);
 		if (fallbackTimer) clearTimeout(fallbackTimer);
+		// The lab cleans up after itself; this covers a lab process that was killed.
+		if (spec.lab) removeLabSync(spec.runId);
 
 		record.exitCode = exitCode;
 		record.completedAt = new Date().toISOString();

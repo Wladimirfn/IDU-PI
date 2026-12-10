@@ -72,7 +72,7 @@ export function printFleetHelp(): void {
 			"  idu-pi fleet tier [<name> <critico|normal|libre|none>] [--json]   Nivel de datos: qué modelos pueden ver cada tarea; sin argumentos muestra el estado",
 			"      critico: solo modelos de pago (claves, login, pagos, datos de clientes, seguridad).",
 			"      normal: de pago, más los gratis que no entrenan con tus datos (tus proyectos y tu computador).",
-			"      libre: cualquier modelo (solo repos públicos en un contenedor aislado; todavía no disponible).",
+			"      libre: cualquier modelo (solo repos públicos en un contenedor aislado: idu-pi delegate --repo <url>).",
 			"  idu-pi fleet use <name> [--json]",
 			"  idu-pi fleet bind <name> [--cwd <dir>] [--local] [--json]",
 			"  idu-pi fleet unbind [--cwd <dir>] [--json]",
