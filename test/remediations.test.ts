@@ -448,3 +448,40 @@ test("recordRunOutcomeForRemediations wires live post-run triggers (quota breake
 		rmSync(iduHome, { recursive: true, force: true });
 	}
 });
+
+test("an account is the provider that bills it, not the CLI that reaches it", () => {
+	const key = (harness: string, model: string, provider?: string) => resolveAccountKey({ harness, model, provider });
+	assert.equal(key("opencode", "opencode-go/kimi-k3.1-pro"), "opencode-go:default");
+	assert.equal(key("opencode", "opencode/hy4-flash-free"), "opencode:default", "a spent OpenCode Go plan must not block the free models");
+	assert.equal(key("pi", "deepseek/deepseek-v4.1-flash", "commandcode"), "commandcode:plan");
+	assert.equal(key("commandcode", "deepseek/deepseek-v4.1-flash"), "commandcode:plan");
+	assert.equal(key("commandcode", "openai/gpt-x"), "commandcode:plan");
+	assert.equal(key("antigravity", "gemini-4-neon-xhigh"), "antigravity:gemini-models");
+	assert.equal(key("opencode", "nan/some-model"), "nan:default");
+	assert.equal(key("opencode", "commandcode/deepseek/x"), "commandcode:plan");
+	assert.equal(key("opencode", "anthropic/claude-x"), "opencode/anthropic:default", "an account used through OpenCode is not Claude's own plan");
+	assert.equal(key("opencode", "deepseek/x"), "opencode/deepseek:default");
+	assert.equal(key("mcode", "some-model"), "mcode:default");
+});
+
+test("a weekly limit is remembered for hours; other quota failures keep the short backoff", () => {
+	const iduHome = mkdtempSync(join(tmpdir(), "idu-rem-weekly-"));
+	const now = Date.parse("2026-12-10T15:32:00Z");
+	const fail = (error: string, model: string) =>
+		recordRunOutcomeForRemediations(
+			{
+				runId: "r", sessionId: "s", request: { task: "t", profile: "audit-5" }, profile: { harness: "opencode", model },
+				command: "opencode", args: [], status: "failed", exitCode: 1, errorClass: "QUOTA_EXHAUSTED", error,
+				startedAt: new Date(now).toISOString(), logPath: "x.log",
+			},
+			{ iduHome, nowMs: now, env: {} },
+		).actions[0];
+	try {
+		const weekly = fail("OpenCode error: OpenCode Go weekly usage limit reached.", "opencode-go/kimi-k3.1-pro");
+		assert.deepEqual(weekly, { kind: "account_breaker_opened", accountKey: "opencode-go:default", expiresAt: new Date(now + ACCOUNT_BREAKER_MAX_MS).toISOString() });
+		const short = fail("429 too many requests", "acme/x");
+		assert.deepEqual(short, { kind: "account_breaker_opened", accountKey: "opencode/acme:default", expiresAt: new Date(now + ACCOUNT_BREAKER_BACKOFF_MS[0]).toISOString() });
+	} finally {
+		rmSync(iduHome, { recursive: true, force: true });
+	}
+});

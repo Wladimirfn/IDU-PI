@@ -238,6 +238,8 @@ export interface DelegateResult {
 	/** Data tier the run executes under, and why; unset when no fleet declares a tier. */
 	tier?: DataTier;
 	tierReason?: string;
+	/** Set when the requested slot could not work and another took the run: from, to and why. */
+	fallback?: string;
 	/** Public repo a lab run examined, and the warning its text must be read with. */
 	repo?: string;
 	notice?: string;
@@ -295,6 +297,8 @@ export interface RunRecord {
 	/** Data tier the run executes under, and why; unset when no fleet declares a tier. */
 	tier?: DataTier;
 	tierReason?: string;
+	/** Set when the requested slot could not work and another took the run: from, to and why. */
+	fallback?: string;
 	/** Warning a lab run's text must be read with. */
 	notice?: string;
 	profile: IduProfile;

@@ -44,6 +44,7 @@ import {
 	WORKER_ENGRAM_READONLY_DIRECTIVE,
 } from "./worker-memory.js";
 import { readQuotaSnapshots } from "./quota.js";
+import { chooseAvailableSlot, slotProblem } from "./slot-availability.js";
 import { evaluateDelegationAdmission } from "./ecosystem/admission.js";
 import { captureCliFingerprint } from "./cli-fingerprint.js";
 import { checkAndRunVersionCanary } from "./cli-canary.js";
@@ -320,7 +321,7 @@ export class CrossCliProcessManager {
 			profileName = resolvedAgent.resolvedName;
 		}
 		// The lab has no time caps, and the record must say so: getStatus reads them too.
-		const profile: IduProfile = lab
+		let profile: IduProfile = lab
 			? { ...resolvedAgent.profile, permissions: "read-only", streams: false, timeoutMs: 0, idleTimeoutMs: 0, hardCapMs: 0 }
 			: resolvedAgent.profile;
 		const labRefusal = lab ? labSlotRefusal(profile) : null;
@@ -333,12 +334,34 @@ export class CrossCliProcessManager {
 			);
 		}
 
+		// 3c. AVAILABILITY: leave an account that is spent or blocked before paying
+		// for its failure. A session stays with the CLI that holds it.
+		let fallback: string | undefined;
+		if (!lab && !request.sessionId && !request.parentSessionId && !isNoRulesActive({ noRules: request.noRules })) {
+			const choice = await chooseAvailableSlot({
+				profiles: effectiveFleet.config.profiles,
+				profileName,
+				tier: routing.tier,
+				problemOf: (name, slot) =>
+					slotProblem(name, slot, () => {
+						const built = buildWorkerArgs(slot, "version", [], config, { allowEngramWrite: false });
+						const cli = unwrapCmdExecutable(built.command, built.args);
+						return captureCliFingerprint(cli.command, cli.args, { skipVersionProbe: false }).cliVersion;
+					}),
+			}).catch(() => null); // A check that fails never stops a delegation.
+			if (choice?.refusal) throw new Error(choice.refusal);
+			if (choice?.fallback) {
+				({ profileName, profile, fallback } = choice);
+				console.error(`[info] cambio de agente ${fallback}.`);
+			}
+		}
+
 		// 4. SDD WORK UNIT IMPLEMENTATION GUARD: Enforce local implementation ownership
 		if (profile.permissions === "workspace") {
 			const sddCheck = checkActiveSddAttempt(workingDir, request.task);
 			if (sddCheck.blocked) {
 				throw new Error(
-					`SDD WORK UNIT IMPLEMENTATION VIOLATION: ${sddCheck.reason} Delegating workspace mutation (profile: "${request.profile}") to an external CLI worker is blocked. Primary implementation must be performed locally by the active orchestrator or local SDD phase subagents (sdd-apply). Use read-only/advisory profiles (e.g. "arch-1" or "audit-1") for external review.`,
+					`SDD WORK UNIT IMPLEMENTATION VIOLATION: ${sddCheck.reason} Delegating workspace mutation (profile: "${profileName}") to an external CLI worker is blocked. Primary implementation must be performed locally by the active orchestrator or local SDD phase subagents (sdd-apply). Use read-only/advisory profiles (e.g. "arch-1" or "audit-1") for external review.`,
 				);
 			}
 		}
@@ -460,7 +483,7 @@ export class CrossCliProcessManager {
 				enforceCodexEngramReadOnly = hasCodexEngramServer();
 			}
 		}
-		const runId = generateRunId(request.profile);
+		const runId = generateRunId(fallback ? profileName : request.profile);
 		const { command: rawCommand, args: rawArgs } = buildWorkerArgs(
 			profile,
 			effectiveTask,
@@ -501,6 +524,7 @@ export class CrossCliProcessManager {
 				fleet: effectiveFleet.fleetName,
 			},
 			...(routing.tier ? { tier: routing.tier, tierReason: routing.reason } : {}),
+			...(fallback ? { fallback } : {}),
 			...(lab ? { notice: LAB_NOTICE } : {}),
 			profile,
 			command,
@@ -736,6 +760,7 @@ export class CrossCliProcessManager {
 				isResumed,
 				fleet: effectiveFleet.fleetName,
 				...(routing.tier ? { tier: routing.tier, tierReason: routing.reason } : {}),
+				...(fallback ? { fallback } : {}),
 				profile: profileName,
 				harness: profile.harness,
 				model: profile.model,
@@ -1080,6 +1105,7 @@ export class CrossCliProcessManager {
 			isResumed: record.isResumed,
 			...(record.request.fleet ? { fleet: record.request.fleet } : {}),
 			...(record.tier ? { tier: record.tier, tierReason: record.tierReason } : {}),
+			...(record.fallback ? { fallback: record.fallback } : {}),
 			...(record.request.repo ? { repo: record.request.repo, notice: LAB_NOTICE } : {}),
 			profile: record.request.profile,
 			harness: record.profile.harness,

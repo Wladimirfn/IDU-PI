@@ -417,6 +417,20 @@ idupi fleet tier                           # nivel de cada flota y agentes bloqu
   modelo sin precio conocido, se trata como `libre`.
 - Si un archivo de flota con nivel se daña, idu-pi no delega hasta que lo repares.
 
+### Cuota: cambio automático de agente
+
+Antes de delegar, idu-pi revisa la cuenta que pagaría la tarea. Si está agotada o bloqueada, la tarea
+pasa al siguiente agente del mismo rol, con los mismos permisos y un modelo que su nivel de datos
+permite. Con 5 % o menos también cambia, si hay otro mejor. El resultado lo dice en `fallback`.
+
+- Nunca pasa de un modelo de pago a uno gratis, ni a Claude: ese plan suele ser el del orquestador.
+- Si nadie más puede tomarla, se niega antes de gastar y dice hasta cuándo. Una cuenta casi vacía sí sigue.
+- Revisar no gasta cuota: Command Code y Codex responden por HTTP (caché de 10 minutos). De Claude y
+  Antigravity usa la última lectura de `idu-pi quota`, porque preguntarles cuesta una llamada al modelo.
+- OpenCode no informa su cuota: idu-pi la aprende del primer fallo. Un límite semanal o mensual se
+  recuerda 6 horas.
+- Las sesiones retomadas y el laboratorio no cambian de agente. `--no-rules` lo desactiva.
+
 ### Laboratorio aislado: descargar y correr un repo público
 
 ```bash
@@ -743,7 +757,8 @@ ledger real y la numeración de decisiones mostraba huecos.
 
 **Alcance:** `IDU_HOME` cubre `~/.idu` y nada más. Los auth stores de los CLIs
 (`~/.codex/auth.json`, `~/.commandcode/auth.json`) viven fuera y no se pueden redirigir. Por eso
-`include_quota` es opt-in y pasa por una caché de 10 minutos.
+`include_quota` es opt-in y pasa por una caché de 10 minutos. La revisión previa a cada delegación solo
+consulta, por la misma caché, la cuenta de Command Code o de Codex cuando la tarea la usaría.
 
 ---
 
