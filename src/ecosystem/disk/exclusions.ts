@@ -2,6 +2,7 @@ import { join, normalize } from "node:path";
 
 import { getIduHome } from "../../config-defaults.js";
 import { readJsonFile, writeJsonAtomic } from "../../json-file.js";
+import { withHomeLock } from "../../home-lock.js";
 
 /**
  * Tier-1 durable disk exclusions store (`<iduHome>/ecosystem/exclusions.json`).
@@ -91,58 +92,62 @@ export function addDiskExclusions(
 	}>,
 	options: DiskExclusionOptions = {},
 ): { added: DiskExclusionEntry[]; total: number; filePath: string } {
-	const filePath = getDiskExclusionsPath(options.iduHome);
-	const platform = options.platform ?? process.platform;
-	const nowIso = new Date((options.now ?? Date.now)()).toISOString();
-	const existing = loadDiskExclusions(options);
-	const byNorm = new Map(existing.map((e) => [e.normalizedPath, e]));
-	const added: DiskExclusionEntry[] = [];
+	return withHomeLock(() => {
+		const filePath = getDiskExclusionsPath(options.iduHome);
+		const platform = options.platform ?? process.platform;
+		const nowIso = new Date((options.now ?? Date.now)()).toISOString();
+		const existing = loadDiskExclusions(options);
+		const byNorm = new Map(existing.map((e) => [e.normalizedPath, e]));
+		const added: DiskExclusionEntry[] = [];
 
-	for (const item of items) {
-		const rawPath = item.path.trim();
-		if (!rawPath) continue;
-		const normalizedPath = normalizeExclusionPath(rawPath, platform);
-		if (byNorm.has(normalizedPath)) continue;
-		const entry: DiskExclusionEntry = {
-			path: rawPath,
-			normalizedPath,
-			kind: item.kind ?? "path",
-			reason: item.reason?.trim() || "Marked as keep by user",
-			addedAt: nowIso,
-			source: item.source ?? "floorplan-ui",
+		for (const item of items) {
+			const rawPath = item.path.trim();
+			if (!rawPath) continue;
+			const normalizedPath = normalizeExclusionPath(rawPath, platform);
+			if (byNorm.has(normalizedPath)) continue;
+			const entry: DiskExclusionEntry = {
+				path: rawPath,
+				normalizedPath,
+				kind: item.kind ?? "path",
+				reason: item.reason?.trim() || "Marked as keep by user",
+				addedAt: nowIso,
+				source: item.source ?? "floorplan-ui",
+			};
+			byNorm.set(normalizedPath, entry);
+			added.push(entry);
+		}
+
+		const next: DiskExclusionsFile = {
+			schemaVersion: 1,
+			updatedAt: nowIso,
+			exclusions: [...byNorm.values()],
 		};
-		byNorm.set(normalizedPath, entry);
-		added.push(entry);
-	}
-
-	const next: DiskExclusionsFile = {
-		schemaVersion: 1,
-		updatedAt: nowIso,
-		exclusions: [...byNorm.values()],
-	};
-	writeJsonAtomic(filePath, next);
-	return { added, total: next.exclusions.length, filePath };
+		writeJsonAtomic(filePath, next);
+		return { added, total: next.exclusions.length, filePath };
+	}, options.iduHome);
 }
 
 export function removeDiskExclusion(
 	targetPath: string,
 	options: DiskExclusionOptions = {},
 ): { removed: boolean; total: number; filePath: string } {
-	const filePath = getDiskExclusionsPath(options.iduHome);
-	const platform = options.platform ?? process.platform;
-	const normTarget = normalizeExclusionPath(targetPath, platform);
-	const existing = loadDiskExclusions(options);
-	const kept = existing.filter((e) => e.normalizedPath !== normTarget);
-	if (kept.length === existing.length) {
-		return { removed: false, total: existing.length, filePath };
-	}
-	const next: DiskExclusionsFile = {
-		schemaVersion: 1,
-		updatedAt: new Date((options.now ?? Date.now)()).toISOString(),
-		exclusions: kept,
-	};
-	writeJsonAtomic(filePath, next);
-	return { removed: true, total: kept.length, filePath };
+	return withHomeLock(() => {
+		const filePath = getDiskExclusionsPath(options.iduHome);
+		const platform = options.platform ?? process.platform;
+		const normTarget = normalizeExclusionPath(targetPath, platform);
+		const existing = loadDiskExclusions(options);
+		const kept = existing.filter((e) => e.normalizedPath !== normTarget);
+		if (kept.length === existing.length) {
+			return { removed: false, total: existing.length, filePath };
+		}
+		const next: DiskExclusionsFile = {
+			schemaVersion: 1,
+			updatedAt: new Date((options.now ?? Date.now)()).toISOString(),
+			exclusions: kept,
+		};
+		writeJsonAtomic(filePath, next);
+		return { removed: true, total: kept.length, filePath };
+	}, options.iduHome);
 }
 
 /**

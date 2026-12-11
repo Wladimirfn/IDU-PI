@@ -38,6 +38,7 @@ import {
 import { buildRoleProposals, HARNESS_EFFICIENCY_TIEBREAK, matchesRoleFilter, ROLE_OBJECTIVES } from "./roles.js";
 import { appendModelTestRecord, findLatestModelTest, scanWorkerGuard, type ModelTestRecord } from "./test-history.js";
 import { pingHarnessModel } from "../harness-ping.js";
+import { withHomeLock } from "../home-lock.js";
 import type {
 	AaModelMetrics,
 	MiniBenchCellOutcome,
@@ -1071,6 +1072,10 @@ export async function runOptimizationBench(options: RunBenchOptions = {}): Promi
 }
 
 export function applyOptimization(options: ApplyOptions = {}): OptimizeApplyOutcome {
+	return withHomeLock(() => applyUnderLock(options));
+}
+
+function applyUnderLock(options: ApplyOptions): OptimizeApplyOutcome {
 	const optDir = getOptimizeDir(options.optimizeDir);
 	const runPath = join(optDir, "latest-run.json");
 	const runResult: OptimizeRunResult =

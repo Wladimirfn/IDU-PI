@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFile
 import { dirname, join } from "node:path";
 import { getIduHome } from "./config.js";
 import type { IduProfile, RunRecord, StructuredErrorClass } from "./types.js";
+import { withHomeLockIfPossible } from "./home-lock.js";
 
 export const ACCOUNT_BREAKER_BACKOFF_MS = [
 	15 * 60 * 1000, // 15m
@@ -242,41 +243,43 @@ export function openAccountBreaker(opts: {
 	iduHome?: string;
 	nowMs?: number;
 }): AccountBreakerEntry {
-	const nowMs = opts.nowMs ?? Date.now();
-	const { doc } = loadRemediations({ iduHome: opts.iduHome, nowMs });
-	const existing = doc.accountBreakers[opts.accountKey];
-	const strikes = existing ? existing.strikes + 1 : 1;
+	return withHomeLockIfPossible(() => {
+		const nowMs = opts.nowMs ?? Date.now();
+		const { doc } = loadRemediations({ iduHome: opts.iduHome, nowMs });
+		const existing = doc.accountBreakers[opts.accountKey];
+		const strikes = existing ? existing.strikes + 1 : 1;
 
-	let durationMs: number;
-	if (typeof opts.retryAfterMs === "number" && Number.isFinite(opts.retryAfterMs) && opts.retryAfterMs > 0) {
-		durationMs = Math.min(opts.retryAfterMs, ACCOUNT_BREAKER_MAX_MS);
-	} else if (opts.resetsAt) {
-		const resetTs = new Date(opts.resetsAt).getTime();
-		const delta = Number.isFinite(resetTs) ? resetTs - nowMs : NaN;
-		durationMs =
-			Number.isFinite(delta) && delta > 0
-				? Math.min(delta, ACCOUNT_BREAKER_MAX_MS)
-				: ACCOUNT_BREAKER_BACKOFF_MS[Math.min(strikes - 1, ACCOUNT_BREAKER_BACKOFF_MS.length - 1)];
-	} else {
-		durationMs = Math.min(
-			ACCOUNT_BREAKER_BACKOFF_MS[Math.min(strikes - 1, ACCOUNT_BREAKER_BACKOFF_MS.length - 1)],
-			ACCOUNT_BREAKER_MAX_MS,
-		);
-	}
+		let durationMs: number;
+		if (typeof opts.retryAfterMs === "number" && Number.isFinite(opts.retryAfterMs) && opts.retryAfterMs > 0) {
+			durationMs = Math.min(opts.retryAfterMs, ACCOUNT_BREAKER_MAX_MS);
+		} else if (opts.resetsAt) {
+			const resetTs = new Date(opts.resetsAt).getTime();
+			const delta = Number.isFinite(resetTs) ? resetTs - nowMs : NaN;
+			durationMs =
+				Number.isFinite(delta) && delta > 0
+					? Math.min(delta, ACCOUNT_BREAKER_MAX_MS)
+					: ACCOUNT_BREAKER_BACKOFF_MS[Math.min(strikes - 1, ACCOUNT_BREAKER_BACKOFF_MS.length - 1)];
+		} else {
+			durationMs = Math.min(
+				ACCOUNT_BREAKER_BACKOFF_MS[Math.min(strikes - 1, ACCOUNT_BREAKER_BACKOFF_MS.length - 1)],
+				ACCOUNT_BREAKER_MAX_MS,
+			);
+		}
 
-	const entry: AccountBreakerEntry = {
-		id: `breaker:${opts.accountKey}`,
-		accountKey: opts.accountKey,
-		reason: opts.reason,
-		errorClass: opts.errorClass,
-		strikes,
-		openedAt: new Date(nowMs).toISOString(),
-		expiresAt: new Date(nowMs + durationMs).toISOString(),
-	};
-	doc.accountBreakers[opts.accountKey] = entry;
-	doc.updatedAt = new Date(nowMs).toISOString();
-	saveRemediations(doc, opts.iduHome);
-	return entry;
+		const entry: AccountBreakerEntry = {
+			id: `breaker:${opts.accountKey}`,
+			accountKey: opts.accountKey,
+			reason: opts.reason,
+			errorClass: opts.errorClass,
+			strikes,
+			openedAt: new Date(nowMs).toISOString(),
+			expiresAt: new Date(nowMs + durationMs).toISOString(),
+		};
+		doc.accountBreakers[opts.accountKey] = entry;
+		doc.updatedAt = new Date(nowMs).toISOString();
+		saveRemediations(doc, opts.iduHome);
+		return entry;
+	}, opts.iduHome);
 }
 
 export function openVersionQuarantine(opts: {
@@ -290,28 +293,30 @@ export function openVersionQuarantine(opts: {
 	iduHome?: string;
 	nowMs?: number;
 }): VersionQuarantineEntry {
-	const nowMs = opts.nowMs ?? Date.now();
-	const harness = opts.harness.trim().toLowerCase();
-	const cliVersion = (opts.cliVersion || "unknown").trim();
-	const key = `${harness}@${cliVersion}`;
-	const ttlMs = Math.max(60_000, Math.min(opts.ttlMs ?? DEFAULT_VERSION_QUARANTINE_TTL_MS, 12 * 60 * 60 * 1000));
+	return withHomeLockIfPossible(() => {
+		const nowMs = opts.nowMs ?? Date.now();
+		const harness = opts.harness.trim().toLowerCase();
+		const cliVersion = (opts.cliVersion || "unknown").trim();
+		const key = `${harness}@${cliVersion}`;
+		const ttlMs = Math.max(60_000, Math.min(opts.ttlMs ?? DEFAULT_VERSION_QUARANTINE_TTL_MS, 12 * 60 * 60 * 1000));
 
-	const { doc } = loadRemediations({ iduHome: opts.iduHome, nowMs });
-	const entry: VersionQuarantineEntry = {
-		id: `quarantine:${key}`,
-		harness,
-		cliVersion,
-		...(opts.cliBinarySha256 ? { cliBinarySha256: opts.cliBinarySha256 } : {}),
-		reason: opts.reason,
-		errorClass: opts.errorClass,
-		sampleSize: opts.sampleSize ?? 1,
-		openedAt: new Date(nowMs).toISOString(),
-		expiresAt: new Date(nowMs + ttlMs).toISOString(),
-	};
-	doc.versionQuarantines[key] = entry;
-	doc.updatedAt = new Date(nowMs).toISOString();
-	saveRemediations(doc, opts.iduHome);
-	return entry;
+		const { doc } = loadRemediations({ iduHome: opts.iduHome, nowMs });
+		const entry: VersionQuarantineEntry = {
+			id: `quarantine:${key}`,
+			harness,
+			cliVersion,
+			...(opts.cliBinarySha256 ? { cliBinarySha256: opts.cliBinarySha256 } : {}),
+			reason: opts.reason,
+			errorClass: opts.errorClass,
+			sampleSize: opts.sampleSize ?? 1,
+			openedAt: new Date(nowMs).toISOString(),
+			expiresAt: new Date(nowMs + ttlMs).toISOString(),
+		};
+		doc.versionQuarantines[key] = entry;
+		doc.updatedAt = new Date(nowMs).toISOString();
+		saveRemediations(doc, opts.iduHome);
+		return entry;
+	}, opts.iduHome);
 }
 
 /**
@@ -353,21 +358,23 @@ export function releaseHarnessQuarantines(
 	harness: string,
 	opts?: { iduHome?: string; nowMs?: number },
 ): string[] {
-	const nowMs = opts?.nowMs ?? Date.now();
-	const normHarness = harness.trim().toLowerCase();
-	const { doc } = loadRemediations({ iduHome: opts?.iduHome, nowMs });
-	const released: string[] = [];
-	for (const [key, entry] of Object.entries(doc.versionQuarantines)) {
-		if (entry.harness === normHarness) {
-			delete doc.versionQuarantines[key];
-			released.push(key);
+	return withHomeLockIfPossible(() => {
+		const nowMs = opts?.nowMs ?? Date.now();
+		const normHarness = harness.trim().toLowerCase();
+		const { doc } = loadRemediations({ iduHome: opts?.iduHome, nowMs });
+		const released: string[] = [];
+		for (const [key, entry] of Object.entries(doc.versionQuarantines)) {
+			if (entry.harness === normHarness) {
+				delete doc.versionQuarantines[key];
+				released.push(key);
+			}
 		}
-	}
-	if (released.length > 0) {
-		doc.updatedAt = new Date(nowMs).toISOString();
-		saveRemediations(doc, opts?.iduHome);
-	}
-	return released;
+		if (released.length > 0) {
+			doc.updatedAt = new Date(nowMs).toISOString();
+			saveRemediations(doc, opts?.iduHome);
+		}
+		return released;
+	}, opts?.iduHome);
 }
 
 /**
@@ -475,37 +482,39 @@ export function upsertTimeoutOverride(opts: {
 	iduHome?: string;
 	nowMs?: number;
 }): { estimate: CensoredTimeoutEstimate; entry: TimeoutOverrideEntry | null } {
-	const nowMs = opts.nowMs ?? Date.now();
-	const estimate = estimateCensoredTimeoutMs(opts.samples, {
-		currentTimeoutMs: opts.currentTimeoutMs,
-		floorMs: opts.floorMs,
-		hardMaxMs: opts.hardMaxMs,
-	});
-	if (estimate.action === "keep") {
-		return { estimate, entry: null };
-	}
+	return withHomeLockIfPossible(() => {
+		const nowMs = opts.nowMs ?? Date.now();
+		const estimate = estimateCensoredTimeoutMs(opts.samples, {
+			currentTimeoutMs: opts.currentTimeoutMs,
+			floorMs: opts.floorMs,
+			hardMaxMs: opts.hardMaxMs,
+		});
+		if (estimate.action === "keep") {
+			return { estimate, entry: null };
+		}
 
-	const ttlMs = Math.max(
-		48 * 60 * 60 * 1000,
-		Math.min(opts.ttlMs ?? DEFAULT_TIMEOUT_OVERRIDE_TTL_MS, 72 * 60 * 60 * 1000),
-	);
-	const { doc } = loadRemediations({ iduHome: opts.iduHome, nowMs });
-	const entry: TimeoutOverrideEntry = {
-		id: `timeout:${opts.profile}`,
-		profile: opts.profile,
-		timeoutMs: estimate.recommendedTimeoutMs,
-		floorMs: opts.floorMs,
-		hardMaxMs: opts.hardMaxMs,
-		sampleSize: estimate.sampleSize,
-		censoredCount: estimate.censoredCount,
-		reason: estimate.reason,
-		updatedAt: new Date(nowMs).toISOString(),
-		expiresAt: new Date(nowMs + ttlMs).toISOString(),
-	};
-	doc.timeoutOverrides[opts.profile] = entry;
-	doc.updatedAt = new Date(nowMs).toISOString();
-	saveRemediations(doc, opts.iduHome);
-	return { estimate, entry };
+		const ttlMs = Math.max(
+			48 * 60 * 60 * 1000,
+			Math.min(opts.ttlMs ?? DEFAULT_TIMEOUT_OVERRIDE_TTL_MS, 72 * 60 * 60 * 1000),
+		);
+		const { doc } = loadRemediations({ iduHome: opts.iduHome, nowMs });
+		const entry: TimeoutOverrideEntry = {
+			id: `timeout:${opts.profile}`,
+			profile: opts.profile,
+			timeoutMs: estimate.recommendedTimeoutMs,
+			floorMs: opts.floorMs,
+			hardMaxMs: opts.hardMaxMs,
+			sampleSize: estimate.sampleSize,
+			censoredCount: estimate.censoredCount,
+			reason: estimate.reason,
+			updatedAt: new Date(nowMs).toISOString(),
+			expiresAt: new Date(nowMs + ttlMs).toISOString(),
+		};
+		doc.timeoutOverrides[opts.profile] = entry;
+		doc.updatedAt = new Date(nowMs).toISOString();
+		saveRemediations(doc, opts.iduHome);
+		return { estimate, entry };
+	}, opts.iduHome);
 }
 
 export function evaluateRemediationsForDispatch(opts: {
@@ -781,18 +790,20 @@ export function recordRunOutcomeForRemediations(
 
 		const floorMs = record.profile?.timeoutMs ?? 300_000;
 		const hardMaxMs = record.profile?.hardCapMs ?? Math.max(floorMs * 3, 1_800_000);
-		const { doc } = loadRemediations({ iduHome, nowMs });
-		const currentTimeoutMs = doc.timeoutOverrides[profileName]?.timeoutMs ?? floorMs;
-
-		const { entry } = upsertTimeoutOverride({
-			profile: profileName,
-			samples,
-			currentTimeoutMs,
-			floorMs,
-			hardMaxMs,
+		// The new time grows from the current one, so both belong to the same turn.
+		const { entry } = withHomeLockIfPossible(
+			() =>
+				upsertTimeoutOverride({
+					profile: profileName,
+					samples,
+					currentTimeoutMs: loadRemediations({ iduHome, nowMs }).doc.timeoutOverrides[profileName]?.timeoutMs ?? floorMs,
+					floorMs,
+					hardMaxMs,
+					iduHome,
+					nowMs,
+				}),
 			iduHome,
-			nowMs,
-		});
+		);
 		if (entry) {
 			actions.push({
 				kind: "timeout_override_updated",
