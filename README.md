@@ -281,7 +281,7 @@ definido, el arnés hereda la configuración por defecto del CLI o el sufijo del
 
 ## Herramientas MCP
 
-El servidor de `dist/src/mcp-server.js` expone **7 herramientas canónicas** agrupadas por dominio y frontera de permisos (`alwaysAllow` separado entre lectura, leases, ejecución y reap destructivo) con esquemas planos y descripciones telegráficas para mínimo consumo de contexto (los 18 nombres históricos siguen funcionando en silencio vía `LEGACY_TOOL_ALIASES` sin gastar tokens en `tools/list`):
+El servidor de `dist/src/mcp-server.js` expone **7 herramientas canónicas** agrupadas por dominio y frontera de permisos (`alwaysAllow` separado entre lectura, leases, ejecución y reap destructivo) con esquemas planos y descripciones telegráficas para mínimo consumo de contexto (los nombres históricos siguen funcionando en silencio vía `LEGACY_TOOL_ALIASES` sin gastar tokens en `tools/list`):
 
 | Herramienta | Frontera de permiso | Acciones (`action`) |
 | :--- | :--- | :--- |
@@ -423,13 +423,15 @@ idupi fleet tier                           # nivel de cada flota y agentes bloqu
   proyecto entero es sensible, fíjalo con `idupi fleet bind critico`.
 - Los gratis permitidos en `normal` están en `src/data-tiers.ts`, revisados uno por uno. Un gratis que no está ahí, o un
   modelo sin precio conocido, se trata como `libre`.
-- Si un archivo de flota se daña o falta, idu-pi no delega hasta que lo repares (ver la sección siguiente).
+- Si el archivo de la flota elegida se daña o falta, idu-pi no delega hasta que lo repares (ver la sección siguiente).
 
 ### Archivos dañados y varios agentes a la vez
 
-- **Archivo dañado o faltante:** si `profiles.json`, `fleets.json` o el archivo de la flota elegida no se puede leer o no
-  está, idu-pi no delega, no prueba modelos ni cambia esa flota. Nunca sigue con otros agentes sin avisar. Una línea dice
-  qué archivo es, en qué línea falla y cómo arreglarlo, sin mostrar su contenido. `status` y `fleet list` siguen funcionando.
+- **Archivo dañado:** si `fleets.json` o el archivo de la flota elegida está dañado, idu-pi no delega, no prueba modelos ni
+  cambia esa flota. Nunca sigue con otros agentes sin avisar. Un mensaje dice qué archivo es, por qué falla y cómo
+  arreglarlo, sin mostrar su contenido. Con `fleets.json` dañado tampoco funcionan `status` ni `fleet list`.
+- **Archivo faltante:** lo mismo ocurre si falta el archivo de una flota con nombre que elegiste. Que no existan
+  `fleets.json` o `profiles.json` es normal: idu-pi usa los agentes de fábrica.
 - **Un agente mal escrito** queda fuera con un aviso. Los demás se usan con normalidad.
 - **Varios procesos guardando:** se turnan, así que ninguno borra lo que guardó otro. Cubre flotas, agentes, fijaciones,
   pausas de cuentas y entregas pendientes. Si dos cambian el mismo agente a la vez, queda el último cambio.
@@ -852,7 +854,7 @@ código vive en el tag `legacy-archive-pre-purge` y ya no ocupa el árbol de tra
 4. **Atacante** (`--repo .`): un modelo intenta romper una copia desechable de tu proyecto.
 5. **Proyectos que no conoces**: un proyecto ya no puede elegir qué programa se ejecuta, a dónde va una clave ni hacer que
    idu-pi escriba fuera de su carpeta. Alcance y límites en [SECURITY.md](SECURITY.md).
-6. **Configuración protegida**: un archivo dañado o faltante detiene el trabajo con un mensaje claro, y varios procesos
+6. **Configuración protegida**: un archivo dañado, o una flota elegida sin su archivo, detiene el trabajo con un mensaje claro, y varios procesos
    pueden guardar a la vez sin perder cambios.
 7. **Flotas con nombre** por proyecto, editor `idupi`, pruebas de modelos contra el actual (`fleet test-model`), pings reales
    (`fleet ping`) y tabla de resultados (`fleet scorecard`).

@@ -21,7 +21,7 @@ Cada herramienta agrupa acciones con el mismo permiso y recibe cuál en `action`
 | `idu_machine_lease` | `register` · `heartbeat` · `claim` · `release` | Anota qué sesión usa cada recurso. |
 | `idu_machine_reap` | `apply` · `disk_apply` | **Destructiva.** Aplica un plan ya revisado, con el `plan_token` que devolvió la lectura. |
 
-Los parámetros de cada una están en la [skill del protocolo](../skills-bundle/idu-pi-parent-protocol/SKILL.md). Los 18
+Los parámetros de cada una están en la [skill del protocolo](../skills-bundle/idu-pi-parent-protocol/SKILL.md). Los
 nombres anteriores, como `idu_worker_wait` o `idu_arbitrate`, siguen funcionando aunque ya no aparezcan en la lista.
 
 ## `idu_delegate`

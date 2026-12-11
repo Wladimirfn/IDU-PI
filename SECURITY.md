@@ -126,9 +126,11 @@ not know, use the lab: `idu-pi delegate "..." --repo <url>`.
 ## Damaged or missing settings
 
 A fleet can keep a project away from some models (`critico`), so idu-pi never
-guesses when it cannot read one. If a fleet file, `fleets.json` or the file of a
-pinned fleet is damaged or missing, nothing is delegated, tested or rewritten
-until it is repaired. Messages name the file and the line, never its text.
+guesses when it cannot read one. If `fleets.json` or the file of the chosen fleet
+is damaged, or the file of a chosen named fleet is missing, nothing is delegated,
+tested or rewritten until it is repaired. Having no `fleets.json` or
+`profiles.json` is normal and loads the factory agents. Messages name the file
+and the reason, never its text.
 
 ## Retired config keys
 
