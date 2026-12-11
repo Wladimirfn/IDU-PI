@@ -206,7 +206,7 @@ async function main(): Promise<void> {
 		case "deliver": {
 			if (args.includes("--pending")) {
 				const pending = readPendingDeliveries(defaultDeliveryDeps().pendingPath);
-				if (args.includes("--json")) console.log(JSON.stringify(pending.map(({ path: _path, ...rest }) => rest), null, 2));
+				if (args.includes("--json")) console.log(JSON.stringify(pending.map(({ path: _path, key: _key, ...rest }) => rest), null, 2));
 				else console.log(pending.length ? pending.map((p) => `${p.queuedAt}  ${p.name}  ${p.reason}`).join("\n") : "No pending deliveries.");
 				break;
 			}
