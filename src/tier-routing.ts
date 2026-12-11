@@ -1,6 +1,6 @@
 import { dirname, resolve } from "node:path";
 import { detectDataFloor, higherTier, isBelowTier, isDataTier, tierModelRefusal } from "./data-tiers.js";
-import { listDeclaredTiers, projectFleet, readDeclaredTier, resolveDelegationSlot, resolveEffectiveFleet, type EffectiveFleetResolution } from "./fleets.js";
+import { listDeclaredTiers, projectFleet, readDeclaredTier, resolveDelegationSlot, resolveEffectiveFleet, resolveUsableFleet, type EffectiveFleetResolution } from "./fleets.js";
 import type { DataTier } from "./types.js";
 
 export interface TierRouting {
@@ -29,7 +29,8 @@ export function routeFleetByTier(request: {
 	/** The run lives in the isolated lab and sees only a public repo, or a copy of the user's project. */
 	isolated?: "public" | "project";
 }): TierRouting {
-	const effective = resolveEffectiveFleet({ fleet: request.fleet, workingDir: request.workingDir });
+	// Checked before any move to another fleet: the one the user chose may be stricter.
+	const effective = resolveUsableFleet({ fleet: request.fleet, workingDir: request.workingDir });
 	const fleets = listDeclaredTiers();
 	const declared = [{ path: effective.filePath, ...readDeclaredTier(effective.filePath) }, ...fleets];
 	const damaged = declared.find((f) => f.damaged);
@@ -109,6 +110,7 @@ function criticalPin(workingDir: string): string | undefined {
 	for (let dir = resolve(workingDir); ; dir = dirname(dir)) {
 		const pinned = projectFleet(dir);
 		if (pinned) {
+			if (pinned.config.damaged) throw new Error(pinned.config.damaged);
 			const { tier, damaged } = readDeclaredTier(pinned.filePath);
 			if (tier === "critico" || damaged) return pinned.fleetName;
 		}

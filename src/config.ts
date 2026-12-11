@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import {
 	DEFAULT_CONFIG,
 	DEFAULT_PROFILES,
@@ -13,9 +13,12 @@ import {
 	IDU_PROFILES_PATH,
 	IDU_RUNTIME_DIR,
 	IDU_SESSIONS_DIR,
+	readSettingsFile,
+	warnOnce,
 } from "./config-defaults.js";
+import { errorMessage } from "./errors.js";
 import { resolveAgentProfile, resolveEffectiveFleet } from "./fleets.js";
-import type { IduConfig, IduProfile, ProfilesConfig, ResolveProfilesOptions } from "./types.js";
+import type { CliDefinition, IduConfig, IduProfile, ProfilesConfig, ResolveProfilesOptions } from "./types.js";
 
 export {
 	DEFAULT_CONFIG,
@@ -40,15 +43,14 @@ export function loadIduConfig(): IduConfig {
 		return DEFAULT_CONFIG;
 	}
 	try {
-		const raw = readFileSync(configPath, "utf8");
-		const parsed = JSON.parse(raw) as IduConfig;
+		const parsed = readSettingsFile(configPath) as unknown as IduConfig;
 		warnAboutRetiredRuleFlags(parsed);
 		return {
 			...DEFAULT_CONFIG,
 			...parsed,
 			clis: {
 				...DEFAULT_CONFIG.clis,
-				...(parsed.clis ?? {}),
+				...usableClis(parsed.clis, configPath),
 			},
 			// oneOrchestratorRule is deliberately NOT merged from the file. Both
 			// of its keys used to switch the guard off, and the file lives in a
@@ -57,9 +59,21 @@ export function loadIduConfig(): IduConfig {
 			oneOrchestratorRule: { ...DEFAULT_CONFIG.oneOrchestratorRule },
 		};
 	} catch (err) {
-		console.error("Error loading IDU config, using default:", err);
+		warnOnce(`[aviso] ${errorMessage(err)} Mientras tanto uso la configuración de fábrica.`);
 		return DEFAULT_CONFIG;
 	}
+}
+
+function usableClis(clis: unknown, configPath: string): IduConfig["clis"] {
+	const own = typeof clis === "object" && clis !== null ? Object.entries(clis as Record<string, CliDefinition | null>) : [];
+	if (clis !== undefined && clis !== null && typeof clis !== "object") warnOnce(`[aviso] ${configPath}: "clis" debe ser un objeto; no lo uso.`);
+	return Object.fromEntries(
+		own.flatMap(([name, cli]) => {
+			if (typeof cli?.command === "string" && cli.command.trim()) return [[name, cli]];
+			warnOnce(`[aviso] ${configPath}: no uso la CLI "${name}" porque le falta "command".`);
+			return [];
+		}),
+	);
 }
 
 /**

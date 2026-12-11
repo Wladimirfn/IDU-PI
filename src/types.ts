@@ -71,6 +71,8 @@ export interface ProfilesConfig {
 	tier?: DataTier;
 	/** ISO timestamp of the last modification to this fleet. */
 	updatedAt?: string;
+	/** Set when the file could not be read: why. Its slots are then the default ones, not the user's. Never written to disk. */
+	damaged?: string;
 }
 
 export interface FleetRegistry {

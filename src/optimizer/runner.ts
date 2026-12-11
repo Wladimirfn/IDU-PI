@@ -9,6 +9,7 @@ import type { BenchmarkTaskDef } from "../../bench/types.js";
 import { buildWorkerArgs, checkCliAvailable, unwrapCmdExecutable } from "../cmdline.js";
 import { isDataTier, tierModelRefusal } from "../data-tiers.js";
 import { resolveHarnessEffortArg } from "../effort.js";
+import { readSettingsFile } from "../config-defaults.js";
 import { getIduHome, loadIduConfig } from "../config.js";
 import {
 	buildDynamicProfileDescription,
@@ -17,7 +18,7 @@ import {
 	normalizeRoleLabel,
 	parseModelSpec,
 	resolveAgentProfile,
-	resolveEffectiveFleet,
+	resolveUsableFleet,
 } from "../fleets.js";
 import { writeJsonAtomic } from "../json-file.js";
 import { buildWorkerSpawnEnv } from "../runner.js";
@@ -169,7 +170,7 @@ export async function proposeOptimization(options: ProposeOptions = {}): Promise
 				skipLiveEndpoints: options.skipLiveEndpoints,
 			});
 
-	const effectiveFleet = resolveEffectiveFleet({
+	const effectiveFleet = resolveUsableFleet({
 		fleet: options.fleet,
 		workingDir: options.workingDir,
 	});
@@ -1087,7 +1088,7 @@ export function applyOptimization(options: ApplyOptions = {}): OptimizeApplyOutc
 		);
 	}
 
-	const resolvedFleet = resolveEffectiveFleet({ fleet: options.fleet });
+	const resolvedFleet = resolveUsableFleet({ fleet: options.fleet });
 	if (runResult.fleetName && resolvedFleet.fleetName !== runResult.fleetName) {
 		throw new Error(
 			`Refusing to apply optimization: benchmark targeted fleet "${runResult.fleetName}" but apply resolved fleet "${resolvedFleet.fleetName}".`,
@@ -1095,7 +1096,7 @@ export function applyOptimization(options: ApplyOptions = {}): OptimizeApplyOutc
 	}
 	const profilesPath = options.profilesPath ?? resolvedFleet.filePath;
 	const currentCfg: ProfilesConfig = existsSync(profilesPath)
-		? (JSON.parse(readFileSync(profilesPath, "utf8")) as ProfilesConfig)
+		? (readSettingsFile(profilesPath) as unknown as ProfilesConfig)
 		: { ...resolvedFleet.config, profiles: { ...resolvedFleet.config.profiles } };
 
 	const updatedProfiles: OptimizeApplyOutcome["updatedProfiles"] = [];
@@ -1777,7 +1778,7 @@ export async function testModelAcrossTerminals(
 		matchingCandidate?: PreparedProbeCell;
 	} | null = null;
 	if (options.slot) {
-		const effectiveFleet = resolveEffectiveFleet({
+		const effectiveFleet = resolveUsableFleet({
 			fleet: options.fleet,
 			...(options.workingDir ? { workingDir: options.workingDir } : {}),
 		});

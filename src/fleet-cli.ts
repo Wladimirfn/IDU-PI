@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { checkCliAvailable } from "./cmdline.js";
 import { loadIduConfig } from "./config.js";
+import { parseProfilesConfigFile } from "./config-defaults.js";
 import { isDataTier } from "./data-tiers.js";
 import { filterSaveableEffortForHarness, parseReasoningEffortInput } from "./effort.js";
 import {
@@ -160,7 +161,7 @@ export async function runFleetCli(args: string[]): Promise<void> {
 				const status = listFleets().map((f) => ({
 					name: f.name,
 					tier: f.tier ?? null,
-					blockedSlots: isDataTier(f.tier) ? listBlockedSlots(resolveEffectiveFleet({ fleet: f.name }).config, f.tier) : [],
+					blockedSlots: isDataTier(f.tier) ? listBlockedSlots(parseProfilesConfigFile(f.path), f.tier) : [],
 				}));
 				if (asJson) {
 					console.log(JSON.stringify(status, null, 2));
