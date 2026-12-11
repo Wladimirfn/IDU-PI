@@ -7,6 +7,7 @@
  * sha256, createdAt }`. The token never reaches output, logs or the pending
  * queue; reports carry the file name, never its directory.
  */
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { getIduConfigPath, getIduHome } from "./config-defaults.js";
@@ -110,6 +111,8 @@ export interface PendingDelivery {
 	name: string;
 	reason: string;
 	queuedAt: string;
+	/** Tells this entry from a later one for the same file. Entries of older versions have none. */
+	key?: string;
 }
 
 function isPendingDelivery(value: unknown): value is PendingDelivery {
@@ -157,7 +160,7 @@ function queuePending(deps: DeliveryDeps, path: string, name: string, reason: st
 		withHomeLock(() => {
 			const queue = readQueue(deps.pendingPath);
 			queue.entries = queue.entries.filter((e) => e.path !== path);
-			queue.entries.push({ destination: "idupi", path, name, reason, queuedAt: deps.now().toISOString() });
+			queue.entries.push({ destination: "idupi", path, name, reason, queuedAt: deps.now().toISOString(), key: randomUUID() });
 			writeQueue(deps.pendingPath, queue);
 		}, dirname(deps.pendingPath));
 		return true;
@@ -283,7 +286,7 @@ export async function retryPendingDeliveries(deps: DeliveryDeps = defaultDeliver
 	const results: DeliveryResult[] = [];
 	/** What became of each entry sent: its new reason, or null when it leaves the queue. */
 	const outcome = new Map<string, string | null>();
-	const id = (entry: PendingDelivery): string => JSON.stringify([entry.path, entry.queuedAt]);
+	const id = (entry: PendingDelivery): string => entry.key ?? JSON.stringify([entry.path, entry.queuedAt]);
 	const seen = new Set<string>();
 	for (const entry of queue.entries) {
 		if (seen.has(entry.path)) {

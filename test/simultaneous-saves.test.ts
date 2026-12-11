@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { assertStaysInside } from "../src/project-paths.js";
+import { withHomeLock } from "../src/home-lock.js";
+import { assertFolderStaysInside, assertStaysInside } from "../src/project-paths.js";
+import { openAccountBreaker } from "../src/remediations.js";
 import { defaultDeliveryDeps, deliverToIdupi, readPendingDeliveries, retryPendingDeliveries } from "../src/delivery.js";
 
 const SLOT = { harness: "pi", provider: "x", model: "y", permissions: "read-only" };
@@ -47,7 +49,7 @@ test("slots, pins and account breakers saved at the same time are all kept", asy
 			`import { bindProjectFleet, upsertFleetAgent } from ${url("fleets")}; import { openAccountBreaker } from ${url("remediations")};`,
 			`upsertFleetAgent({ slotName: "s-"+w+"-"+i, profile: ${JSON.stringify(SLOT)}, backup: false });
 			bindProjectFleet("default", ${JSON.stringify(root)}+"/p-"+w+"-"+i);
-			openAccountBreaker({ accountKey: "a-"+w+"-"+i, errorClass: "RATE_LIMITED", reason: "x" });`,
+			openAccountBreaker({ accountKey: "a-"+w+"-"+i, errorClass: "QUOTA_EXHAUSTED", reason: "x" });`,
 		);
 		assert.equal(Object.keys(read("profiles.json").profiles).length, WRITERS * EACH + 1, "slots");
 		assert.equal(Object.keys(read("fleets.json").projectBindings).length, WRITERS * EACH, "pins");
@@ -84,8 +86,8 @@ test("a delivery queued while the others are sent again is not lost", async () =
 	await withHome(async ({ root, home }) => {
 		const path = (name: string): string => join(root, name);
 		for (const name of ["old", "again", "new", "refused"]) writeFileSync(path(name), "x");
-		let now = 0;
-		const down = { ...defaultDeliveryDeps(), env: { IDUPI_TOKEN: "test-token" }, pendingPath: join(home, "q.jsonl"), now: () => new Date(++now * 1000), fetch: (async () => { throw new Error("off"); }) as typeof fetch };
+		// The clock does not move: two entries are never told apart by their time.
+		const down = { ...defaultDeliveryDeps(), env: { IDUPI_TOKEN: "test-token" }, pendingPath: join(home, "q.jsonl"), now: () => new Date(0), fetch: (async () => { throw new Error("off"); }) as typeof fetch };
 		for (const name of ["old", "again", "refused"]) await deliverToIdupi(path(name), down, { force: true });
 		const queued = readFileSync(down.pendingPath, "utf8");
 		writeFileSync(down.pendingPath, `${queued}${JSON.stringify({ ...JSON.parse(queued.split("\n")[0]), queuedAt: "repeated" })}\nnot readable\n`);
@@ -118,6 +120,33 @@ test("a process that dies while saving does not block the next one", async () =>
 	});
 });
 
+test("the turn is given back after an error, and a home has one turn however it is written", async () => {
+	await withHome(({ root, home }) => {
+		assert.throws(() => withHomeLock(() => { throw new Error("mine"); }, home), /mine/);
+		const other = process.platform === "win32" ? home.toUpperCase() : join(root, ".", "home", "..", "home");
+		const started = Date.now();
+		assert.equal(withHomeLock(() => withHomeLock(() => "saved", other), home), "saved");
+		assert.ok(Date.now() - started < 5000);
+	});
+});
+
+test("a lock file that cannot be used gives one clear line", async () => {
+	await withHome(({ root, home, env }) => {
+		mkdirSync(join(home, "locks", "saves.sqlite"), { recursive: true });
+		const cli = (...args: string[]) => spawnSync(process.execPath, [resolve("dist", "src", "cli.js"), ...args], { cwd: root, env, encoding: "utf8", windowsHide: true });
+		for (const damage of [() => {}, () => { rmSync(join(home, "locks", "saves.sqlite"), { recursive: true }); writeFileSync(join(home, "locks", "saves.sqlite"), "not a database ".repeat(100)); }]) {
+			damage();
+			const { status, stderr } = cli("fleet", "bind", "default");
+			assert.equal(status, 1);
+			assert.match(stderr, /^Error: No guardé nada: no pude usar .*saves\.sqlite.*Bórralo/);
+			assert.doesNotMatch(stderr, /\n\s+at /);
+		}
+		// What idu-pi notes while it works is still saved.
+		openAccountBreaker({ accountKey: "a", errorClass: "QUOTA_EXHAUSTED", reason: "x", iduHome: home });
+		assert.ok(JSON.parse(readFileSync(join(home, "remediations.json"), "utf8")).accountBreakers.a);
+	});
+});
+
 test("nothing is written through a link that leaves the project", async () => {
 	await withHome(({ root, env }) => {
 		const project = join(root, "project");
@@ -137,6 +166,15 @@ test("nothing is written through a link that leaves the project", async () => {
 
 		for (const path of ["audit/visual-qa.json", "audit", "broken/x.json", "broken"]) assert.throws(() => assertStaysInside(project, join(project, path)), /fuera del proyecto/, path);
 		for (const path of ["inner/x.json", "real/x.json", "not-yet/x.json"]) assert.doesNotThrow(() => assertStaysInside(project, join(project, path)), path);
+
+		const fresh = join(root, "not", "yet");
+		assert.equal(cli("fleet", "bind", "extra", "--local", "--cwd", fresh).status, 0, "a folder that does not exist yet is created, as before");
+		assert.equal(readFileSync(join(fresh, ".idu", "fleet"), "utf8"), "extra\n");
+		// A hard link is a second name of the same file: the marker gets a file of its own.
+		const twin = join(root, "twin");
+		linkSync(join(fresh, ".idu", "fleet"), twin);
+		assert.equal(cli("fleet", "bind", "default", "--local", "--cwd", fresh).status, 0);
+		assert.equal(readFileSync(twin, "utf8"), "extra\n");
 	});
 });
 
@@ -159,5 +197,16 @@ test("a linked file is replaced, and what it points to is left as it was", async
 		assert.equal(cli("fleet", "create", "extra", "--empty").status, 0);
 		assert.equal(cli("fleet", "bind", "extra", "--local").status, 1, "a link out of the project is refused");
 		assert.equal(readFileSync(victim, "utf8"), "ORIGINAL");
+		const own = join(project, "notes.md");
+		writeFileSync(own, "MINE");
+		rmSync(join(project, ".idu", "fleet"));
+		symlinkSync(own, join(project, ".idu", "fleet"), "file");
+		assert.equal(cli("fleet", "bind", "extra", "--local").status, 0);
+		assert.equal(readFileSync(own, "utf8"), "MINE", "a link inside the project is replaced");
+		assert.equal(readFileSync(join(project, ".idu", "fleet"), "utf8"), "extra\n");
+		mkdirSync(join(project, "shots"));
+		assert.doesNotThrow(() => assertFolderStaysInside(project, join(project, "shots")));
+		symlinkSync(victim, join(project, "shots", "metrics.json"), "file");
+		assert.throws(() => assertFolderStaysInside(project, join(project, "shots")), /metrics\.json/);
 	});
 });

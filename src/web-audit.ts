@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveAgentProfile, slotsNamed } from "./fleets.js";
@@ -15,7 +15,8 @@ import {
 	readBriefIntent,
 } from "./video-audit.js";
 import { resolveChromeBin, resolvePlaywrightEntry } from "./video-binaries.js";
-import { assertStaysInside } from "./project-paths.js";
+import { writeTextAtomic } from "./json-file.js";
+import { assertFolderStaysInside, assertStaysInside } from "./project-paths.js";
 
 export const WEB_AUDIT_FILE = "web-visual-qa.json";
 export const WEB_AUDIT_VERSION = 1;
@@ -239,6 +240,7 @@ export function runWebCapture(project: string, url?: string): number {
 		console.error("No encontré skills-bundle/web-craft/capture_web.mjs en el paquete.");
 		return 1;
 	}
+	assertFolderStaysInside(project, join(project, AUDIT_DIR, WEB_CAPTURES_DIR));
 	const args = [script, "--project", project];
 	if (url) args.push("--url", url);
 	const playwright = resolvePlaywrightEntry(project);
@@ -546,7 +548,7 @@ export async function runWebAuditCore(
 	// Before the captures and the auditor: both leave their files there.
 	const auditDir = join(project, AUDIT_DIR);
 	const rawPath = join(auditDir, "web-visual-qa.raw.txt");
-	for (const path of [rawPath, webAuditFilePath(project), join(auditDir, "web-captures")]) assertStaysInside(project, path);
+	for (const path of [rawPath, webAuditFilePath(project)]) assertStaysInside(project, path);
 	if (!options.noCapture) {
 		const capCode = deps.captureViews(project, options.url);
 		if (capCode !== 0) return capCode;
@@ -603,7 +605,7 @@ export async function runWebAuditCore(
 	const parsed = parseWebAuditReply(result.summary ?? "", viewIds);
 	mkdirSync(auditDir, { recursive: true });
 	if (!parsed.ok) {
-		writeFileSync(rawPath, result.summary ?? "", "utf8");
+		writeTextAtomic(rawPath, result.summary ?? "");
 		error(`web audit: ${parsed.error}. Respuesta guardada en ${rawPath}.`);
 		return 1;
 	}
@@ -623,7 +625,7 @@ export async function runWebAuditCore(
 		inputs,
 		...parsed.reply,
 	};
-	writeFileSync(webAuditFilePath(project), `${JSON.stringify(record, null, 2)}\n`, "utf8");
+	writeTextAtomic(webAuditFilePath(project), `${JSON.stringify(record, null, 2)}\n`);
 
 	const { errors, warnings } = deps.evaluateGate(project);
 	for (const w of warnings) log(`web audit (aviso): ${w}`);

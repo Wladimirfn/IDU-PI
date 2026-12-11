@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { resolveAgentProfile, slotsNamed } from "./fleets.js";
+import { writeTextAtomic } from "./json-file.js";
 import { assertStaysInside } from "./project-paths.js";
 
 /* Auditoría artística independiente de un proyecto de video.
@@ -582,7 +583,7 @@ export async function runVideoAuditCore(
 	mkdirSync(auditDir, { recursive: true });
 	const parsed = parseAuditReply(result.summary ?? "", sceneIds);
 	if (!parsed.ok) {
-		writeFileSync(rawPath, result.summary ?? "", "utf8");
+		writeTextAtomic(rawPath, result.summary ?? "");
 		error(`video audit: ${parsed.error}. Respuesta guardada en ${rawPath}. Log: ${result.logPath}`);
 		return 1;
 	}
@@ -601,7 +602,7 @@ export async function runVideoAuditCore(
 		inputs,
 		...parsed.reply,
 	};
-	writeFileSync(auditFilePath(project), `${JSON.stringify(audit, null, 2)}\n`, "utf8");
+	writeTextAtomic(auditFilePath(project), `${JSON.stringify(audit, null, 2)}\n`);
 
 	for (const scene of audit.scenes) {
 		const checks = scene.failed.length > 0 ? ` (checks ${scene.failed.join(", ")})` : "";

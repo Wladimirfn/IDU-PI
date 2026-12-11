@@ -790,18 +790,20 @@ export function recordRunOutcomeForRemediations(
 
 		const floorMs = record.profile?.timeoutMs ?? 300_000;
 		const hardMaxMs = record.profile?.hardCapMs ?? Math.max(floorMs * 3, 1_800_000);
-		const { doc } = loadRemediations({ iduHome, nowMs });
-		const currentTimeoutMs = doc.timeoutOverrides[profileName]?.timeoutMs ?? floorMs;
-
-		const { entry } = upsertTimeoutOverride({
-			profile: profileName,
-			samples,
-			currentTimeoutMs,
-			floorMs,
-			hardMaxMs,
+		// The new time grows from the current one, so both belong to the same turn.
+		const { entry } = withHomeLockIfPossible(
+			() =>
+				upsertTimeoutOverride({
+					profile: profileName,
+					samples,
+					currentTimeoutMs: loadRemediations({ iduHome, nowMs }).doc.timeoutOverrides[profileName]?.timeoutMs ?? floorMs,
+					floorMs,
+					hardMaxMs,
+					iduHome,
+					nowMs,
+				}),
 			iduHome,
-			nowMs,
-		});
+		);
 		if (entry) {
 			actions.push({
 				kind: "timeout_override_updated",

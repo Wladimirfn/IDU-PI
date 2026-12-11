@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const outside = (from: string, to: string): boolean => {
@@ -11,6 +11,8 @@ const outside = (from: string, to: string): boolean => {
  * such links, so writing to `<project>/audit/x` could overwrite any file of the user.
  */
 export function assertStaysInside(projectDir: string, target: string): void {
+	// A project that does not exist yet has no links in it.
+	if (!existsSync(projectDir)) return;
 	const root = realpathSync(projectDir);
 	let at = root;
 	for (const part of relative(resolve(projectDir), resolve(target)).split(sep)) {
@@ -31,4 +33,11 @@ export function assertStaysInside(projectDir: string, target: string): void {
 		}
 	}
 	if (outside(root, at)) throw new Error(`No escribo en ${target}: está fuera del proyecto.`);
+}
+
+/** `assertStaysInside` for a folder where another program writes: checks the folder and what it already holds. */
+export function assertFolderStaysInside(projectDir: string, folder: string): void {
+	assertStaysInside(projectDir, folder);
+	if (!existsSync(folder)) return;
+	for (const name of readdirSync(folder)) assertStaysInside(projectDir, join(folder, name));
 }

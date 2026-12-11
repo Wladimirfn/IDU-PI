@@ -1,7 +1,8 @@
-import { mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { mkdirSync, realpathSync } from "node:fs";
+import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { getIduHome } from "./config-defaults.js";
+import { errorMessage } from "./errors.js";
 
 const WAIT_MS = 30_000;
 const held = new Set<string>();
@@ -26,35 +27,42 @@ export function withHomeLockIfPossible<T>(save: () => T, iduHome: string = getId
 }
 
 function run<T>(save: () => T, iduHome: string, required: boolean): T {
-	const dir = resolve(iduHome, "locks");
-	if (held.has(dir)) return save();
-	let db: DatabaseSync | undefined;
+	let taken: { dir: string; db: DatabaseSync } | undefined;
 	try {
-		db = lock(dir);
-		held.add(dir);
+		taken = lock(join(iduHome, "locks"));
 	} catch (err) {
 		if (required) throw err;
 	}
 	try {
 		return save();
 	} finally {
-		if (db) held.delete(dir);
-		db?.close();
+		if (taken) {
+			held.delete(taken.dir);
+			taken.db.close();
+		}
 	}
 }
 
-function lock(dir: string): DatabaseSync {
-	mkdirSync(dir, { recursive: true });
+/** Nothing when this process already holds the lock of that home. */
+function lock(locksDir: string): { dir: string; db: DatabaseSync } | undefined {
 	// Not named `.lock`: housekeeping removes those, and this one is never left over.
-	const path = join(dir, "saves.sqlite");
-	const db = new (loadSqlite())(path, { timeout: WAIT_MS });
+	const path = join(locksDir, "saves.sqlite");
+	let db: DatabaseSync | undefined;
 	try {
+		mkdirSync(locksDir, { recursive: true });
+		// One name per folder, however the caller wrote it: waiting for oneself would never end.
+		const dir = realpathSync.native(locksDir);
+		if (held.has(dir)) return undefined;
+		db = new (loadSqlite())(path, { timeout: WAIT_MS });
 		db.exec("BEGIN IMMEDIATE");
-		return db;
+		held.add(dir);
+		return { dir, db };
 	} catch (err) {
-		db.close();
-		if ((err as { errcode?: number }).errcode !== 5) throw err;
-		throw new Error(`Otro proceso de idu-pi lleva ${WAIT_MS / 1000} segundos guardando y no terminó, así que no guardé nada. Vuelve a intentarlo.`);
+		db?.close();
+		if ((err as { errcode?: number }).errcode === 5) {
+			throw new Error(`No guardé nada: otro proceso de idu-pi lleva ${WAIT_MS / 1000} segundos guardando. Vuelve a intentarlo.`);
+		}
+		throw new Error(`No guardé nada: no pude usar ${path} (${errorMessage(err)}). Bórralo, o revisa los permisos de la carpeta, y vuelve a intentarlo.`);
 	}
 }
 
