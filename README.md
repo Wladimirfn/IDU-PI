@@ -430,8 +430,8 @@ idupi fleet tier                           # nivel de cada flota y agentes bloqu
 - **Archivo dañado:** si `fleets.json` o el archivo de la flota elegida está dañado, idu-pi no delega, no prueba modelos ni
   cambia esa flota. Nunca sigue con otros agentes sin avisar. Un mensaje dice qué archivo es, por qué falla y cómo
   arreglarlo, sin mostrar su contenido. Con `fleets.json` dañado tampoco funcionan `status` ni `fleet list`.
-- **Archivo faltante:** lo mismo ocurre si falta el archivo de una flota con nombre que elegiste. Que no existan
-  `fleets.json` o `profiles.json` es normal: idu-pi usa los agentes de fábrica.
+- **Archivo faltante:** lo mismo ocurre si falta el archivo de una flota con nombre que elegiste. En cambio,
+  es normal que no exista `fleets.json` (se usa la flota `default`) o `profiles.json` (se usan los agentes de fábrica).
 - **Un agente mal escrito** queda fuera con un aviso. Los demás se usan con normalidad.
 - **Varios procesos guardando:** se turnan, así que ninguno borra lo que guardó otro. Cubre flotas, agentes, fijaciones,
   pausas de cuentas y entregas pendientes. Si dos cambian el mismo agente a la vez, queda el último cambio.
