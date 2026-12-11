@@ -149,6 +149,6 @@ test("delegate leaves a spent account before starting it, and says so", () => {
 		assert.doesNotMatch(run("--session", "mia"), /audit-5 → audit-1/, "a session stays with its CLI");
 		assert.doesNotMatch(run("--no-rules"), /audit-5 → audit-1/);
 	} finally {
-		rmSync(root, { recursive: true, force: true });
+		rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
 	}
 });

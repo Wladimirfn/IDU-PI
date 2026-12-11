@@ -10,6 +10,7 @@ import {
 import { join, resolve } from "node:path";
 import { ensureIduDirectories, IDU_LOCKS_DIR } from "./config.js";
 import { errorCode } from "./errors.js";
+import { withHomeLockIfPossible } from "./home-lock.js";
 
 export interface SessionLockHandle {
 	lockPath: string;
@@ -24,7 +25,9 @@ export interface SessionLockHandle {
  * Deleting the file directly is check-then-act: two processes can both decide
  * the lock is stale, and the second deletes the fresh lock the first just
  * wrote. rename() is atomic on the same volume, so only one process can move
- * the file and the loser gets ENOENT instead of stealing.
+ * the file. Whoever decides that the lock is stale must do it inside the home
+ * lock: a decision taken before another process replaced the file would move
+ * that new lock instead.
  */
 export function reclaimStaleLock(lockPath: string): boolean {
 	const quarantine = `${lockPath}.stale-${process.pid}-${randomUUID().slice(0, 8)}`;
@@ -41,7 +44,16 @@ export function reclaimStaleLock(lockPath: string): boolean {
 	return true;
 }
 
+/**
+ * Looking at a lock, removing an abandoned one and writing the new one happen in
+ * one turn. Without it, two processes that saw the same abandoned lock both took
+ * the session, and a lock caught before its text was written looked damaged.
+ */
 export function acquireSessionLock(sessionId: string, cwd: string, currentPid: number): SessionLockHandle {
+	return withHomeLockIfPossible(() => takeSessionLock(sessionId, cwd, currentPid));
+}
+
+function takeSessionLock(sessionId: string, cwd: string, currentPid: number): SessionLockHandle {
 	ensureIduDirectories();
 	const cwdHash = createHash("sha256").update(resolve(cwd)).digest("hex").slice(0, 8);
 	const safeName = sessionId.replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -130,7 +142,7 @@ export function acquireSessionLock(sessionId: string, cwd: string, currentPid: n
 				// best effort
 			}
 		},
-		release: () => {
+		release: () => withHomeLockIfPossible(() => {
 			// Move the lock aside, then decide. Reading before deleting let a
 			// reclaimer replace the file between the check and the unlink, so a
 			// process could delete a lock it does not own.
@@ -153,6 +165,6 @@ export function acquireSessionLock(sessionId: string, cwd: string, currentPid: n
 			} catch {
 				// best effort
 			}
-		},
+		}),
 	};
 }

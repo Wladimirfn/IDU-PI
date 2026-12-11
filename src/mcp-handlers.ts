@@ -373,6 +373,7 @@ export async function handleDelegateParallel(args: HandlerArgs): Promise<unknown
 			{
 				task: String(t.task || ""),
 				profile: String(t.profile || ""),
+				profileExplicit: true,
 				fleet: t.fleet ? String(t.fleet) : defaultFleet,
 				workingDir: t.working_dir ? String(t.working_dir) : undefined,
 				parentOrchestrator: "orchestrator",

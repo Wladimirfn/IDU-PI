@@ -114,6 +114,11 @@ export function generateRunId(profile: string): string {
 	return `IDU-${datePart}-${slug}-${rand}`;
 }
 
+/** When a run started, taken from its id; empty for an id that does not say. */
+function runStamp(runId: string): string {
+	return /^IDU-(\d{14})-/.exec(runId)?.[1] ?? "";
+}
+
 function isPathInsideDir(dirPath: string, targetPath: string): boolean {
 	const rel = relative(dirPath, targetPath);
 	return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
@@ -422,8 +427,8 @@ export class CrossCliProcessManager {
 		}
 
 		// 6. Resolve native CLI session IDs if present (e.g. OpenCode ses_... IDs)
-		const sessionKey = requestedSessionId ? getSessionKey(workingDir, requestedSessionId) : "";
-		const existingEntry = sessionKey ? tree[sessionKey] : undefined;
+		// An alias may be stored under its UUID by the CLI that owns the session.
+		const existingEntry = findOwnerSessionEntry(tree, workingDir, requestedSessionId);
 		const nativeSessionId = existingEntry?.nativeSessionId;
 
 		// 6b. Session affinity guard (Option A).
@@ -454,8 +459,7 @@ export class CrossCliProcessManager {
 
 		let parentNativeSessionId: string | undefined;
 		if (parentSessionId) {
-			const parentKey = getSessionKey(workingDir, parentSessionId);
-			parentNativeSessionId = tree[parentKey]?.nativeSessionId;
+			parentNativeSessionId = findOwnerSessionEntry(tree, workingDir, parentSessionId)?.nativeSessionId;
 		}
 
 		// 7. Build command line with session flags
@@ -730,20 +734,26 @@ export class CrossCliProcessManager {
 			...(lab ? { lab } : {}),
 		};
 
-		ensureIduDirectories();
-		writeJsonAtomic(specPath, spec);
-		writeSessionRecordAtomic(sessionPath, record);
-
-		// 11. Spawn detached runner daemon
+		// 11. Spawn detached runner daemon. Until it runs, only this process can free
+		// the session, so every failure from here on releases the lock.
 		const runnerScript = getRunnerScriptPath();
 		let runnerProcess: ChildProcess;
 		try {
+			ensureIduDirectories();
+			writeJsonAtomic(specPath, spec);
+			writeSessionRecordAtomic(sessionPath, record);
 			runnerProcess = spawn(process.execPath, [runnerScript, "--spec", specPath], {
 				cwd: workingDir,
 				detached: true,
 				stdio: "ignore",
 				windowsHide: true,
 			});
+			// A failed start is told by an event, and an event nobody hears ends idu-pi.
+			// Never wait after a good start: the record below must be written before the runner writes its own.
+			if (!runnerProcess.pid) {
+				const reason = await new Promise<Error>((done) => runnerProcess.once("error", done));
+				throw existsSync(workingDir) ? reason : new Error(`No pude empezar: la carpeta ${workingDir} no existe.`);
+			}
 			runnerProcess.unref();
 		} catch (spawnErr) {
 			try {
@@ -1188,6 +1198,8 @@ export class CrossCliProcessManager {
 
 		const records = this.listSessions()
 			.flatMap((entry) => entry.runs)
+			// A session lists its oldest run first. The id carries the moment it started.
+			.sort((a, b) => runStamp(b).localeCompare(runStamp(a)))
 			.slice(0, limit)
 			.map((runId) => this.getStatus(runId))
 			.filter((r): r is RunRecord => Boolean(r));
