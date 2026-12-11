@@ -1197,8 +1197,8 @@ export class CrossCliProcessManager {
 		> = {};
 
 		const records = this.listSessions()
-			.flatMap((entry) => entry.runs)
-			// A session lists its oldest run first. The id carries the moment it started.
+			// A session lists its oldest run first, and the id carries the second it started.
+			.flatMap((entry) => [...entry.runs].reverse())
 			.sort((a, b) => runStamp(b).localeCompare(runStamp(a)))
 			.slice(0, limit)
 			.map((runId) => this.getStatus(runId))

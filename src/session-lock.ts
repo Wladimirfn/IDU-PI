@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-	closeSync,
-	openSync,
+	linkSync,
 	readFileSync,
 	renameSync,
 	unlinkSync,
@@ -10,7 +9,7 @@ import {
 import { join, resolve } from "node:path";
 import { ensureIduDirectories, IDU_LOCKS_DIR } from "./config.js";
 import { errorCode } from "./errors.js";
-import { withHomeLockIfPossible } from "./home-lock.js";
+import { withHomeLock } from "./home-lock.js";
 
 export interface SessionLockHandle {
 	lockPath: string;
@@ -45,15 +44,14 @@ export function reclaimStaleLock(lockPath: string): boolean {
 }
 
 /**
- * Looking at a lock, removing an abandoned one and writing the new one happen in
- * one turn. Without it, two processes that saw the same abandoned lock both took
- * the session, and a lock caught before its text was written looked damaged.
+ * Gives the session to one process, or throws.
+ *
+ * A free session is taken at once. Looking at the lock of somebody else,
+ * removing an abandoned one and writing the new one happen in one turn: without
+ * it, two processes that saw the same abandoned lock both took the session. A
+ * process that cannot get its turn is refused, never let in.
  */
 export function acquireSessionLock(sessionId: string, cwd: string, currentPid: number): SessionLockHandle {
-	return withHomeLockIfPossible(() => takeSessionLock(sessionId, cwd, currentPid));
-}
-
-function takeSessionLock(sessionId: string, cwd: string, currentPid: number): SessionLockHandle {
 	ensureIduDirectories();
 	const cwdHash = createHash("sha256").update(resolve(cwd)).digest("hex").slice(0, 8);
 	const safeName = sessionId.replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -64,67 +62,16 @@ function takeSessionLock(sessionId: string, cwd: string, currentPid: number): Se
 	const lockBody = (pid: number): string =>
 		JSON.stringify({ pid, cwd: resolve(cwd), time: new Date().toISOString(), token: lockToken });
 
-	const writeLockFile = (): boolean => {
-		try {
-			const fd = openSync(lockPath, "wx");
-			writeFileSync(fd, lockBody(currentPid), "utf8");
-			closeSync(fd);
-			return true;
-		} catch (err) {
-			if (errorCode(err) === "EEXIST") {
-				return false;
+	if (!createLock(lockPath, lockBody(currentPid))) {
+		withHomeLock(() => {
+			const owner = readOwner(lockPath);
+			if (owner !== "free") {
+				if (owner !== "damaged" && isAlive(owner)) throw inUse(sessionId, owner);
+				reclaimStaleLock(lockPath);
 			}
-			throw err;
-		}
-	};
-
-	if (!writeLockFile()) {
-		// Existing lock found, check if process is alive
-		let lockData: { pid?: number; cwd?: string; time?: string } = {};
-		let isCorrupted = false;
-
-		try {
-			const raw = readFileSync(lockPath, "utf8");
-			lockData = JSON.parse(raw);
-			if (typeof lockData.pid !== "number") {
-				isCorrupted = true;
-			}
-		} catch {
-			isCorrupted = true;
-		}
-
-		if (isCorrupted) {
-			// Claim the corrupt lock atomically. A direct unlink lets two
-			// processes both decide it is stale, and the later one deletes the
-			// fresh lock the earlier one just wrote.
-			if (!reclaimStaleLock(lockPath) || !writeLockFile()) {
-				throw new Error(`Failed to acquire lock after removing corrupted lock for "${sessionId}".`);
-			}
-		} else if (lockData.pid) {
-			try {
-				process.kill(lockData.pid, 0);
-				// Process is alive! Concurrency violation
-				throw new Error(
-					`Session "${sessionId}" is currently in use by active process (PID ${lockData.pid}). Use fork=true to branch or wait for completion.`,
-				);
-			} catch (err) {
-				if (errorCode(err) === "EPERM") {
-					// On Windows, EPERM means process is ALIVE with different permissions/elevation!
-					// DO NOT STEAL THE LOCK!
-					throw new Error(
-						`Session "${sessionId}" is currently in use by active process (PID ${lockData.pid}). Use fork=true to branch or wait for completion.`,
-					);
-				} else if (errorCode(err) === "ESRCH") {
-					// Process is dead: claim the stale lock atomically, then retry.
-					// The loser of the claim must not delete the winner's fresh lock.
-					if (!reclaimStaleLock(lockPath) || !writeLockFile()) {
-						throw new Error(`Failed to acquire reclaimed session lock for "${sessionId}".`);
-					}
-				} else {
-					throw err;
-				}
-			}
-		}
+			// Somebody may take the free session first, without waiting for a turn.
+			if (!createLock(lockPath, lockBody(currentPid))) throw inUse(sessionId, readOwner(lockPath));
+		});
 	}
 
 	return {
@@ -142,29 +89,74 @@ function takeSessionLock(sessionId: string, cwd: string, currentPid: number): Se
 				// best effort
 			}
 		},
-		release: () => withHomeLockIfPossible(() => {
-			// Move the lock aside, then decide. Reading before deleting let a
-			// reclaimer replace the file between the check and the unlink, so a
-			// process could delete a lock it does not own.
-			const quarantine = `${lockPath}.release-${process.pid}-${randomUUID().slice(0, 8)}`;
+		release: () => {
+			// Nobody replaces the lock of a live owner, so a lock that is ours now
+			// is still ours one line later. Any other is left where it is.
 			try {
-				renameSync(lockPath, quarantine);
+				const data = JSON.parse(readFileSync(lockPath, "utf8"));
+				if (data.token === lockToken || (typeof data.pid === "number" && ownerPids.has(data.pid))) unlinkSync(lockPath);
 			} catch {
-				return; // nothing to release
+				// nothing to release
 			}
-			let ours = false;
-			try {
-				const data = JSON.parse(readFileSync(quarantine, "utf8"));
-				ours = data.token === lockToken || (typeof data.pid === "number" && ownerPids.has(data.pid));
-			} catch {
-				ours = false;
-			}
-			try {
-				if (ours) unlinkSync(quarantine);
-				else renameSync(quarantine, lockPath); // not ours: put it back untouched
-			} catch {
-				// best effort
-			}
-		}),
+		},
 	};
+}
+
+/** Writes the lock if there is none. It appears with its text already in it, so no reader takes it for a damaged one. */
+function createLock(lockPath: string, body: string): boolean {
+	const tmpPath = `${lockPath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
+	writeFileSync(tmpPath, body, "utf8");
+	try {
+		linkSync(tmpPath, lockPath);
+		return true;
+	} catch (err) {
+		if (errorCode(err) === "EEXIST") return false;
+	} finally {
+		try {
+			unlinkSync(tmpPath);
+		} catch {
+			// a leftover copy is inert
+		}
+	}
+	// A disk without hard links: readers look inside the turn, so writing inside it hides the half-written file.
+	return withHomeLock(() => {
+		try {
+			writeFileSync(lockPath, body, { encoding: "utf8", flag: "wx" });
+			return true;
+		} catch (err) {
+			if (errorCode(err) === "EEXIST") return false;
+			throw err;
+		}
+	});
+}
+
+function readOwner(lockPath: string): number | "free" | "damaged" | "unknown" {
+	let text: string;
+	try {
+		text = readFileSync(lockPath, "utf8");
+	} catch (err) {
+		// Windows refuses to read a file that is being replaced: that one has an owner.
+		return errorCode(err) === "ENOENT" ? "free" : "unknown";
+	}
+	try {
+		const { pid } = JSON.parse(text) as { pid?: unknown };
+		return typeof pid === "number" && pid > 0 ? pid : "damaged";
+	} catch {
+		return "damaged";
+	}
+}
+
+function isAlive(owner: number | "unknown"): boolean {
+	if (owner === "unknown") return true;
+	try {
+		process.kill(owner, 0);
+		return true;
+	} catch (err) {
+		// On Windows EPERM means a live process with other permissions. Only ESRCH means dead.
+		return errorCode(err) !== "ESRCH";
+	}
+}
+
+function inUse(sessionId: string, owner: number | string): Error {
+	return new Error(`Session "${sessionId}" is currently in use by active process (PID ${owner}). Use fork=true to branch or wait for completion.`);
 }

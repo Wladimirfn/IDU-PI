@@ -116,7 +116,11 @@ function appendEntries(path: string, entries: DecisionRecord[]): void {
 	appendFileSync(path, payload, "utf8");
 }
 
-/** The next number comes from the numbers already there, so reading and adding are one turn. */
+/**
+ * The next number comes from the numbers already there, so reading and adding are
+ * one turn. If the turn fails the decision is saved anyway: a repeated number can
+ * be told apart by its date, a lost decision cannot be recovered.
+ */
 export function recordDecision(record: DecisionRecord): DecisionRecord {
 	return withHomeLockIfPossible(() => addDecision(record));
 }

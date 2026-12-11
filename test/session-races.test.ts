@@ -89,6 +89,23 @@ test("a session never has two owners, whether its lock is free, abandoned or dam
 	});
 });
 
+test("a free session is taken without waiting, and one with a lock is refused when its turn fails", async () => {
+	await withHome(({ home, root, run }) => {
+		const setup = `import { acquireSessionLock } from ${url("session-lock")}; import { withHomeLock } from ${url("home-lock")};
+			import { mkdirSync, rmSync, writeFileSync } from "node:fs"; import { spawnSync } from "node:child_process";
+			const take = (id) => { try { acquireSessionLock(id, ${JSON.stringify(root)}, process.pid); return "taken"; } catch (e) { return e.message; } };`;
+		const other = `import { acquireSessionLock } from ${url("session-lock")}; const t = Date.now(); acquireSessionLock("free", ${JSON.stringify(root)}, process.pid); console.log(Date.now() - t);`;
+		const waited = run(`${setup} say(withHomeLock(() => Number(spawnSync(process.execPath, ["--input-type=module", "-e", ${JSON.stringify(other)}], { encoding: "utf8" }).stdout)));`);
+		assert.ok(waited < 5000, `waited ${waited} ms for another process to save`);
+
+		const broken = JSON.stringify(join(home, "locks", "saves.sqlite"));
+		const [free, abandoned] = run(`${setup} const dead = acquireSessionLock("dead", ${JSON.stringify(root)}, process.pid); writeFileSync(dead.lockPath, JSON.stringify({ pid: 99999999 }));
+			rmSync(${broken}, { force: true }); mkdirSync(${broken}); say([take("new"), take("dead")]);`);
+		assert.equal(free, "taken");
+		assert.match(abandoned, /saves\.sqlite/);
+	});
+});
+
 test("decisions recorded at the same time all get their own number", async () => {
 	await withHome(async ({ home, env }) => {
 		await race(
@@ -103,8 +120,8 @@ test("decisions recorded at the same time all get their own number", async () =>
 
 test("the usage summary counts the newest runs", async () => {
 	await withHome(({ home, root, run }) => {
-		const ids = ["IDU-20260101000000-audit-1-aaaa", "IDU-20260301000000-audit-1-bbbb", "IDU-20260201000000-audit-1-cccc"];
-		const harness = ["january", "march", "february"];
+		const ids = ["IDU-20260101000000-audit-1-aaaa", "IDU-20260301000000-audit-1-bbbb", "IDU-20260301000000-audit-1-dddd", "IDU-20260201000000-audit-1-cccc"];
+		const harness = ["january", "march", "march, same second", "february"];
 		ids.forEach((runId, i) =>
 			writeFileSync(
 				join(home, "sessions", `${runId}.json`),
@@ -114,14 +131,14 @@ test("the usage summary counts the newest runs", async () => {
 		const entry = (runs: string[], lastActiveAt: string) => ({ workingDir: root, harness: "pi", profile: "audit-1", turnCount: 1, runs, lastActiveAt });
 		writeFileSync(
 			join(home, "sessions", "tree.jsonl"),
-			[entry(ids.slice(0, 2), "2026-03-01T00:00:00Z"), entry(ids.slice(2), "2026-02-01T00:00:00Z")]
+			[entry(ids.slice(0, 3), "2026-03-01T00:00:00Z"), entry(ids.slice(3), "2026-02-01T00:00:00Z")]
 				.map((e, i) => `${JSON.stringify({ key: `${root}::s${i}`, entry: { ...e, sessionId: `s${i}` } })}\n`)
 				.join(""),
 		);
 		const summary = `import { CrossCliProcessManager as M } from ${url("process-manager")}; const m = M.getInstance();`;
-		assert.deepEqual(Object.keys(run(`${summary} say(m.summarizeUsage(1).byHarness)`)), ["march"]);
-		assert.deepEqual(Object.keys(run(`${summary} say(m.summarizeUsage(2).byHarness)`)), ["march", "february"]);
-		assert.equal(run(`${summary} say(m.summarizeUsage().runs)`), 3);
+		assert.deepEqual(Object.keys(run(`${summary} say(m.summarizeUsage(1).byHarness)`)), ["march, same second"]);
+		assert.deepEqual(Object.keys(run(`${summary} say(m.summarizeUsage(3).byHarness)`)), ["march, same second", "march", "february"]);
+		assert.equal(run(`${summary} say(m.summarizeUsage().runs)`), 4);
 	});
 });
 
