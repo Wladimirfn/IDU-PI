@@ -18,7 +18,7 @@ costo/modelo, bajo la **ONE ORCHESTRATOR RULE**.
 ```text
 Orquestador padre (Claude Code / Pi / OpenCode / Antigravity / minimax Code)
         │
-        │  MCP (stdio, 17 herramientas)   ó   CLI directa
+        │  MCP (stdio, 7 herramientas)   ó   CLI directa
         ▼
 ┌───────────────────────────────────────────────────────────────┐
 │  process-manager.ts — CrossCliProcessManager (singleton)       │
@@ -45,13 +45,15 @@ estado en disco. Si el orquestador muere, el worker sigue vivo.
 
 | Capa | Módulo | Responsabilidad |
 | --- | --- | --- |
-| Transporte MCP | `mcp-server.ts` | Servidor stdio, 17 herramientas, JSON-RPC por líneas, validación estricta de esquema. |
+| Transporte MCP | `mcp-server.ts` | Servidor stdio, 7 herramientas, JSON-RPC por líneas, validación estricta de esquema. |
 | Transporte CLI | `cli.ts` | `status`, `result`, `wait`, `capabilities`, `preflight`, `sessions`, `delegate`. |
 | Orquestación | `process-manager.ts` | `CrossCliProcessManager`: guardas, sesiones, locks, árbol, construcción del spec. |
 | Ejecución | `runner.ts` | Daemon que posee el proceso hijo, el watchdog y el cierre del registro. |
 | Construcción de argv | `cmdline.ts` | Un `case` por harness + unwrapper de wrappers `.cmd`/`.bat` de Windows. |
 | Calidad | `quality.ts` | `runPreflight` (riesgo) y `runPostflight` (blast radius). |
 | Configuración | `config.ts` | Perfiles por defecto, config, rutas de `~/.idu`. |
+| Guardado | `home-lock.ts`, `json-file.ts` | Los procesos se turnan para leer, cambiar y guardar un archivo de `~/.idu`. |
+| Proyectos ajenos | `git-safe.ts`, `project-paths.ts` | Git sin programas del proyecto y escritura sin enlaces que salgan de él. |
 | Ledger | `decision-ledger.ts` | Registro durable de decisiones y auditorías de postflight. |
 
 ## Ciclo de una delegación
@@ -140,6 +142,11 @@ como `timeout`, preservando la salida parcial (`partial: true`) y el `resumeHint
 - **Árbol de sesiones:** `~/.idu/sessions/tree.json`, escrito de forma atómica
   (tmp + `rename`), con `turnCount` y lista de runs por sesión.
 
+- **Guardar sin perder cambios:** quien lee un archivo de `~/.idu`, lo cambia y lo reescribe entero hace los tres
+  pasos dentro de `withHomeLock` (`home-lock.ts`), también la lectura. El turno es una transacción de SQLite que no
+  escribe nada: si el proceso muere, el sistema la libera. Dentro del turno nunca se espera a la red ni a una persona.
+  Las notas que idu-pi toma mientras trabaja usan `withHomeLockIfPossible`: si el turno falla, se guardan igual.
+
 ## Cuota de las cuentas
 
 idu-pi no guarda ninguna credencial. Cada fuente toma la sesion que ya existe
@@ -211,6 +218,10 @@ profiles.json        perfiles del usuario (mergean sobre los del proyecto)
 sessions/            <runId>.json (registro de cada run)
   tree.jsonl         arbol de sesiones: log append-only, una linea de upsert por run
 locks/               sess_*.lock
+  saves.sqlite       turno para guardar; está vacío y el sistema lo libera si el proceso muere
+fleets/              <nombre>.json (flotas con nombre)
+fleets.json          flota activa y proyectos fijados a una flota
+remediations.json    pausas de cuentas, versiones en cuarentena y tiempos ajustados
 logs/                <runId>.log  (stdout+stderr crudo del worker)
 decisions.jsonl      decisiones y auditorias de postflight (log append-only)
 ```

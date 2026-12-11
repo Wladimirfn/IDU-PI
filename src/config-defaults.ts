@@ -1,3 +1,4 @@
+import { readPackageVersion } from "./version.js";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -325,7 +326,7 @@ export const DEFAULT_PROFILES: ProfilesConfig = {
 };
 
 export const DEFAULT_CONFIG: IduConfig = {
-	version: "2.3.0",
+	version: readPackageVersion(),
 	oneOrchestratorRule: {
 		enabled: true,
 		allowRecursiveDelegation: false,

@@ -1,6 +1,6 @@
 # MCP Server — IDU Cross-CLI
 
-El servidor expone **17 herramientas** por stdio. Es la superficie que usan los orquestadores
+El servidor expone **7 herramientas** por stdio. Es la superficie que usan los orquestadores
 para delegar trabajo y para pasar por los gates de calidad.
 
 > Este documento antes listaba ~52 herramientas (`idu_master_plan_*`, `idu_source_*`,
@@ -9,31 +9,30 @@ para delegar trabajo y para pasar por los gates de calidad.
 
 ## Catálogo
 
-| Herramienta | Propósito |
-| --- | --- |
-| `idu_status` / `idu_project_status` | Rama, árbol sucio, conteo y hasta 20 archivos modificados, `iduHome`. |
-| `idu_preflight` | Riesgo antes de tocar código. `request` (req), `expected_files`, `change_mode`, `working_dir`/`cwd`. |
-| `idu_postflight` | Blast radius después. `task_id` y `expected_files` (req), `working_dir`/`cwd`. Registra en el ledger. |
-| `idu_decision_record` | Añade una decisión a `~/.idu/decisions.jsonl`. |
-| `idu_decision_list` | Lee el ledger, con filtro `project_id` y `limit`. |
-| `idu_delegate` | Lanza un worker. Es el núcleo. |
-| `idu_delegate_parallel` | Lanza varios `tasks[]` en paralelo, todos en modo async. |
-| `idu_worker_status` | Telemetría en vivo: `elapsedMs`, `secondsSinceLastActivity`, `health`, `bytesEmitted`. |
-| `idu_worker_wait` | Espera el fin de un run. **No destructivo**: si expira, el worker sigue vivo. |
-| `idu_worker_result` | Resultado final, con `stdout`/`stderr` solo si `verbose`. |
-| `idu_session_list` | Árbol de sesiones con padre, perfil, turnos y última actividad. |
-| `idu_capabilities` | Perfiles cargados, CLIs detectados y estado de la ONE ORCHESTRATOR RULE. |
-| `idu_arbitrate` | Decisión autónoma entre opciones: Kev local (GPU) -> Jev cloud -> fallback determinista. `options` (req), `state_summary`/`stateSummary`, `threshold`, `working_dir`/`cwd`. Devuelve `selectedOptionId`, `confidence`, `source` y `requiresHumanReview`. |
-| `idu_machine_status` | Ecosistema de la máquina: hardware, métricas en vivo, sesiones, clasificación de procesos en 8 niveles, residuales y puertos. `include` (secciones), `project_path`, `fresh`. La tabla completa de procesos es opt-in. |
-| `idu_machine_claim` | Check-in de sesión y leases de recursos. `action` (req: register/heartbeat/claim/release), `session_id`, `kind`, `claim_id`, `pid`, `port`, `path`, `purpose`, `regenerable`, `ttl_ms`, `stop_hint`. |
-| `idu_machine_reap` | Reclamación segura en dos fases. `mode` (req: plan/apply), `plan_token`, `include`, `scope`. `plan` devuelve un token efímero; `apply` revalida identidad y clasificación antes de la escalera de kill. |
+Cada herramienta agrupa acciones con el mismo permiso y recibe cuál en `action` (obligatorio).
+
+| Herramienta | Acciones | Propósito |
+| --- | --- | --- |
+| `idu_project` | `status` · `preflight` · `postflight` · `capabilities` · `sessions` | Solo lectura: estado del proyecto, riesgo antes de cambiar, revisión después, agentes disponibles y cuota. |
+| `idu_worker` | `status` · `wait` · `result` | Solo lectura: seguir un worker. `wait` no es destructivo: si expira, el worker sigue vivo. |
+| `idu_delegate` | `run` · `parallel` | Lanza uno o varios workers. Es el núcleo. |
+| `idu_decide` | `record` · `list` · `arbitrate` | Registro de decisiones y arbitraje entre opciones: Kev local, Jev en la nube o reglas fijas. |
+| `idu_machine_inspect` | `status` · `reap_plan` · `disk_map` · `disk_query` · `startup_audit` | Solo lectura: procesos, puertos, disco y programas de inicio. |
+| `idu_machine_lease` | `register` · `heartbeat` · `claim` · `release` | Anota qué sesión usa cada recurso. |
+| `idu_machine_reap` | `apply` · `disk_apply` | **Destructiva.** Aplica un plan ya revisado, con el `plan_token` que devolvió la lectura. |
+
+Los parámetros de cada una están en la [skill del protocolo](../skills-bundle/idu-pi-parent-protocol/SKILL.md). Los
+nombres anteriores, como `idu_worker_wait` o `idu_arbitrate`, siguen funcionando aunque ya no aparezcan en la lista.
 
 ## `idu_delegate`
 
 | Parámetro | Tipo | Notas |
 | --- | --- | --- |
 | `task` | string | Instrucciones para el worker. |
-| `profile` | string | Clave de `~/.idu/profiles.json` (o de los presets). |
+| `action` | string | `run` para uno; `parallel` para varios en `tasks[]`, siempre en modo async. |
+| `profile` | string | Un rol (`audit`, `explore`...) o un agente exacto (`audit-2`). |
+| `fleet` | string | Déjalo fuera: idu-pi elige la flota que puede ver los datos. |
+| `repo` | string | URL de un repositorio público para el laboratorio, o `.` para atacar una copia de tu proyecto. |
 | `async` | boolean | `true` devuelve `run_id` al instante y el worker corre como daemon. |
 | `working_dir` / `cwd` | string | Directorio del proyecto a auditar. |
 | `session_id` | string | Reanuda una sesión existente, o crea una con ese id. |
@@ -49,7 +48,7 @@ Con `async: true` el proceso del worker queda **desligado**. Para no gastar toke
 runs huérfanos, la forma correcta de esperar es:
 
 ```bash
-node dist/src/cli.js wait <run_id> --timeout 540000
+idu-pi wait <run_id> --timeout 540000
 ```
 
 **No uses `--follow`**: vuelca el NDJSON crudo al contexto y lo desborda. Códigos de salida de
@@ -119,7 +118,7 @@ Otros clientes / requisitos opcionales: consultá la sección [Dependencias opci
 
 ## Notas de operación
 
-- `idu_postflight` con `expected_files: []` marca **todo** cambio observado como violación de
+- `idu_project` con `action: "postflight"` y `expected_files: []` marca **todo** cambio observado como violación de
   blast radius. Es intencional: es la forma de afirmar "no toqué nada".
 - El ledger es un log append-only en `~/.idu/decisions.jsonl`: una decisión por línea, y cada
   alta es un append. Es a propósito. La versión anterior guardaba todo en un array JSON y lo

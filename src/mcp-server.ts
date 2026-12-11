@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readPackageVersion } from "./version.js";
 import { stdin, stdout } from "node:process";
 import { pathToFileURL } from "node:url";
 import {
@@ -465,7 +466,7 @@ export async function handleMcpMethod(method: string, params: Record<string, unk
 				},
 				serverInfo: {
 					name: "idu-cross-cli",
-					version: "2.3.0",
+					version: readPackageVersion(),
 				},
 			};
 

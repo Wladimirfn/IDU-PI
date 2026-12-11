@@ -32,8 +32,8 @@ difference. Measured on 2026-10-01 against the shipped binary:
 | `false` | **14 tools** | **passes** | **passes** |
 | unset | **14 tools** | **passes** | **passes** |
 
-> The counts are from that 2026-10-01 build. The surface has since grown to 17
-> tools; the invariant this table measures — a worker sees zero idu-pi tools and
+> The counts are from that 2026-10-01 build. The surface is now 7 tools; the
+> invariant this table measures — a worker sees zero idu-pi tools and
 > the orchestrator sees all of them — is unchanged.
 
 So this is not one strong defence and one weak one. It is a single cooperative
@@ -115,11 +115,23 @@ runs or where a key goes.
 - On Windows a program in the project's folder never replaces one of the PATH.
 - A project's `.env` may point arbitration at a local server only. Set a remote
   one in `~/.idu/.env`, `~/.idu/config.json` or the environment.
+- idu-pi does not write the fleet marker, the audit files or the web captures
+  through a link that leaves the project.
 - ast-grep is skipped when `sgconfig.yml` would load a native library.
 
 This covers what idu-pi runs by itself. **A worker is another program:** it reads
 the project's instructions and may run its git, scripts and tools. For code you do
 not know, use the lab: `idu-pi delegate "..." --repo <url>`.
+
+## Damaged or missing settings
+
+A fleet can keep a project away from some models (`critico`), so idu-pi never
+guesses when it cannot read one. If `fleets.json` or the file of the chosen fleet
+is damaged, or the file of a chosen named fleet is missing, nothing is delegated,
+tested or rewritten until it is repaired. Having no `fleets.json`
+(the `default` fleet is used) or no `profiles.json` (the factory agents are used)
+is normal. Messages name the file
+and the reason, never its text.
 
 ## Retired config keys
 
@@ -163,4 +175,5 @@ with a loud failure mode, and this file is the honest description of it.
   a future "fix" has to confront it instead of quietly re-closing the door.
 - `src/process-manager.ts` — the CLI guard.
 - `src/mcp-server.ts` — the MCP catalogue filter. Same predicate, same limits.
-- `src/git-safe.ts`, `test/untrusted-project.test.ts` — the rules for untrusted projects.
+- `src/git-safe.ts`, `src/project-paths.ts`, `test/untrusted-project.test.ts` — the rules for untrusted projects.
+- `src/home-lock.ts`, `test/simultaneous-saves.test.ts` — how processes take turns to save.
