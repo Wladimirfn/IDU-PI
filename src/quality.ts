@@ -6,6 +6,8 @@ import { basename, join, resolve } from "node:path";
 import { getIduHome } from "./config.js";
 import { recordDecision } from "./decision-ledger.js";
 import { evaluateProjectChecks, type CouplingViolation } from "./project-checks.js";
+import { withHomeLockIfPossible } from "./home-lock.js";
+import { writeJsonAtomic } from "./json-file.js";
 
 export type ChangeMode = "additive" | "modification" | "refactor" | "destructive";
 
@@ -128,34 +130,36 @@ function getBaselineStorePath(iduHome?: string): string {
 }
 
 function savePreflightBaseline(repoRoot: string, files: string[], iduHome?: string): void {
-	const storePath = getBaselineStorePath(iduHome);
-	try {
-		const dir = join(iduHome ?? getIduHome());
-		if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-		let entries: PreflightBaselineEntry[] = [];
-		if (existsSync(storePath)) {
-			try {
-				const parsed = JSON.parse(readFileSync(storePath, "utf8"));
-				if (Array.isArray(parsed)) entries = parsed as PreflightBaselineEntry[];
-			} catch {
-				entries = [];
+	withHomeLockIfPossible(() => {
+		const storePath = getBaselineStorePath(iduHome);
+		try {
+			const dir = join(iduHome ?? getIduHome());
+			if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+			let entries: PreflightBaselineEntry[] = [];
+			if (existsSync(storePath)) {
+				try {
+					const parsed = JSON.parse(readFileSync(storePath, "utf8"));
+					if (Array.isArray(parsed)) entries = parsed as PreflightBaselineEntry[];
+				} catch {
+					entries = [];
+				}
 			}
+			const nowMs = Date.now();
+			const repoKey = normalizeRepoKey(repoRoot);
+			entries = entries.filter((e) => {
+				if (!e || typeof e.repoKey !== "string" || e.repoKey === repoKey) return false;
+				const ts = new Date(e.capturedAt).getTime();
+				return Number.isFinite(ts) && nowMs - ts <= BASELINE_TTL_MS;
+			});
+			entries.push({ repoKey, files: [...files].sort(), capturedAt: new Date(nowMs).toISOString() });
+			if (entries.length > MAX_BASELINES) {
+				entries = entries.slice(entries.length - MAX_BASELINES);
+			}
+			writeJsonAtomic(storePath, entries);
+		} catch {
+			// best effort; never block preflight on disk cache write
 		}
-		const nowMs = Date.now();
-		const repoKey = normalizeRepoKey(repoRoot);
-		entries = entries.filter((e) => {
-			if (!e || typeof e.repoKey !== "string" || e.repoKey === repoKey) return false;
-			const ts = new Date(e.capturedAt).getTime();
-			return Number.isFinite(ts) && nowMs - ts <= BASELINE_TTL_MS;
-		});
-		entries.push({ repoKey, files: [...files].sort(), capturedAt: new Date(nowMs).toISOString() });
-		if (entries.length > MAX_BASELINES) {
-			entries = entries.slice(entries.length - MAX_BASELINES);
-		}
-		writeFileSync(storePath, JSON.stringify(entries, null, 2), "utf8");
-	} catch {
-		// best effort; never block preflight on disk cache write
-	}
+	}, iduHome);
 }
 
 function loadPreflightBaseline(repoRoot: string, iduHome?: string): string[] | null {

@@ -19,6 +19,8 @@ import { DEFAULT_PROFILES, getIduProfilesPath } from "./config-defaults.js";
 import { isDataTier, tierModelRefusal } from "./data-tiers.js";
 import { readDeclaredTier } from "./fleets.js";
 import type { ProfilesConfig } from "./types.js";
+import { withHomeLock } from "./home-lock.js";
+import { writeTextAtomic } from "./json-file.js";
 
 export interface PiMcpServerEntry {
 	command: string;
@@ -193,8 +195,7 @@ function mergeProfilesConfig(profilesPath: string, options: ProfilesInitOptions)
 	}
 	const backupPath = join(dirname(profilesPath), `profiles.backup-${timestamp(now())}.json`);
 	writeFileSync(backupPath, raw, "utf8");
-	writeFileSync(profilesPath, `${JSON.stringify(next, null, 2)}
-`, "utf8");
+	writeTextAtomic(profilesPath, `${JSON.stringify(next, null, 2)}\n`);
 	return {
 		status: "updated",
 		profilesPath,
@@ -207,6 +208,11 @@ function mergeProfilesConfig(profilesPath: string, options: ProfilesInitOptions)
 
 /** Seeds `profiles.json` with the calibrated 26-agent default fleet when absent (or `--force`). */
 export function installProfilesConfig(options: ProfilesInitOptions = {}): ProfilesInitResult {
+	// A dry run writes nothing, not even the lock.
+	return options.dryRun ? installProfiles(options) : withHomeLock(() => installProfiles(options));
+}
+
+function installProfiles(options: ProfilesInitOptions): ProfilesInitResult {
 	const profilesPath = resolve(options.profilesPath ?? getIduProfilesPath());
 	const hadFile = existsSync(profilesPath);
 	if (options.merge && options.force) {
@@ -261,7 +267,7 @@ export function installProfilesConfig(options: ProfilesInitOptions = {}): Profil
 		backupPath = join(dirname(profilesPath), `profiles.backup-${timestamp(now())}.json`);
 		writeFileSync(backupPath, readFileSync(profilesPath, "utf8"), "utf8");
 	}
-	writeFileSync(profilesPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+	writeTextAtomic(profilesPath, `${JSON.stringify(next, null, 2)}\n`);
 	return {
 		status: hadFile ? "updated" : "installed",
 		profilesPath,

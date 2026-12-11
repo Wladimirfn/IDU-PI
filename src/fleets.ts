@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import {
 	DEFAULT_PROFILES,
@@ -8,7 +8,9 @@ import {
 	parseProfilesConfigFile,
 	readSettingsFile,
 } from "./config-defaults.js";
-import { writeJsonAtomic } from "./json-file.js";
+import { withHomeLock } from "./home-lock.js";
+import { writeJsonAtomic, writeTextAtomic } from "./json-file.js";
+import { assertStaysInside } from "./project-paths.js";
 import { stripEffortVariantSuffix } from "./effort.js";
 import { canonicalHarnessName, SUPPORTED_HARNESSES } from "./session-policy.js";
 import { isDataTier, tierModelRefusal } from "./data-tiers.js";
@@ -551,59 +553,61 @@ export function createFleet(options: {
 	migrateAliases?: boolean;
 	activate?: boolean;
 }): FleetSummary {
-	ensureIduDirectories();
-	const slug = normalizeFleetSlug(options.name);
-	if (slug === DEFAULT_FLEET_NAME) {
-		throw new Error(`"${DEFAULT_FLEET_NAME}" es el perfil base del sistema y ya existe.`);
-	}
-	const filePath = getFleetFilePath(slug);
-	if (existsSync(filePath)) {
-		throw new Error(`El perfil "${slug}" ya existe en ${filePath}.`);
-	}
-
-	let baseConfig: ProfilesConfig;
-	if (options.empty) {
-		baseConfig = {
-			name: slug,
-			...(options.description ? { description: options.description } : {}),
-			replaceDefaults: true,
-			profiles: {},
-			updatedAt: new Date().toISOString(),
-		};
-	} else {
-		const source = resolveUsableFleet({ fleet: options.fromFleet });
-		const clonedProfiles: Record<string, IduProfile> = {};
-		for (const [k, v] of Object.entries(source.config.profiles)) {
-			clonedProfiles[k] = { ...v };
+	return withHomeLock(() => {
+		ensureIduDirectories();
+		const slug = normalizeFleetSlug(options.name);
+		if (slug === DEFAULT_FLEET_NAME) {
+			throw new Error(`"${DEFAULT_FLEET_NAME}" es el perfil base del sistema y ya existe.`);
 		}
-		const rawCfg: ProfilesConfig = {
+		const filePath = getFleetFilePath(slug);
+		if (existsSync(filePath)) {
+			throw new Error(`El perfil "${slug}" ya existe en ${filePath}.`);
+		}
+
+		let baseConfig: ProfilesConfig;
+		if (options.empty) {
+			baseConfig = {
+				name: slug,
+				...(options.description ? { description: options.description } : {}),
+				replaceDefaults: true,
+				profiles: {},
+				updatedAt: new Date().toISOString(),
+			};
+		} else {
+			const source = resolveUsableFleet({ fleet: options.fromFleet });
+			const clonedProfiles: Record<string, IduProfile> = {};
+			for (const [k, v] of Object.entries(source.config.profiles)) {
+				clonedProfiles[k] = { ...v };
+			}
+			const rawCfg: ProfilesConfig = {
+				name: slug,
+				description: options.description ?? `Copia de ${source.fleetName}`,
+				replaceDefaults: source.config.replaceDefaults ?? true,
+				profiles: clonedProfiles,
+				updatedAt: new Date().toISOString(),
+			};
+			baseConfig = options.migrateAliases ? migrateProfilesToCanonicalSlots(rawCfg).migrated : rawCfg;
+		}
+
+		mkdirSync(getIduFleetsDir(), { recursive: true });
+		writeJsonAtomic(filePath, baseConfig);
+
+		if (options.activate) {
+			useFleet(slug);
+		}
+
+		const registry = readFleetRegistry();
+		return {
 			name: slug,
-			description: options.description ?? `Copia de ${source.fleetName}`,
-			replaceDefaults: source.config.replaceDefaults ?? true,
-			profiles: clonedProfiles,
-			updatedAt: new Date().toISOString(),
+			path: filePath,
+			isActive: (registry.activeFleet ?? DEFAULT_FLEET_NAME) === slug,
+			isDefault: false,
+			agentCount: Object.keys(baseConfig.profiles).length,
+			replaceDefaults: Boolean(baseConfig.replaceDefaults),
+			description: baseConfig.description,
+			updatedAt: baseConfig.updatedAt,
 		};
-		baseConfig = options.migrateAliases ? migrateProfilesToCanonicalSlots(rawCfg).migrated : rawCfg;
-	}
-
-	mkdirSync(getIduFleetsDir(), { recursive: true });
-	writeJsonAtomic(filePath, baseConfig);
-
-	if (options.activate) {
-		useFleet(slug);
-	}
-
-	const registry = readFleetRegistry();
-	return {
-		name: slug,
-		path: filePath,
-		isActive: (registry.activeFleet ?? DEFAULT_FLEET_NAME) === slug,
-		isDefault: false,
-		agentCount: Object.keys(baseConfig.profiles).length,
-		replaceDefaults: Boolean(baseConfig.replaceDefaults),
-		description: baseConfig.description,
-		updatedAt: baseConfig.updatedAt,
-	};
+	});
 }
 
 /**
@@ -614,12 +618,14 @@ export function setFleetTier(
 	name: string,
 	tier: DataTier | null,
 ): { fleetName: string; tier: DataTier | null; blockedSlots: Array<{ slot: string; reason: string }> } {
-	const { slug, filePath, config } = readNamedFleetOrThrow(name);
-	if (!existsSync(filePath)) throw new Error(`La flota "${slug}" todavía no tiene archivo en ${filePath}. Créalo con: idu-pi setup profiles-init`);
-	const raw = readSettingsFile(filePath) as unknown as ProfilesConfig;
-	delete raw.tier;
-	writeJsonAtomic(filePath, { ...raw, ...(tier ? { tier } : {}), updatedAt: new Date().toISOString() });
-	return { fleetName: slug, tier, blockedSlots: tier ? listBlockedSlots(config, tier) : [] };
+	return withHomeLock(() => {
+		const { slug, filePath, config } = readNamedFleetOrThrow(name);
+		if (!existsSync(filePath)) throw new Error(`La flota "${slug}" todavía no tiene archivo en ${filePath}. Créalo con: idu-pi setup profiles-init`);
+		const raw = readSettingsFile(filePath) as unknown as ProfilesConfig;
+		delete raw.tier;
+		writeJsonAtomic(filePath, { ...raw, ...(tier ? { tier } : {}), updatedAt: new Date().toISOString() });
+		return { fleetName: slug, tier, blockedSlots: tier ? listBlockedSlots(config, tier) : [] };
+	});
 }
 
 /**
@@ -654,126 +660,136 @@ export function listBlockedSlots(config: ProfilesConfig, tier: DataTier): Array<
 }
 
 export function useFleet(name: string): { activeFleet: string; summary: FleetSummary } {
-	const loaded = readNamedFleetOrThrow(name);
-	const registry = readFleetRegistry();
-	if (loaded.slug === DEFAULT_FLEET_NAME) {
-		delete registry.activeFleet;
-	} else {
-		registry.activeFleet = loaded.slug;
-	}
-	writeFleetRegistry(registry);
-	return {
-		activeFleet: loaded.slug,
-		summary: {
-			name: loaded.slug,
-			path: loaded.filePath,
-			isActive: true,
-			isDefault: loaded.slug === DEFAULT_FLEET_NAME,
-			agentCount: Object.keys(loaded.config.profiles).length,
-			replaceDefaults: Boolean(loaded.config.replaceDefaults),
-			description: loaded.config.description,
-			updatedAt: loaded.config.updatedAt,
-		},
-	};
+	return withHomeLock(() => {
+		const loaded = readNamedFleetOrThrow(name);
+		const registry = readFleetRegistry();
+		if (loaded.slug === DEFAULT_FLEET_NAME) {
+			delete registry.activeFleet;
+		} else {
+			registry.activeFleet = loaded.slug;
+		}
+		writeFleetRegistry(registry);
+		return {
+			activeFleet: loaded.slug,
+			summary: {
+				name: loaded.slug,
+				path: loaded.filePath,
+				isActive: true,
+				isDefault: loaded.slug === DEFAULT_FLEET_NAME,
+				agentCount: Object.keys(loaded.config.profiles).length,
+				replaceDefaults: Boolean(loaded.config.replaceDefaults),
+				description: loaded.config.description,
+				updatedAt: loaded.config.updatedAt,
+			},
+		};
+	});
 }
 
 export function bindProjectFleet(name: string, workingDir: string): { fleetName: string; projectPath: string } {
-	const loaded = readNamedFleetOrThrow(name);
-	const key = normalizeProjectPathKey(workingDir);
-	const registry = readFleetRegistry();
-	registry.projectBindings = { ...(registry.projectBindings ?? {}), [key]: loaded.slug };
-	writeFleetRegistry(registry);
-	return { fleetName: loaded.slug, projectPath: resolve(workingDir) };
+	return withHomeLock(() => {
+		const loaded = readNamedFleetOrThrow(name);
+		const key = normalizeProjectPathKey(workingDir);
+		const registry = readFleetRegistry();
+		registry.projectBindings = { ...(registry.projectBindings ?? {}), [key]: loaded.slug };
+		writeFleetRegistry(registry);
+		return { fleetName: loaded.slug, projectPath: resolve(workingDir) };
+	});
 }
 
 export function unbindProjectFleet(workingDir: string): { removed: boolean; projectPath: string } {
-	const key = normalizeProjectPathKey(workingDir);
-	const registry = readFleetRegistry();
-	const had = Boolean(registry.projectBindings && key in registry.projectBindings);
-	if (registry.projectBindings) {
-		delete registry.projectBindings[key];
-		if (Object.keys(registry.projectBindings).length === 0) {
-			delete registry.projectBindings;
+	return withHomeLock(() => {
+		const key = normalizeProjectPathKey(workingDir);
+		const registry = readFleetRegistry();
+		const had = Boolean(registry.projectBindings && key in registry.projectBindings);
+		if (registry.projectBindings) {
+			delete registry.projectBindings[key];
+			if (Object.keys(registry.projectBindings).length === 0) {
+				delete registry.projectBindings;
+			}
 		}
-	}
-	writeFleetRegistry(registry);
-	return { removed: had, projectPath: resolve(workingDir) };
+		writeFleetRegistry(registry);
+		return { removed: had, projectPath: resolve(workingDir) };
+	});
 }
 
 export function renameFleet(oldName: string, newName: string): FleetSummary {
-	const oldSlug = normalizeFleetSlug(oldName);
-	const newSlug = normalizeFleetSlug(newName);
-	if (oldSlug === DEFAULT_FLEET_NAME || newSlug === DEFAULT_FLEET_NAME) {
-		throw new Error(`No se puede renombrar hacia o desde "${DEFAULT_FLEET_NAME}".`);
-	}
-	const oldPath = getFleetFilePath(oldSlug);
-	const newPath = getFleetFilePath(newSlug);
-	if (!existsSync(oldPath)) {
-		throw new Error(`El perfil "${oldSlug}" no existe.`);
-	}
-	if (existsSync(newPath)) {
-		throw new Error(`Ya existe un perfil llamado "${newSlug}".`);
-	}
-	// Everything that can refuse goes before the first write.
-	const registry = readFleetRegistry();
-	const { config: cfg } = readNamedFleetOrThrow(oldSlug);
-	cfg.updatedAt = new Date().toISOString();
-	// The file is kept as the user wrote it, without the slots that were only read from the defaults.
-	writeJsonAtomic(newPath, { ...readSettingsFile(oldPath), name: newSlug, updatedAt: cfg.updatedAt });
-	rmSync(oldPath, { force: true });
-
-	if (registry.activeFleet === oldSlug) {
-		registry.activeFleet = newSlug;
-	}
-	if (registry.projectBindings) {
-		for (const [k, v] of Object.entries(registry.projectBindings)) {
-			if (v === oldSlug) registry.projectBindings[k] = newSlug;
+	return withHomeLock(() => {
+		const oldSlug = normalizeFleetSlug(oldName);
+		const newSlug = normalizeFleetSlug(newName);
+		if (oldSlug === DEFAULT_FLEET_NAME || newSlug === DEFAULT_FLEET_NAME) {
+			throw new Error(`No se puede renombrar hacia o desde "${DEFAULT_FLEET_NAME}".`);
 		}
-	}
-	writeFleetRegistry(registry);
+		const oldPath = getFleetFilePath(oldSlug);
+		const newPath = getFleetFilePath(newSlug);
+		if (!existsSync(oldPath)) {
+			throw new Error(`El perfil "${oldSlug}" no existe.`);
+		}
+		if (existsSync(newPath)) {
+			throw new Error(`Ya existe un perfil llamado "${newSlug}".`);
+		}
+		// Everything that can refuse goes before the first write.
+		const registry = readFleetRegistry();
+		const { config: cfg } = readNamedFleetOrThrow(oldSlug);
+		cfg.updatedAt = new Date().toISOString();
+		// The file is kept as the user wrote it, without the slots that were only read from the defaults.
+		writeJsonAtomic(newPath, { ...readSettingsFile(oldPath), name: newSlug, updatedAt: cfg.updatedAt });
+		rmSync(oldPath, { force: true });
 
-	return {
-		name: newSlug,
-		path: newPath,
-		isActive: (registry.activeFleet ?? DEFAULT_FLEET_NAME) === newSlug,
-		isDefault: false,
-		agentCount: Object.keys(cfg.profiles).length,
-		replaceDefaults: Boolean(cfg.replaceDefaults),
-		description: cfg.description,
-		updatedAt: cfg.updatedAt,
-	};
+		if (registry.activeFleet === oldSlug) {
+			registry.activeFleet = newSlug;
+		}
+		if (registry.projectBindings) {
+			for (const [k, v] of Object.entries(registry.projectBindings)) {
+				if (v === oldSlug) registry.projectBindings[k] = newSlug;
+			}
+		}
+		writeFleetRegistry(registry);
+
+		return {
+			name: newSlug,
+			path: newPath,
+			isActive: (registry.activeFleet ?? DEFAULT_FLEET_NAME) === newSlug,
+			isDefault: false,
+			agentCount: Object.keys(cfg.profiles).length,
+			replaceDefaults: Boolean(cfg.replaceDefaults),
+			description: cfg.description,
+			updatedAt: cfg.updatedAt,
+		};
+	});
 }
 
 export function deleteFleet(name: string): { deleted: string; activeFleet: string } {
-	const slug = normalizeFleetSlug(name);
-	if (slug === DEFAULT_FLEET_NAME) {
-		throw new Error(`No se puede eliminar el perfil base "${DEFAULT_FLEET_NAME}".`);
-	}
-	const filePath = getFleetFilePath(slug);
-	if (!existsSync(filePath)) {
-		throw new Error(`El perfil "${slug}" no existe.`);
-	}
-	// Read first: a damaged registry stops before the file is gone.
-	const registry = readFleetRegistry();
-	rmSync(filePath, { force: true });
-
-	if (registry.activeFleet === slug) {
-		delete registry.activeFleet;
-	}
-	if (registry.projectBindings) {
-		for (const [k, v] of Object.entries(registry.projectBindings)) {
-			if (v === slug) delete registry.projectBindings[k];
+	return withHomeLock(() => {
+		const slug = normalizeFleetSlug(name);
+		if (slug === DEFAULT_FLEET_NAME) {
+			throw new Error(`No se puede eliminar el perfil base "${DEFAULT_FLEET_NAME}".`);
 		}
-		if (Object.keys(registry.projectBindings).length === 0) {
-			delete registry.projectBindings;
+		const filePath = getFleetFilePath(slug);
+		if (!existsSync(filePath)) {
+			throw new Error(`El perfil "${slug}" no existe.`);
 		}
-	}
-	writeFleetRegistry(registry);
+		// Read first: a damaged registry stops before the file is gone.
+		const registry = readFleetRegistry();
+		rmSync(filePath, { force: true });
 
-	return {
-		deleted: slug,
-		activeFleet: registry.activeFleet ?? DEFAULT_FLEET_NAME,
-	};
+		if (registry.activeFleet === slug) {
+			delete registry.activeFleet;
+		}
+		if (registry.projectBindings) {
+			for (const [k, v] of Object.entries(registry.projectBindings)) {
+				if (v === slug) delete registry.projectBindings[k];
+			}
+			if (Object.keys(registry.projectBindings).length === 0) {
+				delete registry.projectBindings;
+			}
+		}
+		writeFleetRegistry(registry);
+
+		return {
+			deleted: slug,
+			activeFleet: registry.activeFleet ?? DEFAULT_FLEET_NAME,
+		};
+	});
 }
 
 export interface ParsedModelSpec {
@@ -1478,45 +1494,47 @@ export function upsertFleetAgent(params: {
 	profile: IduProfile;
 	backup?: boolean;
 }): { fleetName: string; filePath: string; backupPath: string | null; slotName: string; profile: IduProfile } {
-	ensureIduDirectories();
-	const resolved = resolveUsableFleet({ fleet: params.fleet, workingDir: params.workingDir });
-	const rawOnDisk: ProfilesConfig = existsSync(resolved.filePath)
-		? (readSettingsFile(resolved.filePath) as unknown as ProfilesConfig)
-		: {
-				...(resolved.fleetName !== DEFAULT_FLEET_NAME ? { name: resolved.fleetName } : {}),
-				replaceDefaults: resolved.config.replaceDefaults ?? false,
-				profiles: {},
-			};
+	return withHomeLock(() => {
+		ensureIduDirectories();
+		const resolved = resolveUsableFleet({ fleet: params.fleet, workingDir: params.workingDir });
+		const rawOnDisk: ProfilesConfig = existsSync(resolved.filePath)
+			? (readSettingsFile(resolved.filePath) as unknown as ProfilesConfig)
+			: {
+					...(resolved.fleetName !== DEFAULT_FLEET_NAME ? { name: resolved.fleetName } : {}),
+					replaceDefaults: resolved.config.replaceDefaults ?? false,
+					profiles: {},
+				};
 
-	// The tier gate also runs at dispatch; refusing here keeps a forbidden model
-	// from being configured by mistake and only discovered later.
-	if (isDataTier(rawOnDisk.tier)) {
-		const refusal = tierModelRefusal(params.profile, rawOnDisk.tier);
-		if (refusal) throw new Error(`No guardé "${params.slotName}" en la flota "${resolved.fleetName}": ${refusal}.`);
-	}
+		// The tier gate also runs at dispatch; refusing here keeps a forbidden model
+		// from being configured by mistake and only discovered later.
+		if (isDataTier(rawOnDisk.tier)) {
+			const refusal = tierModelRefusal(params.profile, rawOnDisk.tier);
+			if (refusal) throw new Error(`No guardé "${params.slotName}" en la flota "${resolved.fleetName}": ${refusal}.`);
+		}
 
-	let backupPath: string | null = null;
-	if (params.backup !== false && existsSync(resolved.filePath)) {
-		backupPath = `${resolved.filePath}.bak-${Date.now()}`;
-		copyFileSync(resolved.filePath, backupPath);
-	}
+		let backupPath: string | null = null;
+		if (params.backup !== false && existsSync(resolved.filePath)) {
+			backupPath = `${resolved.filePath}.bak-${Date.now()}`;
+			copyFileSync(resolved.filePath, backupPath);
+		}
 
-	const nextCfg: ProfilesConfig = {
-		...rawOnDisk,
-		profiles: {
-			...(rawOnDisk.profiles ?? {}),
-			[params.slotName]: params.profile,
-		},
-		updatedAt: new Date().toISOString(),
-	};
-	writeJsonAtomic(resolved.filePath, nextCfg);
-	return {
-		fleetName: resolved.fleetName,
-		filePath: resolved.filePath,
-		backupPath,
-		slotName: params.slotName,
-		profile: params.profile,
-	};
+		const nextCfg: ProfilesConfig = {
+			...rawOnDisk,
+			profiles: {
+				...(rawOnDisk.profiles ?? {}),
+				[params.slotName]: params.profile,
+			},
+			updatedAt: new Date().toISOString(),
+		};
+		writeJsonAtomic(resolved.filePath, nextCfg);
+		return {
+			fleetName: resolved.fleetName,
+			filePath: resolved.filePath,
+			backupPath,
+			slotName: params.slotName,
+			profile: params.profile,
+		};
+	});
 }
 
 export function deleteFleetAgent(params: {
@@ -1525,35 +1543,36 @@ export function deleteFleetAgent(params: {
 	slotName: string;
 	backup?: boolean;
 }): { fleetName: string; filePath: string; backupPath: string | null; removed: boolean } {
-	ensureIduDirectories();
-	const resolved = resolveUsableFleet({ fleet: params.fleet, workingDir: params.workingDir });
-	if (!existsSync(resolved.filePath)) {
-		return { fleetName: resolved.fleetName, filePath: resolved.filePath, backupPath: null, removed: false };
-	}
-	const rawOnDisk = readSettingsFile(resolved.filePath) as unknown as ProfilesConfig;
-	if (!rawOnDisk.profiles || !(params.slotName in rawOnDisk.profiles)) {
-		return { fleetName: resolved.fleetName, filePath: resolved.filePath, backupPath: null, removed: false };
-	}
+	return withHomeLock(() => {
+		ensureIduDirectories();
+		const resolved = resolveUsableFleet({ fleet: params.fleet, workingDir: params.workingDir });
+		if (!existsSync(resolved.filePath)) {
+			return { fleetName: resolved.fleetName, filePath: resolved.filePath, backupPath: null, removed: false };
+		}
+		const rawOnDisk = readSettingsFile(resolved.filePath) as unknown as ProfilesConfig;
+		if (!rawOnDisk.profiles || !(params.slotName in rawOnDisk.profiles)) {
+			return { fleetName: resolved.fleetName, filePath: resolved.filePath, backupPath: null, removed: false };
+		}
 
-	let backupPath: string | null = null;
-	if (params.backup !== false) {
-		backupPath = `${resolved.filePath}.bak-${Date.now()}`;
-		copyFileSync(resolved.filePath, backupPath);
-	}
+		let backupPath: string | null = null;
+		if (params.backup !== false) {
+			backupPath = `${resolved.filePath}.bak-${Date.now()}`;
+			copyFileSync(resolved.filePath, backupPath);
+		}
 
-	delete rawOnDisk.profiles[params.slotName];
-	rawOnDisk.updatedAt = new Date().toISOString();
-	writeJsonAtomic(resolved.filePath, rawOnDisk);
-	return { fleetName: resolved.fleetName, filePath: resolved.filePath, backupPath, removed: true };
+		delete rawOnDisk.profiles[params.slotName];
+		rawOnDisk.updatedAt = new Date().toISOString();
+		writeJsonAtomic(resolved.filePath, rawOnDisk);
+		return { fleetName: resolved.fleetName, filePath: resolved.filePath, backupPath, removed: true };
+	});
 }
 
 /** Writes a project-local `.idu/fleet` pointer file in `workingDir`. */
 export function writeLocalFleetMarker(fleetName: string, workingDir: string): string {
 	const loaded = readNamedFleetOrThrow(fleetName);
-	const dir = join(resolve(workingDir), ".idu");
-	mkdirSync(dir, { recursive: true });
-	const marker = join(dir, "fleet");
-	writeFileSync(marker, `${loaded.slug}\n`, "utf8");
+	const marker = join(resolve(workingDir), ".idu", "fleet");
+	assertStaysInside(workingDir, marker);
+	writeTextAtomic(marker, `${loaded.slug}\n`);
 	return marker;
 }
 
@@ -1572,34 +1591,36 @@ export function migrateFleetFile(options: {
 	backupPath: string | null;
 	renamed: Array<{ from: string; to: string }>;
 } {
-	ensureIduDirectories();
-	const resolved = resolveUsableFleet({ fleet: options.fleet, workingDir: options.workingDir });
-	const rawOnDisk: ProfilesConfig = existsSync(resolved.filePath)
-		? (readSettingsFile(resolved.filePath) as unknown as ProfilesConfig)
-		: resolved.config;
+	return withHomeLock(() => {
+		ensureIduDirectories();
+		const resolved = resolveUsableFleet({ fleet: options.fleet, workingDir: options.workingDir });
+		const rawOnDisk: ProfilesConfig = existsSync(resolved.filePath)
+			? (readSettingsFile(resolved.filePath) as unknown as ProfilesConfig)
+			: resolved.config;
 
-	const { migrated, renamed } = migrateProfilesToCanonicalSlots(rawOnDisk, {
-		refreshDescriptions: options.refreshDescriptions,
-	});
-	if (renamed.length === 0 && !options.refreshDescriptions) {
+		const { migrated, renamed } = migrateProfilesToCanonicalSlots(rawOnDisk, {
+			refreshDescriptions: options.refreshDescriptions,
+		});
+		if (renamed.length === 0 && !options.refreshDescriptions) {
+			return {
+				fleetName: resolved.fleetName,
+				filePath: resolved.filePath,
+				backupPath: null,
+				renamed: [],
+			};
+		}
+
+		let backupPath: string | null = null;
+		if (existsSync(resolved.filePath)) {
+			backupPath = `${resolved.filePath}.bak-${Date.now()}`;
+			copyFileSync(resolved.filePath, backupPath);
+		}
+		writeJsonAtomic(resolved.filePath, migrated);
 		return {
 			fleetName: resolved.fleetName,
 			filePath: resolved.filePath,
-			backupPath: null,
-			renamed: [],
+			backupPath,
+			renamed,
 		};
-	}
-
-	let backupPath: string | null = null;
-	if (existsSync(resolved.filePath)) {
-		backupPath = `${resolved.filePath}.bak-${Date.now()}`;
-		copyFileSync(resolved.filePath, backupPath);
-	}
-	writeJsonAtomic(resolved.filePath, migrated);
-	return {
-		fleetName: resolved.fleetName,
-		filePath: resolved.filePath,
-		backupPath,
-		renamed,
-	};
+	});
 }

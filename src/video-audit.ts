@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveAgentProfile, slotsNamed } from "./fleets.js";
+import { assertStaysInside } from "./project-paths.js";
 
 /* Auditoría artística independiente de un proyecto de video.
 
@@ -542,6 +543,10 @@ export async function runVideoAuditCore(
 
 	const parsedTimeout = timeoutFlag !== undefined ? Number(timeoutFlag) : NaN;
 	const timeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 900_000;
+	// Before the auditor works: its verdict must have where to go.
+	const auditDir = join(project, AUDIT_DIR);
+	const rawPath = join(auditDir, "visual-qa.raw.txt");
+	for (const path of [rawPath, auditFilePath(project)]) assertStaysInside(project, path);
 	const inputs = collectAuditInputs(project, sceneIds);
 	log(
 		`video audit: ${sceneIds.length} escena(s), intent ${intent}, auditor ${profileName} (autor: ${author})...`,
@@ -574,11 +579,9 @@ export async function runVideoAuditCore(
 		return 1;
 	}
 
-	const auditDir = join(project, AUDIT_DIR);
 	mkdirSync(auditDir, { recursive: true });
 	const parsed = parseAuditReply(result.summary ?? "", sceneIds);
 	if (!parsed.ok) {
-		const rawPath = join(auditDir, "visual-qa.raw.txt");
 		writeFileSync(rawPath, result.summary ?? "", "utf8");
 		error(`video audit: ${parsed.error}. Respuesta guardada en ${rawPath}. Log: ${result.logPath}`);
 		return 1;

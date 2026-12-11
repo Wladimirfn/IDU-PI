@@ -15,6 +15,7 @@ import {
 	readBriefIntent,
 } from "./video-audit.js";
 import { resolveChromeBin, resolvePlaywrightEntry } from "./video-binaries.js";
+import { assertStaysInside } from "./project-paths.js";
 
 export const WEB_AUDIT_FILE = "web-visual-qa.json";
 export const WEB_AUDIT_VERSION = 1;
@@ -542,6 +543,10 @@ export async function runWebAuditCore(
 		return 1;
 	}
 
+	// Before the captures and the auditor: both leave their files there.
+	const auditDir = join(project, AUDIT_DIR);
+	const rawPath = join(auditDir, "web-visual-qa.raw.txt");
+	for (const path of [rawPath, webAuditFilePath(project), join(auditDir, "web-captures")]) assertStaysInside(project, path);
 	if (!options.noCapture) {
 		const capCode = deps.captureViews(project, options.url);
 		if (capCode !== 0) return capCode;
@@ -596,10 +601,8 @@ export async function runWebAuditCore(
 	}
 
 	const parsed = parseWebAuditReply(result.summary ?? "", viewIds);
-	const auditDir = join(project, AUDIT_DIR);
 	mkdirSync(auditDir, { recursive: true });
 	if (!parsed.ok) {
-		const rawPath = join(auditDir, "web-visual-qa.raw.txt");
 		writeFileSync(rawPath, result.summary ?? "", "utf8");
 		error(`web audit: ${parsed.error}. Respuesta guardada en ${rawPath}.`);
 		return 1;

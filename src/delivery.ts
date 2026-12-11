@@ -7,9 +7,11 @@
  * sha256, createdAt }`. The token never reaches output, logs or the pending
  * queue; reports carry the file name, never its directory.
  */
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { getIduConfigPath, getIduHome } from "./config-defaults.js";
+import { withHomeLock } from "./home-lock.js";
+import { writeTextAtomic } from "./json-file.js";
 
 export const DEFAULT_IDUPI_PORT = 8788;
 
@@ -137,9 +139,8 @@ function readQueue(pendingPath: string): QueueFile {
 }
 
 function writeQueue(pendingPath: string, queue: QueueFile): void {
-	mkdirSync(dirname(pendingPath), { recursive: true });
 	const lines = [...queue.unreadable, ...queue.entries.map((e) => JSON.stringify(e))];
-	writeFileSync(pendingPath, lines.map((l) => `${l}\n`).join(""), "utf8");
+	writeTextAtomic(pendingPath, lines.map((l) => `${l}\n`).join(""));
 }
 
 export function readPendingDeliveries(pendingPath: string): PendingDelivery[] {
@@ -150,17 +151,15 @@ export function readPendingDeliveries(pendingPath: string): PendingDelivery[] {
 	}
 }
 
-export function writePendingDeliveries(pendingPath: string, entries: PendingDelivery[]): void {
-	writeQueue(pendingPath, { entries, unreadable: readQueue(pendingPath).unreadable });
-}
-
 /** One pending entry per artifact: a second outage for the same file replaces the first entry. */
 function queuePending(deps: DeliveryDeps, path: string, name: string, reason: string): boolean {
 	try {
-		const queue = readQueue(deps.pendingPath);
-		queue.entries = queue.entries.filter((e) => e.path !== path);
-		queue.entries.push({ destination: "idupi", path, name, reason, queuedAt: deps.now().toISOString() });
-		writeQueue(deps.pendingPath, queue);
+		withHomeLock(() => {
+			const queue = readQueue(deps.pendingPath);
+			queue.entries = queue.entries.filter((e) => e.path !== path);
+			queue.entries.push({ destination: "idupi", path, name, reason, queuedAt: deps.now().toISOString() });
+			writeQueue(deps.pendingPath, queue);
+		}, dirname(deps.pendingPath));
 		return true;
 	} catch {
 		return false;
@@ -282,17 +281,32 @@ async function attemptDelivery(
 export async function retryPendingDeliveries(deps: DeliveryDeps = defaultDeliveryDeps(), options: Pick<DeliverOptions, "configPath"> = {}): Promise<DeliveryResult[]> {
 	const queue = readQueue(deps.pendingPath);
 	const results: DeliveryResult[] = [];
-	const still: PendingDelivery[] = [];
+	/** What became of each entry sent: its new reason, or null when it leaves the queue. */
+	const outcome = new Map<string, string | null>();
+	const id = (entry: PendingDelivery): string => JSON.stringify([entry.path, entry.queuedAt]);
 	const seen = new Set<string>();
 	for (const entry of queue.entries) {
-		if (seen.has(entry.path)) continue;
+		if (seen.has(entry.path)) {
+			// A second entry for a file that is being sent already.
+			if (!outcome.has(id(entry))) outcome.set(id(entry), null);
+			continue;
+		}
 		seen.add(entry.path);
 		const result = await deliverToIdupi(entry.path, deps, { name: entry.name, force: true, queue: false, configPath: options.configPath });
 		results.push(result);
 		const gone = result.status === "failed" && !deps.isFile(entry.path);
-		if (result.status !== "delivered" && !gone) still.push({ ...entry, reason: result.reason });
+		outcome.set(id(entry), result.status === "delivered" || gone ? null : result.reason);
 	}
-	writeQueue(deps.pendingPath, { entries: still, unreadable: queue.unreadable });
+	if (outcome.size === 0) return results;
+	// Read again: sending takes time, and other deliveries may have been queued meanwhile.
+	withHomeLock(() => {
+		const now = readQueue(deps.pendingPath);
+		const entries = now.entries.flatMap((entry) => {
+			const reason = outcome.get(id(entry));
+			return reason === null ? [] : [reason === undefined ? entry : { ...entry, reason }];
+		});
+		writeQueue(deps.pendingPath, { ...now, entries });
+	}, dirname(deps.pendingPath));
 	return results;
 }
 

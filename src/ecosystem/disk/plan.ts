@@ -14,6 +14,7 @@ import { recordDecision } from "../../decision-ledger.js";
 import { errorCode, errorMessage } from "../../errors.js";
 import { readJsonFile, writeJsonAtomic } from "../../json-file.js";
 import type { SupportedPlatform } from "../types.js";
+import { withHomeLock } from "../../home-lock.js";
 import {
 	addDiskExclusions,
 	normalizeExclusionPath,
@@ -212,29 +213,31 @@ function appendCloudStaging(
 	entries: CloudStagingEntry[],
 	options: { iduHome?: string; nowIso: string; platform: SupportedPlatform },
 ): CloudStagingEntry[] {
-	if (entries.length === 0) return [];
-	const filePath = getCloudStagingPath(options.iduHome);
-	const existing = readJsonFile<CloudStagingFile>(filePath);
-	const current =
-		existing && existing.schemaVersion === 1 && Array.isArray(existing.entries)
-			? existing.entries
-			: [];
-	const byNorm = new Map(
-		current.map((e) => [normalizeExclusionPath(e.path, options.platform), e]),
-	);
-	const added: CloudStagingEntry[] = [];
-	for (const entry of entries) {
-		const norm = normalizeExclusionPath(entry.path, options.platform);
-		if (byNorm.has(norm)) continue;
-		byNorm.set(norm, entry);
-		added.push(entry);
-	}
-	writeJsonAtomic(filePath, {
-		schemaVersion: 1,
-		updatedAt: options.nowIso,
-		entries: [...byNorm.values()],
-	});
-	return added;
+	return withHomeLock(() => {
+		if (entries.length === 0) return [];
+		const filePath = getCloudStagingPath(options.iduHome);
+		const existing = readJsonFile<CloudStagingFile>(filePath);
+		const current =
+			existing && existing.schemaVersion === 1 && Array.isArray(existing.entries)
+				? existing.entries
+				: [];
+		const byNorm = new Map(
+			current.map((e) => [normalizeExclusionPath(e.path, options.platform), e]),
+		);
+		const added: CloudStagingEntry[] = [];
+		for (const entry of entries) {
+			const norm = normalizeExclusionPath(entry.path, options.platform);
+			if (byNorm.has(norm)) continue;
+			byNorm.set(norm, entry);
+			added.push(entry);
+		}
+		writeJsonAtomic(filePath, {
+			schemaVersion: 1,
+			updatedAt: options.nowIso,
+			entries: [...byNorm.values()],
+		});
+		return added;
+	}, options.iduHome);
 }
 
 /**

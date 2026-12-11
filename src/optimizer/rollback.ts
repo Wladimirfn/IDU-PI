@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { getIduHome } from "../config.js";
 import { recordDecision } from "../decision-ledger.js";
 import type { RunRecord } from "../types.js";
+import { withHomeLock } from "../home-lock.js";
 
 export interface CooldownPromotionEntry {
 	appliedAt: string;
@@ -242,65 +243,67 @@ export function executeVerifiedRollback(opts: {
 	suppressionDays?: number;
 	nowMs?: number;
 }): RollbackExecutionResult {
-	const iduHome = opts.iduHome ?? getIduHome();
-	const profilesPath = opts.profilesPath ?? join(iduHome, "profiles.json");
-	const cooldownsPath = getCooldownsPath(iduHome, opts.optimizeDir);
-	const ledger = loadCooldowns(cooldownsPath);
-	const entry = ledger.entries[opts.cooldownKey];
+	return withHomeLock(() => {
+		const iduHome = opts.iduHome ?? getIduHome();
+		const profilesPath = opts.profilesPath ?? join(iduHome, "profiles.json");
+		const cooldownsPath = getCooldownsPath(iduHome, opts.optimizeDir);
+		const ledger = loadCooldowns(cooldownsPath);
+		const entry = ledger.entries[opts.cooldownKey];
 
-	if (!entry) {
+		if (!entry) {
+			return {
+				ok: false,
+				cooldownKey: opts.cooldownKey,
+				restoredFrom: null,
+				profilesPath,
+				reason: `No promotion entry found for "${opts.cooldownKey}" in ${cooldownsPath}.`,
+			};
+		}
+
+		if (!entry.backupPath || !existsSync(entry.backupPath)) {
+			return {
+				ok: false,
+				cooldownKey: opts.cooldownKey,
+				restoredFrom: entry.backupPath ?? null,
+				profilesPath,
+				reason: `Refusing rollback: backupPath "${entry.backupPath ?? "none"}" does not exist on disk (may have been pruned by housekeeping).`,
+			};
+		}
+
+		const nowMs = opts.nowMs ?? Date.now();
+		const suppressionDays = Math.max(7, opts.suppressionDays ?? 14);
+		const suppressedUntil = new Date(nowMs + suppressionDays * 24 * 60 * 60 * 1000).toISOString();
+
+		copyFileSync(entry.backupPath, profilesPath);
+
+		entry.rolledBackAt = new Date(nowMs).toISOString();
+		entry.suppressedUntil = suppressedUntil;
+		ledger.entries[opts.cooldownKey] = entry;
+		writeJsonAtomicLocal(cooldownsPath, ledger);
+
+		const prevIduHome = process.env.IDU_HOME;
+		process.env.IDU_HOME = iduHome;
+		try {
+			recordDecision({
+				projectId: "optimizer-rollback",
+				decision: "optimizer_promotion_rolled_back",
+				decidedBy: "remediations-rollback",
+				targetKind: "profile",
+				targetId: opts.cooldownKey,
+				rationale: `Restored ${profilesPath} from ${entry.backupPath}; re-promotion suppressed until ${suppressedUntil}.`,
+			});
+		} finally {
+			if (prevIduHome === undefined) delete process.env.IDU_HOME;
+			else process.env.IDU_HOME = prevIduHome;
+		}
+
 		return {
-			ok: false,
+			ok: true,
 			cooldownKey: opts.cooldownKey,
-			restoredFrom: null,
+			restoredFrom: entry.backupPath,
 			profilesPath,
-			reason: `No promotion entry found for "${opts.cooldownKey}" in ${cooldownsPath}.`,
+			suppressedUntil,
+			reason: `Rolled back ${opts.cooldownKey} from ${entry.backupPath} and suppressed re-promotion until ${suppressedUntil}.`,
 		};
-	}
-
-	if (!entry.backupPath || !existsSync(entry.backupPath)) {
-		return {
-			ok: false,
-			cooldownKey: opts.cooldownKey,
-			restoredFrom: entry.backupPath ?? null,
-			profilesPath,
-			reason: `Refusing rollback: backupPath "${entry.backupPath ?? "none"}" does not exist on disk (may have been pruned by housekeeping).`,
-		};
-	}
-
-	const nowMs = opts.nowMs ?? Date.now();
-	const suppressionDays = Math.max(7, opts.suppressionDays ?? 14);
-	const suppressedUntil = new Date(nowMs + suppressionDays * 24 * 60 * 60 * 1000).toISOString();
-
-	copyFileSync(entry.backupPath, profilesPath);
-
-	entry.rolledBackAt = new Date(nowMs).toISOString();
-	entry.suppressedUntil = suppressedUntil;
-	ledger.entries[opts.cooldownKey] = entry;
-	writeJsonAtomicLocal(cooldownsPath, ledger);
-
-	const prevIduHome = process.env.IDU_HOME;
-	process.env.IDU_HOME = iduHome;
-	try {
-		recordDecision({
-			projectId: "optimizer-rollback",
-			decision: "optimizer_promotion_rolled_back",
-			decidedBy: "remediations-rollback",
-			targetKind: "profile",
-			targetId: opts.cooldownKey,
-			rationale: `Restored ${profilesPath} from ${entry.backupPath}; re-promotion suppressed until ${suppressedUntil}.`,
-		});
-	} finally {
-		if (prevIduHome === undefined) delete process.env.IDU_HOME;
-		else process.env.IDU_HOME = prevIduHome;
-	}
-
-	return {
-		ok: true,
-		cooldownKey: opts.cooldownKey,
-		restoredFrom: entry.backupPath,
-		profilesPath,
-		suppressedUntil,
-		reason: `Rolled back ${opts.cooldownKey} from ${entry.backupPath} and suppressed re-promotion until ${suppressedUntil}.`,
-	};
+	}, opts.iduHome);
 }
