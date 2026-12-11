@@ -1,38 +1,93 @@
+import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { createNativeOsAdapter } from "./ecosystem/adapters/index.js";
 import type { LiveProcessInfo } from "./ecosystem/types.js";
-import { killProcessTree } from "./process-utils.js";
 
-/** A language server talks only to the program that opened it, so without that program it is useless. */
-const LANGUAGE_SERVER_RE = /(?:^|[\s"])(?:--)?(?:lsp|stdio)(?=$|[\s"])|language-server|langserver/i;
+/** `x lsp`, `x --stdio` or a program called like `lua-language-server`: each talks only to whoever opened it. */
+const LANGUAGE_SERVER_RE = /(?:^|[\s"])(?:(?:--)?lsp|--stdio|(?:[^\s"]*[\\/])?[\w.-]*(?:language-server|langserver)(?:\.\w+)?)(?=$|[\s"])/i;
 /** A healthy server closes by itself when its owner ends. */
 const GRACE_MS = 2_000;
 
 /**
- * Language servers that started during a worker's life and whose owner is gone.
- * The worker is not always the direct owner: some servers start through a small
- * launcher, which is all the worker's CLI closes. Any other program stays: it may
- * be shared, or left open on purpose.
+ * Language servers whose owner is gone, with the programs they opened. The run's
+ * own CLI is not always the owner: some servers start through a small launcher,
+ * which is all the CLI closes. This only finds candidates: it does not say whose they are.
  */
-export function leftoverServers(processes: LiveProcessInfo[], from: number, to: number): LiveProcessInfo[] {
+export function ownerlessServers(processes: LiveProcessInfo[]): LiveProcessInfo[] {
 	const startOf = new Map(processes.map((p) => [p.pid, Date.parse(p.startTime)]));
-	return processes.filter((p) => {
-		const started = Date.parse(p.startTime);
-		if (!(started >= from && started <= to) || !LANGUAGE_SERVER_RE.test(p.commandLine)) return false;
-		const owner = startOf.get(p.ppid);
-		// An "owner" younger than the server only got the number of the one that ended.
-		return owner === undefined || owner > started;
-	});
+	// An "owner" younger than its child only got the number of the one that ended.
+	const ownedBy = (child: LiveProcessInfo): number | undefined => {
+		const owner = startOf.get(child.ppid);
+		return owner !== undefined && owner <= Date.parse(child.startTime) ? child.ppid : undefined;
+	};
+	const found = processes.filter((p) => LANGUAGE_SERVER_RE.test(p.commandLine) && ownedBy(p) === undefined);
+	const pids = new Set(found.map((p) => p.pid));
+	for (const parent of found) {
+		for (const p of processes) {
+			if (pids.has(p.pid) || ownedBy(p) !== parent.pid) continue;
+			pids.add(p.pid);
+			found.push(p);
+		}
+	}
+	return found;
 }
 
 /**
- * Closes them and returns their names. Windows only: elsewhere a process whose
- * owner ended is given a new one, so it does not show.
+ * Closes a process only if it was born with this run's IDU_RUN_ID. Windows has no
+ * command that shows another process's variables, so it reads them from its memory.
+ * One handle does both steps, so a reused process number cannot slip in between.
  */
-export async function closeLeftoverServers(from: number, to: number): Promise<string[]> {
+const CLOSE_OWN_SCRIPT = `
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition '
+using System; using System.Text; using System.Runtime.InteropServices;
+public static class IduOwn {
+  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr h, IntPtr at, byte[] into, IntPtr size, out IntPtr read);
+  [DllImport("kernel32.dll")] static extern bool TerminateProcess(IntPtr h, uint code);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int kind, IntPtr[] into, int size, out int used);
+  static byte[] Read(IntPtr h, long at, long size) {
+    byte[] b = new byte[size]; IntPtr got;
+    return ReadProcessMemory(h, new IntPtr(at), b, new IntPtr(size), out got) ? b : null;
+  }
+  public static bool Close(int pid, string mark) {
+    IntPtr h = OpenProcess(0x0411, false, pid);
+    if (h == IntPtr.Zero) return false;
+    try {
+      IntPtr[] info = new IntPtr[6]; int used;
+      if (NtQueryInformationProcess(h, 0, info, IntPtr.Size * 6, out used) != 0) return false;
+      byte[] p = Read(h, info[1].ToInt64() + 0x20, 8); if (p == null) return false;
+      long start = BitConverter.ToInt64(p, 0);
+      byte[] at = Read(h, start + 0x80, 8), size = Read(h, start + 0x3F0, 8); if (at == null || size == null) return false;
+      long length = BitConverter.ToInt64(size, 0); if (length <= 0 || length > 4194304) return false;
+      byte[] env = Read(h, BitConverter.ToInt64(at, 0), length); if (env == null) return false;
+      string all = (char)0 + Encoding.Unicode.GetString(env);
+      return all.IndexOf((char)0 + mark + (char)0, StringComparison.Ordinal) >= 0 && TerminateProcess(h, 1);
+    } finally { CloseHandle(h); }
+  }
+}'
+foreach ($id in $env:IDU_CLOSE_PIDS.Split(',')) { if ([IduOwn]::Close([int]$id, 'IDU_RUN_ID=' + $env:IDU_CLOSE_RUN)) { $id } }
+`;
+
+/**
+ * Closes the language servers that a finished run left behind and returns their
+ * names. Anything else the run left open stays. Windows only: elsewhere a process
+ * whose owner ended is given a new one, so it does not show.
+ */
+export async function closeLeftoverServers(runId: string): Promise<string[]> {
 	if (process.platform !== "win32") return [];
 	await delay(GRACE_MS);
-	const left = leftoverServers((await createNativeOsAdapter().listProcesses?.()) ?? [], from, to);
-	for (const server of left) killProcessTree(server.pid);
-	return left.map((server) => server.name);
+	const candidates = ownerlessServers((await createNativeOsAdapter().listProcesses?.()) ?? []);
+	if (candidates.length === 0) return [];
+	const out = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "-"], {
+		input: `& {${CLOSE_OWN_SCRIPT}}\n\n`,
+		env: { ...process.env, IDU_CLOSE_RUN: runId, IDU_CLOSE_PIDS: candidates.map((p) => p.pid).join(",") },
+		encoding: "utf8",
+		stdio: ["pipe", "pipe", "ignore"],
+		timeout: 30_000,
+		windowsHide: true,
+	});
+	const closed = new Set(out.split(/\s+/).filter(Boolean).map(Number));
+	return candidates.filter((p) => closed.has(p.pid)).map((p) => p.name);
 }

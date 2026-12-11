@@ -421,7 +421,6 @@ async function runDaemon(): Promise<void> {
 	) => {
 		if (isCompleted) return;
 		isCompleted = true;
-		const endedMs = Date.now();
 
 		if (watchdogTimer) clearInterval(watchdogTimer);
 		if (fallbackTimer) clearTimeout(fallbackTimer);
@@ -594,16 +593,19 @@ async function runDaemon(): Promise<void> {
 		releaseEcosystem();
 
 		cleanupFiles(spec);
-		// The result is already saved, so nobody waits for this. Leave the project's
-		// folder first: Windows does not let anyone delete one that a process is in.
-		const logPath = resolve(spec.logPath);
-		process.chdir(dirname(fileURLToPath(import.meta.url)));
-		void closeLeftoverServers(startMs - 1_000, endedMs)
-			.then((closed) => {
-				if (closed.length > 0) appendFileSync(logPath, `=== CLOSED LEFTOVER LANGUAGE SERVER: ${closed.join(", ")} ===\n`);
-			})
-			.catch(() => {})
-			.finally(() => process.exit(record.status === "completed" ? 0 : 1));
+		// The result is already saved, so nobody waits for this.
+		void (async () => {
+			try {
+				const note = resolve(IDU_HOME, "leftovers.log");
+				// Windows does not let anyone delete a folder that a process is in.
+				process.chdir(dirname(fileURLToPath(import.meta.url)));
+				const closed = await closeLeftoverServers(spec.runId);
+				if (closed.length > 0) appendFileSync(note, `${new Date().toISOString()} ${spec.runId} closed ${closed.join(", ")}\n`);
+			} catch {
+				// best effort
+			}
+			process.exit(record.status === "completed" ? 0 : 1);
+		})();
 	};
 
 	const triggerTimeout = (
