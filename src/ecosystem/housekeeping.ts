@@ -33,6 +33,7 @@ import { dirname, join } from "node:path";
 import { getIduHome } from "../config-defaults.js";
 import { errorCode, errorMessage } from "../errors.js";
 import { readJsonFile, writeJsonAtomic } from "../json-file.js";
+import { withHomeLock } from "../home-lock.js";
 import { reclaimStaleLock } from "../session-lock.js";
 import { compactRegistry } from "./registry.js";
 
@@ -1093,7 +1094,11 @@ export async function runHousekeeping(
 
 	report.skippedActive = protectedRunIds.size;
 
-	pruneLocks(home, policy, nowMs, dryRun, isPidAlive, protectedPids, report);
+	try {
+		withHomeLock(() => pruneLocks(home, policy, nowMs, dryRun, isPidAlive, protectedPids, report), home);
+	} catch (err) {
+		report.errors.push(`locks: ${errorMessage(err)}`);
+	}
 	pruneProfileBackups(home, policy, dryRun, report);
 	pruneLogsAndRuntime(
 		home,

@@ -246,7 +246,7 @@ for (const skill of skills) {
 			}
 			installed++;
 			if (!check) write(dest, canonical);
-			console.log(`${check ? "STALE" : "installed"}  ${harness} -> ${dest}`);
+			console.log(`${check ? (existsSync(dest) ? "STALE" : "MISSING") : "installed"}  ${harness} -> ${dest}`);
 		}
 	}
 
@@ -257,7 +257,7 @@ for (const skill of skills) {
 console.log("");
 console.log(`skills declarados: ${skills.length}`);
 console.log(`copias en el repo desalineadas: ${drift}`);
-console.log(`harnesses instalados o actualizados: ${installed} | ya al dia: ${alreadyCurrent} | omitidos: ${skipped}`);
+console.log(`${check ? "archivos viejos o que faltan" : "archivos instalados o actualizados"}: ${installed} | ya al dia: ${alreadyCurrent} | omitidos: ${skipped}`);
 
 if (check && (drift > 0 || installed > 0)) {
 	console.log("");

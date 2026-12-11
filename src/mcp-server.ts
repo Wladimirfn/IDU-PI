@@ -574,9 +574,18 @@ export function runMcpServer(): void {
 			const line = buffer.slice(0, newlineIndex).trim();
 			buffer = buffer.slice(newlineIndex + 1);
 			if (line) {
+				let req: JsonRpcRequest | null | undefined;
 				try {
-					const req = JSON.parse(line) as JsonRpcRequest;
-					if (req.method) {
+					req = JSON.parse(line) as JsonRpcRequest | null;
+				} catch {
+					sendResponse({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+				}
+				// The client's answer to a request of ours has no method, and needs no reply.
+				const isAnswer = typeof req === "object" && req !== null && !("method" in req) && ("result" in req || "error" in req);
+				if (req !== undefined && !isAnswer) {
+					if (typeof req?.method !== "string" || !req.method) {
+						sendResponse({ jsonrpc: "2.0", id: req?.id ?? null, error: { code: -32600, message: "Invalid Request" } });
+					} else {
 						try {
 							const result = await handleMcpMethod(req.method, req.params);
 							if (req.id !== undefined) {
@@ -592,8 +601,6 @@ export function runMcpServer(): void {
 							}
 						}
 					}
-				} catch {
-					// Invalid JSON line
 				}
 			}
 			newlineIndex = buffer.indexOf("\n");

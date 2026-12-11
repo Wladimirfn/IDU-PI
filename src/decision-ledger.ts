@@ -2,6 +2,7 @@ import { appendFileSync, existsSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { ensureIduDirectories, getIduHome } from "./config.js";
+import { withHomeLockIfPossible } from "./home-lock.js";
 
 export interface DecisionRecord {
 	id?: number;
@@ -115,12 +116,21 @@ function appendEntries(path: string, entries: DecisionRecord[]): void {
 	appendFileSync(path, payload, "utf8");
 }
 
+/**
+ * The next number comes from the numbers already there, so reading and adding are
+ * one turn. If the turn fails the decision is saved anyway: a repeated number can
+ * be told apart by its date, a lost decision cannot be recovered.
+ */
 export function recordDecision(record: DecisionRecord): DecisionRecord {
+	return withHomeLockIfPossible(() => addDecision(record));
+}
+
+function addDecision(record: DecisionRecord): DecisionRecord {
 	const filePath = getLedgerPath();
 	migrateLegacyIfPresent(filePath);
 
 	const previous = readEntries(filePath);
-	const nextId = previous.length > 0 ? Math.max(...previous.map((d) => d.id || 0)) + 1 : 1;
+	const nextId = previous.reduce((highest, d) => Math.max(highest, d.id || 0), 0) + 1;
 
 	const entry: DecisionRecord = {
 		id: nextId,
@@ -141,7 +151,7 @@ export function recordDecision(record: DecisionRecord): DecisionRecord {
 
 export function listDecisions(options: ListDecisionsOptions = {}): DecisionRecord[] {
 	const filePath = getLedgerPath();
-	migrateLegacyIfPresent(filePath);
+	if (existsSync(getLegacyPath())) withHomeLockIfPossible(() => migrateLegacyIfPresent(filePath));
 	const list = readEntries(filePath);
 	// Newest first, matching what the previous implementation returned.
 	const newestFirst = [...list].reverse();
