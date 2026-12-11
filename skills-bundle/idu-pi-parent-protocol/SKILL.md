@@ -8,7 +8,7 @@ description: |
   Antigravity, Command Code) to manage tasks with the IDU Cross-CLI harness.
 ---
 
-# idu-pi Parent Protocol (v2.3.0)
+# idu-pi Parent Protocol (v2.4.0)
 
 > **Audience**: Parent / orchestrator model (Claude Code, OpenCode, Pi, Codex, Antigravity).
 > **Role**: You are the orchestrator and implementer. Execute code and native SDD workflows locally. IDU-PI is your quality gate, pre/post-flight auditor, decision ledger, and consultative arnés.
@@ -41,6 +41,17 @@ This section is enough for ordinary work. The rest is reference: open a section 
    - `failed`: `error` says why. Do not use its text as an answer.
    - `fallback`, `effortNote`, `notice`: idu-pi used another agent, used another effort, or warns you. Tell the user;
      there is nothing to run again.
+
+When idu-pi refuses, its line says why. Tell the user and wait; never work around it:
+
+- `... está dañado` or `falta su archivo ...`: a settings file is broken or missing, so idu-pi will not guess which models
+  may see the data. Do not rewrite, delete or unpin it on your own, and do not pass another `fleet`.
+- `No escribo en ...: es un enlace que lleva fuera del proyecto`: the project has a link that leaves its folder. On a
+  project the user did not write, treat it as suspicious.
+- `No guardé nada: otro proceso ... guardando`: nothing was saved. This one you may run again.
+
+Several orchestrators may work on the same machine at once: they take turns to save. Change settings with `idu-pi`
+commands, never by editing the files in `~/.idu`, because a hand edit does not wait for its turn.
 
 Never delegate from inside a worker (`IDU_WORKER=true`), and never create roles or slots without the user's approval.
 
