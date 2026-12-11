@@ -307,8 +307,11 @@ export function readFleetRegistry(): FleetRegistry {
 	// project is pinned to, and the next change would erase every pin.
 	const parsed = readSettingsFile(regPath);
 	const bindings = parsed.projectBindings ?? {};
-	if (typeof bindings !== "object" || Object.values(bindings).some((name) => typeof name !== "string")) {
+	if (typeof bindings !== "object" || Array.isArray(bindings) || Object.values(bindings).some((name) => typeof name !== "string")) {
 		throw new Error(`El archivo ${regPath} está dañado: "projectBindings" debe unir carpetas con nombres de flota. Corrígelo o restaura una copia.`);
+	}
+	if (typeof (parsed.activeFleet ?? "") !== "string") {
+		throw new Error(`El archivo ${regPath} está dañado: "activeFleet" debe ser un nombre de flota. Corrígelo o restaura una copia.`);
 	}
 	return {
 		...(typeof parsed.activeFleet === "string" && parsed.activeFleet.trim() ? { activeFleet: parsed.activeFleet.trim() } : {}),
@@ -428,15 +431,7 @@ export function resolveEffectiveFleet(options: ResolveProfilesOptions = {}): Eff
 	const registry = readFleetRegistry();
 	if (registry.activeFleet) {
 		const slug = normalizeFleetSlug(registry.activeFleet);
-		const filePath = getFleetFilePath(slug);
-		if (slug === DEFAULT_FLEET_NAME || existsSync(filePath)) {
-			return {
-				fleetName: slug,
-				source: slug === DEFAULT_FLEET_NAME ? "default" : "active",
-				filePath,
-				config: parseProfilesConfigFile(filePath),
-			};
-		}
+		return chosenFleet(slug, slug === DEFAULT_FLEET_NAME ? "default" : "active", "La flota activa es", "elige otra con: idu-pi fleet use <flota>");
 	}
 
 	const defaultPath = getIduProfilesPath();
@@ -446,6 +441,26 @@ export function resolveEffectiveFleet(options: ResolveProfilesOptions = {}): Eff
 		filePath: defaultPath,
 		config: parseProfilesConfigFile(defaultPath),
 	};
+}
+
+/** `resolveEffectiveFleet` for whoever runs or rewrites its slots: refuses when they are not the user's. */
+export function resolveUsableFleet(options: ResolveProfilesOptions = {}): EffectiveFleetResolution {
+	const effective = resolveEffectiveFleet(options);
+	if (effective.config.damaged) throw new Error(effective.config.damaged);
+	return effective;
+}
+
+/**
+ * A fleet the user chose by a pin or as the active one. Without its file it
+ * counts as damaged: any other fleet might show the project to models the user ruled out.
+ */
+function chosenFleet(slug: string, source: EffectiveFleetResolution["source"], who: string, wayOut: string): EffectiveFleetResolution {
+	const filePath = getFleetFilePath(slug);
+	const config = parseProfilesConfigFile(filePath);
+	if (slug !== DEFAULT_FLEET_NAME && !existsSync(filePath)) {
+		config.damaged = `${who} "${slug}", pero falta su archivo ${filePath}. Restáuralo o ${wayOut}.`;
+	}
+	return { fleetName: slug, source, filePath, config };
 }
 
 /** The fleet a folder is pinned to, by a file in it or by a binding, whatever the caller or the environment ask for. */
@@ -466,34 +481,14 @@ export function projectFleet(workingDir: string): EffectiveFleetResolution | nul
 	const localFleetMarker = join(localIduDir, "fleet");
 	if (!isGlobalIduHome && existsSync(localFleetMarker)) {
 		const markerName = readFileSync(localFleetMarker, "utf8").trim();
-		if (markerName) {
-			const slug = normalizeFleetSlug(markerName);
-			const filePath = getFleetFilePath(slug);
-			if (slug === DEFAULT_FLEET_NAME || existsSync(filePath)) {
-				return {
-					fleetName: slug,
-					source: "project-local",
-					filePath,
-					config: parseProfilesConfigFile(filePath),
-				};
-			}
-		}
+		if (markerName) return chosenFleet(normalizeFleetSlug(markerName), "project-local", "Este proyecto está fijado a la flota", `cambia o borra ${localFleetMarker}`);
 	}
 
 	const registry = readFleetRegistry();
 	if (registry.projectBindings) {
 		const boundName = registry.projectBindings[normalizeProjectPathKey(workingDir)];
 		if (boundName) {
-			const slug = normalizeFleetSlug(boundName);
-			const filePath = getFleetFilePath(slug);
-			if (slug === DEFAULT_FLEET_NAME || existsSync(filePath)) {
-				return {
-					fleetName: slug,
-					source: "project-binding",
-					filePath,
-					config: parseProfilesConfigFile(filePath),
-				};
-			}
+			return chosenFleet(normalizeFleetSlug(boundName), "project-binding", "Este proyecto está fijado a la flota", "cambia la fijación con: idu-pi fleet bind <flota>, o idu-pi fleet unbind");
 		}
 	}
 	return null;
@@ -575,8 +570,7 @@ export function createFleet(options: {
 			updatedAt: new Date().toISOString(),
 		};
 	} else {
-		const source = resolveEffectiveFleet({ fleet: options.fromFleet });
-		if (source.config.damaged) throw new Error(source.config.damaged);
+		const source = resolveUsableFleet({ fleet: options.fromFleet });
 		const clonedProfiles: Record<string, IduProfile> = {};
 		for (const [k, v] of Object.entries(source.config.profiles)) {
 			clonedProfiles[k] = { ...v };
@@ -719,13 +713,14 @@ export function renameFleet(oldName: string, newName: string): FleetSummary {
 	if (existsSync(newPath)) {
 		throw new Error(`Ya existe un perfil llamado "${newSlug}".`);
 	}
-	const cfg = parseProfilesConfigFile(oldPath);
-	cfg.name = newSlug;
+	// Everything that can refuse goes before the first write.
+	const registry = readFleetRegistry();
+	const { config: cfg } = readNamedFleetOrThrow(oldSlug);
 	cfg.updatedAt = new Date().toISOString();
-	writeJsonAtomic(newPath, cfg);
+	// The file is kept as the user wrote it, without the slots that were only read from the defaults.
+	writeJsonAtomic(newPath, { ...readSettingsFile(oldPath), name: newSlug, updatedAt: cfg.updatedAt });
 	rmSync(oldPath, { force: true });
 
-	const registry = readFleetRegistry();
 	if (registry.activeFleet === oldSlug) {
 		registry.activeFleet = newSlug;
 	}
@@ -757,9 +752,10 @@ export function deleteFleet(name: string): { deleted: string; activeFleet: strin
 	if (!existsSync(filePath)) {
 		throw new Error(`El perfil "${slug}" no existe.`);
 	}
+	// Read first: a damaged registry stops before the file is gone.
+	const registry = readFleetRegistry();
 	rmSync(filePath, { force: true });
 
-	const registry = readFleetRegistry();
 	if (registry.activeFleet === slug) {
 		delete registry.activeFleet;
 	}
@@ -1482,7 +1478,7 @@ export function upsertFleetAgent(params: {
 	backup?: boolean;
 }): { fleetName: string; filePath: string; backupPath: string | null; slotName: string; profile: IduProfile } {
 	ensureIduDirectories();
-	const resolved = resolveEffectiveFleet({ fleet: params.fleet, workingDir: params.workingDir });
+	const resolved = resolveUsableFleet({ fleet: params.fleet, workingDir: params.workingDir });
 	const rawOnDisk: ProfilesConfig = existsSync(resolved.filePath)
 		? (readSettingsFile(resolved.filePath) as unknown as ProfilesConfig)
 		: {
@@ -1529,7 +1525,7 @@ export function deleteFleetAgent(params: {
 	backup?: boolean;
 }): { fleetName: string; filePath: string; backupPath: string | null; removed: boolean } {
 	ensureIduDirectories();
-	const resolved = resolveEffectiveFleet({ fleet: params.fleet, workingDir: params.workingDir });
+	const resolved = resolveUsableFleet({ fleet: params.fleet, workingDir: params.workingDir });
 	if (!existsSync(resolved.filePath)) {
 		return { fleetName: resolved.fleetName, filePath: resolved.filePath, backupPath: null, removed: false };
 	}
@@ -1576,7 +1572,7 @@ export function migrateFleetFile(options: {
 	renamed: Array<{ from: string; to: string }>;
 } {
 	ensureIduDirectories();
-	const resolved = resolveEffectiveFleet({ fleet: options.fleet, workingDir: options.workingDir });
+	const resolved = resolveUsableFleet({ fleet: options.fleet, workingDir: options.workingDir });
 	const rawOnDisk: ProfilesConfig = existsSync(resolved.filePath)
 		? (readSettingsFile(resolved.filePath) as unknown as ProfilesConfig)
 		: resolved.config;

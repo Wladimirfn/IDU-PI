@@ -108,15 +108,16 @@ test("a damaged fleet registry stops, so a critico pin is neither ignored nor er
 		assert.equal(run("fleet", "bind", "critico").status, 0);
 		const path = join(home, "fleets.json");
 		const good = readFileSync(path, "utf8");
-		for (const text of [good.slice(0, -4), "", "null", '{"projectBindings":{"x":5}}', '{"projectBindings":"x"}']) {
+		for (const text of [good.slice(0, -4), "null", '{"projectBindings":{"x":5}}', '{"projectBindings":[]}', '{"activeFleet":5}']) {
 			writeFileSync(path, text);
-			for (const args of [["fleet", "use", "otra"], ["fleet", "unbind"], ["delegate", "hola", "--profile", "work-1"]]) {
+			for (const args of [["fleet", "use", "otra"], ["fleet", "unbind"], ["fleet", "rename", "critico", "critico-2"], ["fleet", "delete", "critico", "--yes"], ["delegate", "hola", "--profile", "work-1"]]) {
 				const { status, out } = run(...args);
 				assert.equal(status, 1, `${args.join(" ")}: ${out}`);
 				assert.match(out, /fleets\.json está dañado/);
 				assert.doesNotMatch(out, STACK);
 			}
 			assert.equal(readFileSync(path, "utf8"), text, "the file is left as it was");
+			assert.ok(existsSync(join(home, "fleets", "critico.json")), "and so is the pinned fleet");
 		}
 		assert.equal(runs(), 0);
 		writeFileSync(path, `\uFEFF${good}`);
@@ -124,8 +125,55 @@ test("a damaged fleet registry stops, so a critico pin is neither ignored nor er
 	});
 });
 
+test("a pin to a fleet without its file stops, instead of using another fleet", () => {
+	withHome(({ home, project, run, runs }) => {
+		const refuse = (how: RegExp, ...extra: string[]): void => {
+			for (const args of [["delegate", "hola", "--profile", "work-1", ...extra], ["delegate", "ataca", "--profile", "work-1", "--repo", "."]]) {
+				const { status, out } = run(...args);
+				assert.equal(status, 1, `${args.join(" ")}: ${out}`);
+				if (!args.includes("--repo")) assert.match(out, how);
+				assert.doesNotMatch(out, STACK);
+			}
+			assert.equal(run("status").status, 0, "it can still be looked at");
+		};
+		assert.equal(run("fleet", "create", "critico", "--empty", "--tier", "critico").status, 0);
+		assert.equal(run("fleet", "create", "normal", "--tier", "normal").status, 0);
+		const marker = join(project, ".idu", "fleet");
+		for (const [extra, how, wayOut] of [
+			[[], /fijado a la flota "critico", pero falta su archivo.*fleet unbind/, () => run("fleet", "unbind")],
+			[["--local"], /fijado a la flota "critico", pero falta su archivo.*cambia o borra .*\.idu.fleet\./, () => rmSync(marker)],
+		] as const) {
+			writeFileSync(join(home, "fleets", "critico.json"), JSON.stringify({ tier: "critico", replaceDefaults: true, profiles: {} }));
+			assert.equal(run("fleet", "bind", "critico", ...extra).status, 0);
+			rmSync(join(home, "fleets", "critico.json"));
+			refuse(how);
+			wayOut();
+			assert.doesNotMatch(run("delegate", "hola", "--profile", "no-existe").out, /falta su archivo/, "the way out works");
+		}
+		writeFileSync(join(home, "fleets.json"), '{"activeFleet":"critico"}');
+		refuse(/flota activa es "critico", pero falta su archivo.*fleet use/);
+		assert.equal(run("fleet", "set-agent", "work-1", "--effort", "high").status, 1);
+		assert.equal(existsSync(join(home, "fleets", "critico.json")), false, "a new file without its tier is not made up");
+		assert.equal(run("fleet", "use", "default").status, 0, "the way out works");
+		assert.equal(runs(), 0);
+	});
+});
+
 test("a change never overwrites a damaged fleet file", () => {
 	withHome(({ home, run, write }) => {
+		for (const text of ['{"tier":"critico","profiles":{"work-1":', '{"tier":"critico","profiles":[1]}']) {
+			write("home/fleets/extra.json", text);
+			const { status, out } = run("fleet", "rename", "extra", "otra");
+			assert.equal(status, 1, out);
+			assert.match(out, /extra\.json está dañado/);
+			assert.equal(readFileSync(join(home, "fleets", "extra.json"), "utf8"), text);
+			assert.equal(existsSync(join(home, "fleets", "otra.json")), false);
+			for (const args of [["fleet", "list"], ["fleet", "tier"]]) assert.equal(run(...args).status, 0, "the other fleets can still be seen");
+		}
+		write("home/fleets/extra.json", JSON.stringify({ tier: "normal", profiles: { "work-1": SLOT, "work-2": null } }));
+		assert.equal(run("fleet", "rename", "extra", "otra").status, 0);
+		const { updatedAt: _, ...renamed } = JSON.parse(readFileSync(join(home, "fleets", "otra.json"), "utf8"));
+		assert.deepEqual(renamed, { tier: "normal", profiles: { "work-1": SLOT, "work-2": null }, name: "otra" }, "only the name changes");
 		const path = join(home, "profiles.json");
 		for (const [text] of DAMAGED) {
 			write("home/profiles.json", text);
@@ -137,6 +185,16 @@ test("a change never overwrites a damaged fleet file", () => {
 			assert.equal(readFileSync(path, "utf8"), text);
 			assert.equal(existsSync(join(home, "fleets", "copia.json")), false, "the default slots are not copied as if they were the user's");
 		}
+	});
+});
+
+test("the model tests refuse a damaged fleet too", () => {
+	withHome(({ run, write }) => {
+		write("home/profiles.json", "null");
+		const { status, out } = run("fleet", "test-model", "--model", "opencode-go/x", "--slot", "work-1");
+		assert.equal(status, 1, out);
+		assert.match(out, /^Error: .*profiles\.json está dañado/m);
+		assert.doesNotMatch(out, STACK);
 	});
 });
 

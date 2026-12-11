@@ -18,7 +18,7 @@ import {
 	normalizeRoleLabel,
 	parseModelSpec,
 	resolveAgentProfile,
-	resolveEffectiveFleet,
+	resolveUsableFleet,
 } from "../fleets.js";
 import { writeJsonAtomic } from "../json-file.js";
 import { buildWorkerSpawnEnv } from "../runner.js";
@@ -170,7 +170,7 @@ export async function proposeOptimization(options: ProposeOptions = {}): Promise
 				skipLiveEndpoints: options.skipLiveEndpoints,
 			});
 
-	const effectiveFleet = resolveEffectiveFleet({
+	const effectiveFleet = resolveUsableFleet({
 		fleet: options.fleet,
 		workingDir: options.workingDir,
 	});
@@ -1088,7 +1088,7 @@ export function applyOptimization(options: ApplyOptions = {}): OptimizeApplyOutc
 		);
 	}
 
-	const resolvedFleet = resolveEffectiveFleet({ fleet: options.fleet });
+	const resolvedFleet = resolveUsableFleet({ fleet: options.fleet });
 	if (runResult.fleetName && resolvedFleet.fleetName !== runResult.fleetName) {
 		throw new Error(
 			`Refusing to apply optimization: benchmark targeted fleet "${runResult.fleetName}" but apply resolved fleet "${resolvedFleet.fleetName}".`,
@@ -1778,7 +1778,7 @@ export async function testModelAcrossTerminals(
 		matchingCandidate?: PreparedProbeCell;
 	} | null = null;
 	if (options.slot) {
-		const effectiveFleet = resolveEffectiveFleet({
+		const effectiveFleet = resolveUsableFleet({
 			fleet: options.fleet,
 			...(options.workingDir ? { workingDir: options.workingDir } : {}),
 		});
