@@ -9,6 +9,7 @@ import type { BenchmarkTaskDef } from "../../bench/types.js";
 import { buildWorkerArgs, checkCliAvailable, unwrapCmdExecutable } from "../cmdline.js";
 import { isDataTier, tierModelRefusal } from "../data-tiers.js";
 import { resolveHarnessEffortArg } from "../effort.js";
+import { readSettingsFile } from "../config-defaults.js";
 import { getIduHome, loadIduConfig } from "../config.js";
 import {
 	buildDynamicProfileDescription,
@@ -1095,7 +1096,7 @@ export function applyOptimization(options: ApplyOptions = {}): OptimizeApplyOutc
 	}
 	const profilesPath = options.profilesPath ?? resolvedFleet.filePath;
 	const currentCfg: ProfilesConfig = existsSync(profilesPath)
-		? (JSON.parse(readFileSync(profilesPath, "utf8")) as ProfilesConfig)
+		? (readSettingsFile(profilesPath) as unknown as ProfilesConfig)
 		: { ...resolvedFleet.config, profiles: { ...resolvedFleet.config.profiles } };
 
 	const updatedProfiles: OptimizeApplyOutcome["updatedProfiles"] = [];

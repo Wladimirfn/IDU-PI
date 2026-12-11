@@ -369,7 +369,55 @@ export function missingDefaultProfilesWarning(missing: string[], filePath: strin
 	return `[aviso] ${filePath} usa replaceDefaults y oculta ${missing.length} perfil(es) nuevo(s): ${missing.join(", ")}. ${fix}`;
 }
 
-/** Parses one ProfilesConfig JSON file, merging `DEFAULT_PROFILES` unless `replaceDefaults === true`. */
+/**
+ * Reads one of the user's JSON settings files. A damaged one throws a single
+ * line that names the file and the place, never its text: it may hold a key.
+ */
+export function readSettingsFile(filePath: string): Record<string, unknown> {
+	// Windows editors may write a byte order mark, which JSON.parse refuses.
+	const text = readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+	let parsed: unknown;
+	let reason = text.trim() ? "no es JSON válido" : "está vacío";
+	try {
+		parsed = JSON.parse(text);
+		reason = "no contiene un objeto JSON";
+	} catch (err) {
+		const at = /line (\d+) column (\d+)/.exec(String(err));
+		if (at) reason += ` en la línea ${at[1]}, columna ${at[2]}`;
+	}
+	if (isRecord(parsed)) return parsed;
+	throw new Error(`El archivo ${filePath} está dañado: ${reason}. Corrígelo o restaura una copia.`);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const warned = new Set<string>();
+/** One line on stderr, once per process: the same file is read many times in one command. */
+export function warnOnce(line: string): void {
+	if (warned.has(line)) return;
+	warned.add(line);
+	console.error(line);
+}
+
+const TEXT_FIELDS = ["provider", "model", "effort", "permissions", "description"] as const;
+
+/** Why a slot of a fleet file cannot be used, or null. */
+function slotProblem(slot: unknown): string | null {
+	if (!isRecord(slot)) return "no es un objeto";
+	if (typeof slot.harness !== "string" || !slot.harness.trim()) return 'le falta "harness"';
+	const wrong = TEXT_FIELDS.find((key) => slot[key] !== undefined && slot[key] !== null && typeof slot[key] !== "string");
+	return wrong ? `"${wrong}" debe ser un texto` : null;
+}
+
+/**
+ * Parses one fleet file, merging `DEFAULT_PROFILES` unless `replaceDefaults === true`.
+ *
+ * A damaged file yields the default slots only so that they can be shown:
+ * `damaged` says why, and nothing may be delegated with them. A slot that cannot
+ * be used is left out, also when a default one has its name.
+ */
 export function parseProfilesConfigFile(filePath: string): ProfilesConfig {
 	if (!existsSync(filePath)) {
 		return {
@@ -377,26 +425,25 @@ export function parseProfilesConfigFile(filePath: string): ProfilesConfig {
 		};
 	}
 	try {
-		const raw = readFileSync(filePath, "utf8");
-		const parsed = JSON.parse(raw) as ProfilesConfig;
-		if (parsed.replaceDefaults === true) {
-			return {
-				...parsed,
-				profiles: parsed.profiles ?? {},
-				replaceDefaults: true,
-			};
+		const parsed = readSettingsFile(filePath);
+		const own = parsed.profiles ?? {};
+		if (!isRecord(own)) throw new Error(`El archivo ${filePath} está dañado: "profiles" debe ser un objeto. Corrígelo o restaura una copia.`);
+		const profiles = { ...(parsed.replaceDefaults === true ? {} : DEFAULT_PROFILES.profiles), ...own } as ProfilesConfig["profiles"];
+		for (const [name, slot] of Object.entries(own)) {
+			const problem = slotProblem(slot);
+			if (!problem) continue;
+			delete profiles[name];
+			warnOnce(`[aviso] ${filePath}: no uso el perfil "${name}" porque ${problem}.`);
 		}
-		return {
-			...parsed,
-			profiles: {
-				...DEFAULT_PROFILES.profiles,
-				...(parsed.profiles ?? {}),
-			},
-		};
+		// Only this function may say that a file is damaged.
+		const { damaged: _ignored, ...rest } = parsed;
+		return { ...rest, profiles };
 	} catch (err) {
-		console.error(`Error loading IDU profiles from ${filePath}, using default:`, err);
+		const damaged = err instanceof Error ? err.message : String(err);
+		warnOnce(`[aviso] ${damaged} Mientras tanto no delego con esta flota y muestro los perfiles de fábrica.`);
 		return {
 			profiles: { ...DEFAULT_PROFILES.profiles },
+			damaged,
 		};
 	}
 }

@@ -18,7 +18,14 @@ export interface TierRouting {
  * Otherwise a fleet the caller did not name is raised to the floor on its own,
  * and one the caller named below the floor is refused, never swapped silently.
  */
-export function routeFleetByTier(request: {
+export function routeFleetByTier(request: RoutingRequest): TierRouting {
+	const routing = chooseFleet(request);
+	// The slots of a damaged file are the default ones, which the user never chose.
+	if (routing.effective.config.damaged) throw new Error(routing.effective.config.damaged);
+	return routing;
+}
+
+interface RoutingRequest {
 	task: string;
 	profileName: string;
 	fleet?: string;
@@ -28,7 +35,9 @@ export function routeFleetByTier(request: {
 	sessionTier?: () => DataTier | undefined;
 	/** The run lives in the isolated lab and sees only a public repo, or a copy of the user's project. */
 	isolated?: "public" | "project";
-}): TierRouting {
+}
+
+function chooseFleet(request: RoutingRequest): TierRouting {
 	const effective = resolveEffectiveFleet({ fleet: request.fleet, workingDir: request.workingDir });
 	const fleets = listDeclaredTiers();
 	const declared = [{ path: effective.filePath, ...readDeclaredTier(effective.filePath) }, ...fleets];

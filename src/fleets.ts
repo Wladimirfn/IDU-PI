@@ -6,6 +6,7 @@ import {
 	getIduHome,
 	getIduProfilesPath,
 	parseProfilesConfigFile,
+	readSettingsFile,
 } from "./config-defaults.js";
 import { writeJsonAtomic } from "./json-file.js";
 import { stripEffortVariantSuffix } from "./effort.js";
@@ -302,19 +303,17 @@ export function normalizeProjectPathKey(dir: string): string {
 export function readFleetRegistry(): FleetRegistry {
 	const regPath = getIduFleetsRegistryPath();
 	if (!existsSync(regPath)) return {};
-	try {
-		const parsed = JSON.parse(readFileSync(regPath, "utf8")) as FleetRegistry;
-		return {
-			...(typeof parsed.activeFleet === "string" && parsed.activeFleet.trim()
-				? { activeFleet: parsed.activeFleet.trim() }
-				: {}),
-			...(parsed.projectBindings && typeof parsed.projectBindings === "object"
-				? { projectBindings: { ...parsed.projectBindings } }
-				: {}),
-		};
-	} catch {
-		return {};
+	// A damaged registry must stop: read as empty, it would drop the fleet a
+	// project is pinned to, and the next change would erase every pin.
+	const parsed = readSettingsFile(regPath);
+	const bindings = parsed.projectBindings ?? {};
+	if (typeof bindings !== "object" || Object.values(bindings).some((name) => typeof name !== "string")) {
+		throw new Error(`El archivo ${regPath} está dañado: "projectBindings" debe unir carpetas con nombres de flota. Corrígelo o restaura una copia.`);
 	}
+	return {
+		...(typeof parsed.activeFleet === "string" && parsed.activeFleet.trim() ? { activeFleet: parsed.activeFleet.trim() } : {}),
+		...(parsed.projectBindings ? { projectBindings: { ...(bindings as Record<string, string>) } } : {}),
+	};
 }
 
 export function writeFleetRegistry(registry: FleetRegistry): void {
@@ -383,7 +382,9 @@ function readNamedFleetOrThrow(rawName: string): { slug: string; filePath: strin
 		const available = listFleets().map((f) => f.name).join(", ");
 		throw new Error(`Perfil de flota "${rawName}" no encontrado en ${getIduFleetsDir()}. Disponibles: ${available}`);
 	}
-	return { slug, filePath, config: parseProfilesConfigFile(filePath) };
+	const config = parseProfilesConfigFile(filePath);
+	if (config.damaged) throw new Error(config.damaged);
+	return { slug, filePath, config };
 }
 
 /**
@@ -575,6 +576,7 @@ export function createFleet(options: {
 		};
 	} else {
 		const source = resolveEffectiveFleet({ fleet: options.fromFleet });
+		if (source.config.damaged) throw new Error(source.config.damaged);
 		const clonedProfiles: Record<string, IduProfile> = {};
 		for (const [k, v] of Object.entries(source.config.profiles)) {
 			clonedProfiles[k] = { ...v };
@@ -619,7 +621,7 @@ export function setFleetTier(
 ): { fleetName: string; tier: DataTier | null; blockedSlots: Array<{ slot: string; reason: string }> } {
 	const { slug, filePath, config } = readNamedFleetOrThrow(name);
 	if (!existsSync(filePath)) throw new Error(`La flota "${slug}" todavía no tiene archivo en ${filePath}. Créalo con: idu-pi setup profiles-init`);
-	const raw = JSON.parse(readFileSync(filePath, "utf8")) as ProfilesConfig;
+	const raw = readSettingsFile(filePath) as unknown as ProfilesConfig;
 	delete raw.tier;
 	writeJsonAtomic(filePath, { ...raw, ...(tier ? { tier } : {}), updatedAt: new Date().toISOString() });
 	return { fleetName: slug, tier, blockedSlots: tier ? listBlockedSlots(config, tier) : [] };
@@ -631,11 +633,10 @@ export function setFleetTier(
  */
 export function readDeclaredTier(filePath: string): { tier?: unknown; damaged?: boolean } {
 	if (!existsSync(filePath)) return {};
-	const raw = readFileSync(filePath, "utf8");
 	try {
-		return { tier: (JSON.parse(raw) as ProfilesConfig).tier };
+		return { tier: readSettingsFile(filePath).tier };
 	} catch {
-		return /"tier"\s*:/.test(raw) ? { damaged: true } : {};
+		return /"tier"\s*:/.test(readFileSync(filePath, "utf8")) ? { damaged: true } : {};
 	}
 }
 
@@ -1483,7 +1484,7 @@ export function upsertFleetAgent(params: {
 	ensureIduDirectories();
 	const resolved = resolveEffectiveFleet({ fleet: params.fleet, workingDir: params.workingDir });
 	const rawOnDisk: ProfilesConfig = existsSync(resolved.filePath)
-		? (JSON.parse(readFileSync(resolved.filePath, "utf8")) as ProfilesConfig)
+		? (readSettingsFile(resolved.filePath) as unknown as ProfilesConfig)
 		: {
 				...(resolved.fleetName !== DEFAULT_FLEET_NAME ? { name: resolved.fleetName } : {}),
 				replaceDefaults: resolved.config.replaceDefaults ?? false,
@@ -1532,7 +1533,7 @@ export function deleteFleetAgent(params: {
 	if (!existsSync(resolved.filePath)) {
 		return { fleetName: resolved.fleetName, filePath: resolved.filePath, backupPath: null, removed: false };
 	}
-	const rawOnDisk = JSON.parse(readFileSync(resolved.filePath, "utf8")) as ProfilesConfig;
+	const rawOnDisk = readSettingsFile(resolved.filePath) as unknown as ProfilesConfig;
 	if (!rawOnDisk.profiles || !(params.slotName in rawOnDisk.profiles)) {
 		return { fleetName: resolved.fleetName, filePath: resolved.filePath, backupPath: null, removed: false };
 	}
@@ -1577,7 +1578,7 @@ export function migrateFleetFile(options: {
 	ensureIduDirectories();
 	const resolved = resolveEffectiveFleet({ fleet: options.fleet, workingDir: options.workingDir });
 	const rawOnDisk: ProfilesConfig = existsSync(resolved.filePath)
-		? (JSON.parse(readFileSync(resolved.filePath, "utf8")) as ProfilesConfig)
+		? (readSettingsFile(resolved.filePath) as unknown as ProfilesConfig)
 		: resolved.config;
 
 	const { migrated, renamed } = migrateProfilesToCanonicalSlots(rawOnDisk, {
