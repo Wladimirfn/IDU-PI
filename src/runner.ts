@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { withoutOwnPathRule } from "./git-safe.js";
 import {
+	appendFileSync,
 	readFileSync,
 	readdirSync,
 	writeFileSync,
@@ -24,6 +25,7 @@ import {
 	loadSessionTree,
 	upsertSessionTreeEntry,
 } from "./process-manager.js";
+import { closeLeftoverServers } from "./leftover-servers.js";
 import { killProcessTree, sampleProcessRssBytes } from "./process-utils.js";
 import { shouldCountTurn, canonicalHarnessName } from "./session-policy.js";
 import { higherTier } from "./data-tiers.js";
@@ -591,7 +593,19 @@ async function runDaemon(): Promise<void> {
 		releaseEcosystem();
 
 		cleanupFiles(spec);
-		process.exit(record.status === "completed" ? 0 : 1);
+		// The result is already saved, so nobody waits for this.
+		void (async () => {
+			try {
+				const note = resolve(IDU_HOME, "leftovers.log");
+				// Windows does not let anyone delete a folder that a process is in.
+				process.chdir(dirname(fileURLToPath(import.meta.url)));
+				const closed = await closeLeftoverServers(spec.runId);
+				if (closed.length > 0) appendFileSync(note, `${new Date().toISOString()} ${spec.runId} closed ${closed.join(", ")}\n`);
+			} catch {
+				// best effort
+			}
+			process.exit(record.status === "completed" ? 0 : 1);
+		})();
 	};
 
 	const triggerTimeout = (
