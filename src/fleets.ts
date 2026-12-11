@@ -488,7 +488,8 @@ export function projectFleet(workingDir: string): EffectiveFleetResolution | nul
 	if (registry.projectBindings) {
 		const boundName = registry.projectBindings[normalizeProjectPathKey(workingDir)];
 		if (boundName) {
-			return chosenFleet(normalizeFleetSlug(boundName), "project-binding", "Este proyecto está fijado a la flota", "cambia la fijación con: idu-pi fleet bind <flota>, o idu-pi fleet unbind");
+			const where = `--cwd "${resolve(workingDir)}"`;
+			return chosenFleet(normalizeFleetSlug(boundName), "project-binding", "Este proyecto está fijado a la flota", `cambia la fijación con: idu-pi fleet bind <flota> ${where}, o idu-pi fleet unbind ${where}`);
 		}
 	}
 	return null;

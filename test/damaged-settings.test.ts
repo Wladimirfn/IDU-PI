@@ -150,6 +150,17 @@ test("a pin to a fleet without its file stops, instead of using another fleet", 
 			wayOut();
 			assert.doesNotMatch(run("delegate", "hola", "--profile", "no-existe").out, /falta su archivo/, "the way out works");
 		}
+		// Asked from another folder, the advice must still name the pinned one.
+		const other = join(project, "other folder");
+		mkdirSync(other);
+		const away = ["delegate", "hola", "--profile", "work-1", "--cwd", other];
+		writeFileSync(join(home, "fleets", "critico.json"), JSON.stringify({ tier: "critico", replaceDefaults: true, profiles: {} }));
+		assert.equal(run("fleet", "bind", "critico", "--cwd", other).status, 0);
+		rmSync(join(home, "fleets", "critico.json"));
+		const advice = /idu-pi (fleet unbind) (--cwd) "([^"]+)"/.exec(run(...away).out);
+		assert.ok(advice, "the advice names the folder");
+		assert.equal(run(...advice[1].split(" "), advice[2], advice[3]).status, 0);
+		assert.doesNotMatch(run("delegate", "hola", "--profile", "no-existe", "--cwd", other).out, /falta su archivo/, "following it works");
 		writeFileSync(join(home, "fleets.json"), '{"activeFleet":"critico"}');
 		refuse(/flota activa es "critico", pero falta su archivo.*fleet use/);
 		assert.equal(run("fleet", "set-agent", "work-1", "--effort", "high").status, 1);
